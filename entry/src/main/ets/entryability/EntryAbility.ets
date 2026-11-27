@@ -25,6 +25,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<number>('paseo_keyboard_height', 0);
     AppStorage.setOrCreate<string>('paseo_breakpoint', 'sm');
     AppStorage.setOrCreate<number>('paseo_window_width', 360);
+    AppStorage.setOrCreate<number>('paseo_window_height', 780);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -59,7 +60,8 @@ export default class EntryAbility extends UIAbility {
 
       // 3. 初始化安全区高度与响应式窗口断点（单位：vp）
       this.syncAvoidAreas(win);
-      this.syncWindowBreakpoint(win, win.getWindowProperties().windowRect.width);
+      const rect = win.getWindowProperties().windowRect;
+      this.syncWindowBreakpoint(win, rect.width, rect.height);
 
       // 4. 监听安全区与窗口尺寸变化（适配折叠屏展开/折叠、横竖屏旋转、平板分屏）
       win.on('avoidAreaChange', () => {
@@ -67,7 +69,7 @@ export default class EntryAbility extends UIAbility {
       });
 
       win.on('windowSizeChange', (size: window.Size) => {
-        this.syncWindowBreakpoint(win, size.width);
+        this.syncWindowBreakpoint(win, size.width, size.height);
         this.syncAvoidAreas(win);
       });
 
@@ -99,10 +101,11 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  private syncWindowBreakpoint(win: window.Window, widthPx: number): void {
+  private syncWindowBreakpoint(win: window.Window, widthPx: number, heightPx: number): void {
     try {
       const uiContext = win.getUIContext();
       const widthVp = Math.round(uiContext.px2vp(widthPx));
+      const heightVp = Math.round(uiContext.px2vp(heightPx));
       let bp = 'sm';
       if (widthVp >= 840) {
         bp = 'lg';
@@ -110,6 +113,9 @@ export default class EntryAbility extends UIAbility {
         bp = 'md';
       }
       AppStorage.setOrCreate<number>('paseo_window_width', widthVp);
+      if (heightVp > 0) {
+        AppStorage.setOrCreate<number>('paseo_window_height', heightVp);
+      }
       AppStorage.setOrCreate<string>('paseo_breakpoint', bp);
     } catch (e) {
       const err = e as BusinessError;
