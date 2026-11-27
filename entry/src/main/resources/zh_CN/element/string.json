@@ -1,0 +1,12 @@
+{
+  "string": [
+    {
+      "name": "reason_microphone",
+      "value": "用于 Paseo 语音模式（Voice Mode）麦克风输入"
+    },
+    {
+      "name": "reason_camera",
+      "value": "用于网页端或插件请求摄像头拍摄"
+    }
+  ]
+}

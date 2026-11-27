@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "module description"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "description"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "label"
+    },
+    {
+      "name": "reason_microphone",
+      "value": "Used for Paseo Voice Mode audio input"
+    },
+    {
+      "name": "reason_camera",
+      "value": "Used for web camera capture if requested by plugins"
+    }
+  ]
+}

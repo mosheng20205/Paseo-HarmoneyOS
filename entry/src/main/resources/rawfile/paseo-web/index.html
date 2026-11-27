@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="robots" content="noindex,nofollow" />
+    <meta name="theme-color" content="#181B1A" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Paseo" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover"
+    />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <title>Paseo</title>
+    <!-- The `react-native-web` recommended style reset: https://necolas.github.io/react-native-web/docs/setup/#root-element -->
+    <style id="expo-reset">
+      /* Keep the app shell fixed to the viewport. */
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        overscroll-behavior: none;
+      }
+      /* These styles smooth text rendering in the app shell. */
+      body {
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+      /* Prevent white flash before React mounts */
+      @media (prefers-color-scheme: dark) {
+        html,
+        body {
+          background-color: #181b1a;
+        }
+      }
+      /* These styles make the root element full-height */
+      #root {
+        display: flex;
+        width: 100%;
+        height: 100%;
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        overflow: hidden;
+      }
+    </style>
+    <style>
+      button,
+      a,
+      input,
+      textarea,
+      select,
+      [role="button"],
+      [role="link"],
+      [role="textbox"],
+      [role="combobox"],
+      [role="tab"],
+      [role="switch"],
+      [role="checkbox"],
+      [role="slider"],
+      [role="menuitem"],
+      [tabindex],
+      [data-window-no-drag],
+      [contenteditable="true"] {
+        -webkit-app-region: no-drag !important;
+      }
+
+      /* Electron does not clip app-region rectangles to scroll viewports.
+         Content-only viewports emit no window regions, including from their
+         controls. Visible controls here use normal DOM hit testing.
+         Use initial: Blink parses the explicit value none as no-drag. */
+      [data-window-content],
+      [data-window-content] * {
+        -webkit-app-region: initial !important;
+      }
+
+      /* Suppress the browser's default focus outline — it appears on mouse
+         clicks and looks out of place against our themed surfaces. Keep a
+         themed ring for keyboard users via :focus-visible. The ring is the active
+         theme's `ring` color, exposed by Unistyles as a CSS variable; the fallback
+         only shows before the theme mounts. */
+      *:focus {
+        outline: none;
+      }
+      *:focus-visible {
+        outline: 2px solid var(--colors-ring, #20744a);
+        outline-offset: 2px;
+      }
+    </style>
+  <link rel="icon" href="/favicon.ico"/><link rel="preload" href="/_expo/static/css/xterm-3bb1704bf6cb0876640973dc0244b4cb.css" as="style">
+<link rel="stylesheet" href="/_expo/static/css/xterm-3bb1704bf6cb0876640973dc0244b4cb.css">
+    <script>
+      (function () {
+        if (window.__paseoTcpUrlPatched) return;
+        window.__paseoTcpUrlPatched = true;
+        var NativeURL = window.URL;
+        try {
+          var probe = new NativeURL('tcp://127.0.0.1:6767');
+          if (probe.hostname === '127.0.0.1' && probe.port === '6767') return;
+        } catch (e) {}
+        function formatTcp(inner) {
+          var s = inner.toString().replace(/^http:/i, 'tcp:');
+          if (inner.pathname === '/') {
+            s = s.replace(/^(tcp:\/\/[^/?#]+)\//i, '$1');
+          }
+          return s;
+        }
+        function PatchedURL(input, base) {
+          var str = String(input);
+          if (base === undefined && /^tcp:\/\//i.test(str)) {
+            var inner = new NativeURL('http://' + str.slice(6));
+            return {
+              protocol: 'tcp:',
+              get hostname() { return inner.hostname; },
+              set hostname(v) { inner.hostname = v; },
+              get host() { return inner.host; },
+              set host(v) { inner.host = v; },
+              get port() { return inner.port; },
+              set port(v) { inner.port = v; },
+              get username() { return inner.username; },
+              get password() { return inner.password; },
+              get pathname() { return inner.pathname === '/' ? '' : inner.pathname; },
+              get search() { return inner.search; },
+              get searchParams() { return inner.searchParams; },
+              get hash() { return inner.hash; },
+              get origin() { return 'null'; },
+              get href() { return formatTcp(inner); },
+              toString: function () { return formatTcp(inner); },
+              toJSON: function () { return formatTcp(inner); }
+            };
+          }
+          return base !== undefined ? new NativeURL(input, base) : new NativeURL(input);
+        }
+        PatchedURL.prototype = NativeURL.prototype;
+        if (NativeURL.createObjectURL) PatchedURL.createObjectURL = NativeURL.createObjectURL.bind(NativeURL);
+        if (NativeURL.revokeObjectURL) PatchedURL.revokeObjectURL = NativeURL.revokeObjectURL.bind(NativeURL);
+        if (NativeURL.canParse) PatchedURL.canParse = NativeURL.canParse.bind(NativeURL);
+        window.URL = PatchedURL;
+      })();
+    </script>
+</head>
+  <body>
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    <div id="root"></div>
+  <script src="/_expo/static/js/web/index-68d4a2acc224f38f3ea545ea77b95cc5.js" defer></script>
+</body>
+</html>
