@@ -7,7 +7,7 @@ import { HostConfig } from '../model/HostConfig';
 import { BridgeHostCallbacks, PaseoJsBridge } from '../bridge/PaseoJsBridge';
 import { PermissionService } from '../service/PermissionService';
 import { FilePickerService } from '../service/FilePickerService';
-import { OfflineAssetService } from '../service/OfflineAssetService';
+import { OFFLINE_VIRTUAL_ORIGIN, OfflineAssetService } from '../service/OfflineAssetService';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoWebPage';
@@ -16,9 +16,9 @@ const KEY_FAB_OFFSET_X = 'fab_offset_x';
 const KEY_FAB_OFFSET_Y = 'fab_offset_y';
 const FAB_EDGE_PADDING = 8;
 const QUICK_MENU_GAP = 10;
-const QUICK_MENU_BUTTON_WIDTH = 88;
-const QUICK_MENU_WIDTH = 108;
-const QUICK_MENU_HEIGHT = 144;
+const QUICK_MENU_BUTTON_WIDTH = 96;
+const QUICK_MENU_WIDTH = 116;
+const QUICK_MENU_HEIGHT = 232;
 const CLICK_SUPPRESS_AFTER_DRAG_MS = 180;
 const MAX_RENDER_EXIT_RETRIES = 2;
 
@@ -29,7 +29,10 @@ const MAX_RENDER_EXIT_RETRIES = 2;
 @Component
 struct DraggableQuickTools {
   @Link showQuickTools: boolean;
+  @Prop transportMode: string = 'direct';
   onScan: () => void = () => {};
+  onPastePair: () => void = () => {};
+  onToggleTransport: () => void = () => {};
   onRefresh: () => void = () => {};
   onSwitchHost: () => void = () => {};
 
@@ -254,6 +257,30 @@ struct DraggableQuickTools {
           this.showQuickTools = false;
           this.onScan();
         })
+      Button('粘贴配对')
+        .width(QUICK_MENU_BUTTON_WIDTH)
+        .fontSize(13)
+        .height(36)
+        .backgroundColor('#1D4ED8')
+        .onClick(() => {
+          if (this.shouldIgnoreClick()) {
+            return;
+          }
+          this.showQuickTools = false;
+          this.onPastePair();
+        })
+      Button(this.transportMode === 'relay' ? '切局域网' : '切公网Relay')
+        .width(QUICK_MENU_BUTTON_WIDTH)
+        .fontSize(12)
+        .height(36)
+        .backgroundColor('#0F766E')
+        .onClick(() => {
+          if (this.shouldIgnoreClick()) {
+            return;
+          }
+          this.showQuickTools = false;
+          this.onToggleTransport();
+        })
       Button('刷新页面')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(13)
@@ -350,16 +377,39 @@ export struct PaseoWebPage {
   @State loadProgress: number = 0;
   @State isLoading: boolean = true;
   @State showQuickTools: boolean = false;
+  @State showPairSheet: boolean = false;
+  @State pairInputText: string = '';
+  @State transportMode: string = 'direct';
   @State loadErrorText: string = '';
 
   private webController: webview.WebviewController = new webview.WebviewController();
   private bridge: PaseoJsBridge | null = null;
   private abilityContext: common.UIAbilityContext | null = null;
   private renderExitRetryCount: number = 0;
+  private readonly documentStartScripts: Array<ScriptItem> = [
+    { script: PaseoJsBridge.getDocumentStartScript(), scriptRules: ['*'] }
+  ];
+
+  private isOfflineModeHost(): boolean {
+    return this.host.id === 'builtin-offline' || this.host.id === 'official-relay';
+  }
+
+  private getInitialWebUrl(): string {
+    if (!this.isOfflineModeHost()) {
+      return this.host.url;
+    }
+    const raw = this.host.url;
+    if (raw.indexOf('#offer=') >= 0 || raw.indexOf('#connect=') >= 0) {
+      return raw;
+    }
+    const mode = this.host.id === 'official-relay' ? 'relay' : 'direct';
+    return `${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${mode}`;
+  }
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.abilityContext = ctx;
+    this.transportMode = this.host.id === 'official-relay' ? 'relay' : 'direct';
 
     const callbacks: BridgeHostCallbacks = {
       onRequestGoHome: () => {
@@ -383,16 +433,84 @@ export struct PaseoWebPage {
     }
   }
 
-  private handleScannedPayload(rawValue: string): void {
+  private toggleTransportMode(): void {
+    const nextMode = this.transportMode === 'relay' ? 'direct' : 'relay';
+    this.transportMode = nextMode;
+    this.showToast(nextMode === 'relay' ? '已切换为公网优先（E2EE Relay）' : '已切换为局域网优先');
+    try {
+      if (this.isOfflineModeHost()) {
+        this.webController.loadUrl(`${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${nextMode}&net_ts=${Date.now()}`);
+      } else {
+        this.webController.refresh();
+      }
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.error(DOMAIN, TAG, 'reload after transport toggle failed: %{public}s', err.message);
+    }
+  }
+
+  private buildOfflinePairingUrl(rawValue: string): string | null {
     const trimmed = rawValue.trim();
+    if (trimmed.length === 0) {
+      return null;
+    }
+    const lower = trimmed.toLowerCase();
+    const offerIdx = lower.indexOf('#offer=');
+    if (offerIdx >= 0) {
+      const fragment = trimmed.substring(offerIdx);
+      return `${OFFLINE_VIRTUAL_ORIGIN}/?pair_ts=${Date.now()}${fragment}`;
+    }
+    const connectIdx = lower.indexOf('#connect=');
+    if (connectIdx >= 0) {
+      const fragment = trimmed.substring(connectIdx);
+      return `${OFFLINE_VIRTUAL_ORIGIN}/?pair_ts=${Date.now()}${fragment}`;
+    }
+    if (lower.startsWith('relay://')) {
+      return `${OFFLINE_VIRTUAL_ORIGIN}/?pair_ts=${Date.now()}#connect=${encodeURIComponent(trimmed)}`;
+    }
+    return null;
+  }
+
+  private importPairingPayload(rawValue: string): boolean {
+    const trimmed = rawValue.trim();
+    if (trimmed.length === 0) {
+      this.showToast('请输入配对链接或 relay:// 地址');
+      return false;
+    }
+
+    const offlinePairUrl = this.buildOfflinePairingUrl(trimmed);
+    if (offlinePairUrl !== null) {
+      this.showToast('正在导入配对连接...');
+      try {
+        // 使用 ?pair_ts= 强制真实文档导航，避免同域 #hash 变化不触发 SPA OfferLinkListener
+        this.webController.loadUrl(offlinePairUrl);
+        return true;
+      } catch (e) {
+        const err = e as BusinessError;
+        hilog.error(DOMAIN, TAG, 'loadUrl pairing payload failed: %{public}s', err.message);
+        this.showToast('导入配对链接失败，请重试');
+        return false;
+      }
+    }
+
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       this.showToast('识别到配对链接，正在跳转...');
       try {
         this.webController.loadUrl(trimmed);
+        return true;
       } catch (e) {
         const err = e as BusinessError;
         hilog.error(DOMAIN, TAG, 'loadUrl after scan failed: %{public}s', err.message);
+        return false;
       }
+    }
+
+    return false;
+  }
+
+  private handleScannedPayload(rawValue: string): void {
+    const trimmed = rawValue.trim();
+    if (this.importPairingPayload(trimmed)) {
       return;
     }
 
@@ -404,6 +522,63 @@ export struct PaseoWebPage {
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'copy scanned token failed');
     }
+  }
+
+  @Builder
+  private pairSheetBuilder() {
+    Column({ space: 14 }) {
+      Text('粘贴配对链接')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#F8FAFC')
+        .width('100%')
+
+      Text('支持 https://app.paseo.sh/#offer=... 或 relay://... 连接串，导入后将自动合并到同一主机。')
+        .fontSize(12)
+        .fontColor('#94A3B8')
+        .width('100%')
+
+      TextArea({ placeholder: '长按此处粘贴配对链接或 relay:// URI', text: this.pairInputText })
+        .placeholderColor('#64748B')
+        .fontColor('#F8FAFC')
+        .backgroundColor('#1E293B')
+        .borderRadius(10)
+        .height(108)
+        .width('100%')
+        .onChange((val: string) => {
+          this.pairInputText = val;
+        })
+
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(42)
+          .fontSize(15)
+          .backgroundColor('#334155')
+          .fontColor('#E2E8F0')
+          .onClick(() => {
+            this.showPairSheet = false;
+          })
+
+        Button('立即配对')
+          .layoutWeight(1)
+          .height(42)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor('#2563EB')
+          .fontColor('#FFFFFF')
+          .onClick(() => {
+            if (this.importPairingPayload(this.pairInputText)) {
+              this.pairInputText = '';
+              this.showPairSheet = false;
+            }
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 20, bottom: this.safeBottom + 24 })
+    .backgroundColor('#0F172A')
   }
 
   private showToast(message: string): void {
@@ -467,7 +642,7 @@ export struct PaseoWebPage {
             .justifyContent(FlexAlign.Center)
             .backgroundColor('#0F1117')
           } else {
-            Web({ src: this.host.url, controller: this.webController })
+            Web({ src: this.getInitialWebUrl(), controller: this.webController })
               .width('100%')
               .layoutWeight(1)
               .backgroundColor('#0F1117')
@@ -481,13 +656,15 @@ export struct PaseoWebPage {
               .mediaPlayGestureAccess(false)
               .cacheMode(CacheMode.Default)
               .mixedMode(this.host.allowMixedContent ? MixedMode.All : MixedMode.None)
-              // 离线内置前端：仅在内置离线模式下拦截 https://app.paseo.sh/* 从 rawfile/paseo-web 提供静态资源（含 WASM），且自动通过 Paseo Daemon 默认 Origin 校验
+              // 离线内置前端：在局域网优先与公网 E2EE Relay 模式下均从 rawfile/paseo-web 提供静态资源（含 WASM），避免公网弱网拉取前端失败
               .onInterceptRequest((event): WebResourceResponse | null => {
-                if (!event || this.host.id !== 'builtin-offline') {
+                if (!event || !this.isOfflineModeHost()) {
                   return null;
                 }
                 return OfflineAssetService.intercept(this.abilityContext, event.request.getRequestUrl());
               })
+              // 在页面脚本执行前注入 tcp:// 与 relay:// URL 解析垫片
+              .runJavaScriptOnDocumentStart(this.documentStartScripts)
               // 注入原生 JSBridge：window.paseoOhos
               .javaScriptProxy({
                 object: this.bridge as object,
@@ -591,10 +768,18 @@ export struct PaseoWebPage {
         // 轻量可折叠、可自由拖动悬浮工具球（独立子组件隔离渲染与手势）
         DraggableQuickTools({
           showQuickTools: $showQuickTools,
+          transportMode: this.transportMode,
           onScan: () => {
             if (this.bridge) {
               this.bridge.startNativeScan('');
             }
+          },
+          onPastePair: () => {
+            this.pairInputText = '';
+            this.showPairSheet = true;
+          },
+          onToggleTransport: () => {
+            this.toggleTransportMode();
           },
           onRefresh: () => {
             this.webController.refresh();
@@ -606,10 +791,20 @@ export struct PaseoWebPage {
       }
       .width('100%')
       .height('100%')
+      .bindSheet($$this.showPairSheet, this.pairSheetBuilder(), {
+        detents: [SheetSize.MEDIUM],
+        preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
+        backgroundColor: '#0F172A',
+        dragBar: true
+      })
     }
     .hideTitleBar(true)
     // 桥接点 3：拦截系统侧滑返回手势，优先在 SPA 内部回退
     .onBackPressed((): boolean => {
+      if (this.showPairSheet) {
+        this.showPairSheet = false;
+        return true;
+      }
       if (this.showQuickTools) {
         this.showQuickTools = false;
         return true;

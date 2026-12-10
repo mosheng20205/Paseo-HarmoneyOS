@@ -3,6 +3,7 @@ import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HostConfig, HostStore } from '../model/HostConfig';
+import { OFFLINE_VIRTUAL_ORIGIN } from '../service/OfflineAssetService';
 import { PaseoWebPage } from './PaseoWebPage';
 
 const DOMAIN = 0x0000;
@@ -108,7 +109,23 @@ struct Index {
     try {
       const res: scanBarcode.ScanResult = await scanBarcode.startScanForResult(this.abilityContext, options);
       const scanned = res.originalValue ? res.originalValue.trim() : '';
-      if (scanned.startsWith('http://') || scanned.startsWith('https://')) {
+      const lower = scanned.toLowerCase();
+      const offerIdx = lower.indexOf('#offer=');
+      const connectIdx = lower.indexOf('#connect=');
+      if (offerIdx >= 0 || connectIdx >= 0 || lower.startsWith('relay://')) {
+        const fragment = offerIdx >= 0
+          ? scanned.substring(offerIdx)
+          : (connectIdx >= 0 ? scanned.substring(connectIdx) : `#connect=${encodeURIComponent(scanned)}`);
+        const offlineHost = new HostConfig(
+          'builtin-offline',
+          'Paseo 内置离线前端 (直连局域网 Daemon)',
+          `${OFFLINE_VIRTUAL_ORIGIN}/?pair_ts=${Date.now()}${fragment}`,
+          true,
+          true,
+          true
+        );
+        this.openHost(offlineHost);
+      } else if (scanned.startsWith('http://') || scanned.startsWith('https://')) {
         const tempHost = new HostConfig(
           `scan_${Date.now()}`,
           '扫码直连会话',

@@ -186,66 +186,140 @@ export class PaseoJsBridge {
   }
 
   /**
+   * 在文档脚本执行前通过 runJavaScriptOnDocumentStart 注入：
+   * 兼容 ArkWeb 内核对非标准协议 tcp:// 与 relay:// 的 URL.hostname / port 解析为空的问题
+   */
+  public static getDocumentStartScript(): string {
+    return `
+      (function() {
+        if (window.__paseoCustomUrlPatched) return;
+        window.__paseoCustomUrlPatched = true;
+        var NativeURL = window.URL;
+        var needsPatch = true;
+        try {
+          var pTcp = new NativeURL('tcp://127.0.0.1:6767');
+          var pRelay = new NativeURL('relay://relay.paseo.sh:443/srv_probe?key=abc&ssl=true');
+          if (
+            pTcp.hostname === '127.0.0.1' && pTcp.port === '6767' &&
+            pRelay.hostname === 'relay.paseo.sh' && pRelay.port === '443' &&
+            pRelay.pathname === '/srv_probe' && pRelay.searchParams.get('key') === 'abc'
+          ) {
+            needsPatch = false;
+          }
+        } catch (e) {}
+        if (!needsPatch) return;
+
+        var PatchedURL = function(input, base) {
+          var str = String(input);
+          var match = base === undefined ? str.match(/^(tcp|relay):\\/\\//i) : null;
+          if (match) {
+            var schemeLower = match[1].toLowerCase();
+            var schemeColon = schemeLower + ':';
+            var rest = str.slice(match[0].length);
+            var inner = new NativeURL('http://' + rest);
+            var authEnd = rest.search(/[/?#]/);
+            var rawAuthority = authEnd >= 0 ? rest.slice(0, authEnd) : rest;
+            var explicitPort80 = /:80$/i.test(rawAuthority) && inner.port === '';
+            var resolvedPort = explicitPort80 ? '80' : inner.port;
+            var resolvedHost = explicitPort80 ? (inner.hostname + ':80') : inner.host;
+            var formatCustom = function() {
+              var s = inner.toString().replace(/^http:/i, schemeColon);
+              if (explicitPort80) {
+                s = s.replace(new RegExp('^(' + schemeLower + ':\\/\\/[^/?#:]+)', 'i'), '$1:80');
+              }
+              if (schemeLower === 'tcp' && inner.pathname === '/') {
+                s = s.replace(/^(tcp:\\/\\/[^/?#]+)\\//i, '$1');
+              }
+              return s;
+            };
+            return {
+              protocol: schemeColon,
+              get hostname() { return inner.hostname; },
+              set hostname(v) { inner.hostname = v; },
+              get host() { return resolvedHost; },
+              set host(v) { inner.host = v; },
+              get port() { return resolvedPort; },
+              set port(v) { inner.port = v; },
+              get username() { return inner.username; },
+              set username(v) { inner.username = v; },
+              get password() { return inner.password; },
+              set password(v) { inner.password = v; },
+              get pathname() { return (schemeLower === 'tcp' && inner.pathname === '/') ? '' : inner.pathname; },
+              set pathname(v) { inner.pathname = v; },
+              get search() { return inner.search; },
+              set search(v) { inner.search = v; },
+              get searchParams() { return inner.searchParams; },
+              get hash() { return inner.hash; },
+              set hash(v) { inner.hash = v; },
+              get origin() { return 'null'; },
+              get href() { return formatCustom(); },
+              toString: function() { return formatCustom(); },
+              toJSON: function() { return formatCustom(); }
+            };
+          }
+          return base !== undefined ? new NativeURL(input, base) : new NativeURL(input);
+        };
+        PatchedURL.prototype = NativeURL.prototype;
+        if (NativeURL.createObjectURL) PatchedURL.createObjectURL = NativeURL.createObjectURL.bind(NativeURL);
+        if (NativeURL.revokeObjectURL) PatchedURL.revokeObjectURL = NativeURL.revokeObjectURL.bind(NativeURL);
+        if (NativeURL.canParse) PatchedURL.canParse = NativeURL.canParse.bind(NativeURL);
+        window.URL = PatchedURL;
+      })();
+      (function() {
+        try {
+          var params = new URLSearchParams(window.location.search || '');
+          var mode = params.get('prefer');
+          if (mode !== 'relay' && mode !== 'direct') return;
+          var targetType = mode === 'relay' ? 'relay' : 'directTcp';
+          var key = '@paseo:daemon-registry';
+          var raw = window.localStorage.getItem(key);
+          if (!raw) return;
+          var hosts = JSON.parse(raw);
+          if (!Array.isArray(hosts) || hosts.length === 0) return;
+          var changed = false;
+          for (var i = 0; i < hosts.length; i++) {
+            var h = hosts[i];
+            if (!h || !Array.isArray(h.connections) || h.connections.length === 0) continue;
+            var matchIdx = -1;
+            for (var j = 0; j < h.connections.length; j++) {
+              var c = h.connections[j];
+              if (c && c.type === targetType) {
+                matchIdx = j;
+                break;
+              }
+            }
+            if (matchIdx >= 0) {
+              var target = h.connections[matchIdx];
+              if (h.preferredConnectionId !== target.id || matchIdx !== 0) {
+                h.preferredConnectionId = target.id;
+                if (matchIdx > 0) {
+                  h.connections.splice(matchIdx, 1);
+                  h.connections.unshift(target);
+                }
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            window.localStorage.setItem(key, JSON.stringify(hosts));
+          }
+        } catch (e) {}
+      })();
+    `;
+  }
+
+  /**
    * 在页面加载完毕后注入两个实用增强：
    * 1) window.paseoOhosAsync：基于 Promise 的异步桥接封装（如 await window.paseoOhosAsync.scanPairingQR()）
    * 2) window.Notification 垫片：让未经修改的 Paseo Web UI 或插件调用标准 Web Notification 时，自动转为鸿蒙原生通知
    */
   public injectRuntimeBootstrap(): void {
+    const urlPatch = PaseoJsBridge.getDocumentStartScript();
     const script = `
+      ${urlPatch}
       (function() {
         if (window.__paseoOhosBootstrapped) return;
         window.__paseoOhosBootstrapped = true;
-
-        // 兼容 ArkWeb 内核对非标准协议 tcp:// 的 URL.hostname 解析为空的问题
-        if (!window.__paseoTcpUrlPatched) {
-          window.__paseoTcpUrlPatched = true;
-          var NativeURL = window.URL;
-          var needsPatch = true;
-          try {
-            var probe = new NativeURL('tcp://127.0.0.1:6767');
-            if (probe.hostname === '127.0.0.1' && probe.port === '6767') needsPatch = false;
-          } catch (e) {}
-          if (needsPatch) {
-            var formatTcp = function(inner) {
-              var s = inner.toString().replace(/^http:/i, 'tcp:');
-              if (inner.pathname === '/') {
-                s = s.replace(/^(tcp:\\/\\/[^/?#]+)\\//i, '$1');
-              }
-              return s;
-            };
-            var PatchedURL = function(input, base) {
-              var str = String(input);
-              if (base === undefined && /^tcp:\\/\\//i.test(str)) {
-                var inner = new NativeURL('http://' + str.slice(6));
-                return {
-                  protocol: 'tcp:',
-                  get hostname() { return inner.hostname; },
-                  set hostname(v) { inner.hostname = v; },
-                  get host() { return inner.host; },
-                  set host(v) { inner.host = v; },
-                  get port() { return inner.port; },
-                  set port(v) { inner.port = v; },
-                  get username() { return inner.username; },
-                  get password() { return inner.password; },
-                  get pathname() { return inner.pathname === '/' ? '' : inner.pathname; },
-                  get search() { return inner.search; },
-                  get searchParams() { return inner.searchParams; },
-                  get hash() { return inner.hash; },
-                  get origin() { return 'null'; },
-                  get href() { return formatTcp(inner); },
-                  toString: function() { return formatTcp(inner); },
-                  toJSON: function() { return formatTcp(inner); }
-                };
-              }
-              return base !== undefined ? new NativeURL(input, base) : new NativeURL(input);
-            };
-            PatchedURL.prototype = NativeURL.prototype;
-            if (NativeURL.createObjectURL) PatchedURL.createObjectURL = NativeURL.createObjectURL.bind(NativeURL);
-            if (NativeURL.revokeObjectURL) PatchedURL.revokeObjectURL = NativeURL.revokeObjectURL.bind(NativeURL);
-            if (NativeURL.canParse) PatchedURL.canParse = NativeURL.canParse.bind(NativeURL);
-            window.URL = PatchedURL;
-          }
-        }
 
         var pending = {};
         var seq = 1;

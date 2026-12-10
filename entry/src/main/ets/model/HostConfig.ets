@@ -47,7 +47,18 @@ export class HostStore {
   private static createBuiltinOfflineHost(): HostConfig {
     return new HostConfig(
       'builtin-offline',
-      'Paseo 内置离线前端 (直连局域网 Daemon)',
+      'Paseo 局域网优先（离线前端 · 自动回退公网）',
+      OFFLINE_ENTRY_URL,
+      true,
+      true,
+      true
+    );
+  }
+
+  private static createOfficialRelayHost(): HostConfig {
+    return new HostConfig(
+      'official-relay',
+      'Paseo 公网优先（离线前端 · E2EE Relay）',
       OFFLINE_ENTRY_URL,
       true,
       true,
@@ -58,14 +69,7 @@ export class HostStore {
   private static getDefaultHosts(): Array<HostConfig> {
     return [
       HostStore.createBuiltinOfflineHost(),
-      new HostConfig(
-        'official-relay',
-        'Paseo 官方托管端 (E2EE Relay)',
-        'https://app.paseo.sh',
-        false,
-        false,
-        true
-      ),
+      HostStore.createOfficialRelayHost(),
       new HostConfig(
         'local-daemon-demo',
         '局域网 Daemon 示例 (请改为你的内网 IP)',
@@ -94,20 +98,34 @@ export class HostStore {
         const item = parsed[i];
         if (item && item.url) {
           const id = item.id ? item.id : `host_${i}`;
+          let name = item.name ? item.name : '未命名主机';
           let url = item.url;
+          let allowMixed = item.allowMixedContent === true;
+          let ignoreSsl = item.ignoreSslErrors === true;
           if (id === 'builtin-offline') {
             hasBuiltin = true;
-            if (url !== OFFLINE_ENTRY_URL) {
+            if (url !== OFFLINE_ENTRY_URL || name === 'Paseo 内置离线前端 (直连局域网 Daemon)') {
               url = OFFLINE_ENTRY_URL;
+              name = 'Paseo 局域网优先（离线前端 · 自动回退公网）';
+              allowMixed = true;
+              ignoreSsl = true;
+              migrated = true;
+            }
+          } else if (id === 'official-relay') {
+            if (url !== OFFLINE_ENTRY_URL || !allowMixed || name === 'Paseo 官方托管端 (E2EE Relay)') {
+              url = OFFLINE_ENTRY_URL;
+              name = 'Paseo 公网优先（离线前端 · E2EE Relay）';
+              allowMixed = true;
+              ignoreSsl = true;
               migrated = true;
             }
           }
           list.push(new HostConfig(
             id,
-            item.name ? item.name : '未命名主机',
+            name,
             url,
-            item.allowMixedContent === true,
-            item.ignoreSslErrors === true,
+            allowMixed,
+            ignoreSsl,
             item.nativeSafeAreaSpacer !== false
           ));
         }
