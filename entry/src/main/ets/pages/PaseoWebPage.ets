@@ -16,9 +16,9 @@ const KEY_FAB_OFFSET_X = 'fab_offset_x';
 const KEY_FAB_OFFSET_Y = 'fab_offset_y';
 const FAB_EDGE_PADDING = 8;
 const QUICK_MENU_GAP = 10;
-const QUICK_MENU_BUTTON_WIDTH = 96;
-const QUICK_MENU_WIDTH = 116;
-const QUICK_MENU_HEIGHT = 232;
+const QUICK_MENU_BUTTON_WIDTH = 98;
+const QUICK_MENU_WIDTH = 118;
+const QUICK_MENU_HEIGHT = 288;
 const CLICK_SUPPRESS_AFTER_DRAG_MS = 180;
 const MAX_RENDER_EXIT_RETRIES = 2;
 
@@ -32,7 +32,7 @@ struct DraggableQuickTools {
   @Prop transportMode: string = 'direct';
   onScan: () => void = () => {};
   onPastePair: () => void = () => {};
-  onToggleTransport: () => void = () => {};
+  onSelectTransport: (mode: string) => void = (_mode: string) => {};
   onRefresh: () => void = () => {};
   onSwitchHost: () => void = () => {};
 
@@ -244,11 +244,11 @@ struct DraggableQuickTools {
 
   @Builder
   private quickMenuCard() {
-    Column({ space: 8 }) {
+    Column({ space: 6 }) {
       Button('扫码配对')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(13)
-        .height(36)
+        .height(34)
         .backgroundColor('#2563EB')
         .onClick(() => {
           if (this.shouldIgnoreClick()) {
@@ -260,7 +260,7 @@ struct DraggableQuickTools {
       Button('粘贴配对')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(13)
-        .height(36)
+        .height(34)
         .backgroundColor('#1D4ED8')
         .onClick(() => {
           if (this.shouldIgnoreClick()) {
@@ -269,22 +269,46 @@ struct DraggableQuickTools {
           this.showQuickTools = false;
           this.onPastePair();
         })
-      Button(this.transportMode === 'relay' ? '切局域网' : '切公网Relay')
+      Button(this.transportMode === 'direct' ? '● 局域网' : '局域网直连')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(12)
-        .height(36)
-        .backgroundColor('#0F766E')
+        .height(32)
+        .backgroundColor(this.transportMode === 'direct' ? '#0F766E' : '#1E293B')
         .onClick(() => {
           if (this.shouldIgnoreClick()) {
             return;
           }
           this.showQuickTools = false;
-          this.onToggleTransport();
+          this.onSelectTransport('direct');
+        })
+      Button(this.transportMode === 'relay' ? '● 公网Relay' : '公网 Relay')
+        .width(QUICK_MENU_BUTTON_WIDTH)
+        .fontSize(12)
+        .height(32)
+        .backgroundColor(this.transportMode === 'relay' ? '#0F766E' : '#1E293B')
+        .onClick(() => {
+          if (this.shouldIgnoreClick()) {
+            return;
+          }
+          this.showQuickTools = false;
+          this.onSelectTransport('relay');
+        })
+      Button(this.transportMode === 'tunnel' ? '● CF隧道' : 'CF 隧道')
+        .width(QUICK_MENU_BUTTON_WIDTH)
+        .fontSize(12)
+        .height(32)
+        .backgroundColor(this.transportMode === 'tunnel' ? '#D97706' : '#1E293B')
+        .onClick(() => {
+          if (this.shouldIgnoreClick()) {
+            return;
+          }
+          this.showQuickTools = false;
+          this.onSelectTransport('tunnel');
         })
       Button('刷新页面')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(13)
-        .height(36)
+        .height(34)
         .backgroundColor('#334155')
         .onClick(() => {
           if (this.shouldIgnoreClick()) {
@@ -296,7 +320,7 @@ struct DraggableQuickTools {
       Button('切换主机')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(13)
-        .height(36)
+        .height(34)
         .backgroundColor('#334155')
         .onClick(() => {
           if (this.shouldIgnoreClick()) {
@@ -391,7 +415,19 @@ export struct PaseoWebPage {
   ];
 
   private isOfflineModeHost(): boolean {
-    return this.host.id === 'builtin-offline' || this.host.id === 'official-relay';
+    return this.host.id === 'builtin-offline' ||
+      this.host.id === 'official-relay' ||
+      this.host.id === 'cloudflare-tunnel';
+  }
+
+  private getInitialTransportMode(): string {
+    if (this.host.id === 'cloudflare-tunnel') {
+      return 'tunnel';
+    }
+    if (this.host.id === 'official-relay') {
+      return 'relay';
+    }
+    return 'direct';
   }
 
   private getInitialWebUrl(): string {
@@ -402,14 +438,13 @@ export struct PaseoWebPage {
     if (raw.indexOf('#offer=') >= 0 || raw.indexOf('#connect=') >= 0) {
       return raw;
     }
-    const mode = this.host.id === 'official-relay' ? 'relay' : 'direct';
-    return `${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${mode}`;
+    return `${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${this.getInitialTransportMode()}`;
   }
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.abilityContext = ctx;
-    this.transportMode = this.host.id === 'official-relay' ? 'relay' : 'direct';
+    this.transportMode = this.getInitialTransportMode();
 
     const callbacks: BridgeHostCallbacks = {
       onRequestGoHome: () => {
@@ -433,10 +468,15 @@ export struct PaseoWebPage {
     }
   }
 
-  private toggleTransportMode(): void {
-    const nextMode = this.transportMode === 'relay' ? 'direct' : 'relay';
+  private switchTransportMode(nextMode: string): void {
     this.transportMode = nextMode;
-    this.showToast(nextMode === 'relay' ? '已切换为公网优先（E2EE Relay）' : '已切换为局域网优先');
+    let toastLabel = '已切换为局域网优先';
+    if (nextMode === 'relay') {
+      toastLabel = '已切换为公网优先（E2EE Relay）';
+    } else if (nextMode === 'tunnel') {
+      toastLabel = '已切换为 Cloudflare 隧道（paseo.msimgimg.xyz）';
+    }
+    this.showToast(toastLabel);
     try {
       if (this.isOfflineModeHost()) {
         this.webController.loadUrl(`${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${nextMode}&net_ts=${Date.now()}`);
@@ -445,7 +485,7 @@ export struct PaseoWebPage {
       }
     } catch (e) {
       const err = e as BusinessError;
-      hilog.error(DOMAIN, TAG, 'reload after transport toggle failed: %{public}s', err.message);
+      hilog.error(DOMAIN, TAG, 'reload after transport switch failed: %{public}s', err.message);
     }
   }
 
@@ -778,8 +818,8 @@ export struct PaseoWebPage {
             this.pairInputText = '';
             this.showPairSheet = true;
           },
-          onToggleTransport: () => {
-            this.toggleTransportMode();
+          onSelectTransport: (mode: string) => {
+            this.switchTransportMode(mode);
           },
           onRefresh: () => {
             this.webController.refresh();

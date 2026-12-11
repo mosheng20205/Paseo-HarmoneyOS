@@ -8,6 +8,10 @@ import { LiveViewAdapter } from '../service/LiveViewService';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoJsBridge';
+const BUILTIN_DAEMON_SERVER_ID = 'srv_dYbiDEut--6v';
+const BUILTIN_DAEMON_PASSWORD = '462030';
+const BUILTIN_CF_TUNNEL_ENDPOINT = 'paseo.msimgimg.xyz:443';
+const BUILTIN_LAN_ENDPOINT = '192.168.3.14:6767';
 
 export interface SafeAreaPayload {
   top: number;
@@ -267,23 +271,94 @@ export class PaseoJsBridge {
       })();
       (function() {
         try {
+          var serverId = ${JSON.stringify(BUILTIN_DAEMON_SERVER_ID)};
+          var daemonPassword = ${JSON.stringify(BUILTIN_DAEMON_PASSWORD)};
+          var tunnelEndpoint = ${JSON.stringify(BUILTIN_CF_TUNNEL_ENDPOINT)};
+          var tunnelConnId = 'direct:' + tunnelEndpoint;
+          var lanEndpoint = ${JSON.stringify(BUILTIN_LAN_ENDPOINT)};
+          var lanConnId = 'direct:' + lanEndpoint;
           var params = new URLSearchParams(window.location.search || '');
           var mode = params.get('prefer');
-          if (mode !== 'relay' && mode !== 'direct') return;
-          var targetType = mode === 'relay' ? 'relay' : 'directTcp';
           var key = '@paseo:daemon-registry';
           var raw = window.localStorage.getItem(key);
-          if (!raw) return;
-          var hosts = JSON.parse(raw);
-          if (!Array.isArray(hosts) || hosts.length === 0) return;
+          var hosts = [];
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) hosts = parsed;
+          }
           var changed = false;
+          var nowIso = new Date().toISOString();
+
+          // 若本地注册表为空，自动初始化内置主机（含局域网与 Cloudflare 隧道双直连及内置密码）
+          if (hosts.length === 0) {
+            hosts.push({
+              serverId: serverId,
+              label: 'DESKTOP-19TE7GR',
+              password: daemonPassword,
+              appearance: { color: '#3b82f6', icon: 'laptop' },
+              lifecycle: {},
+              connections: [
+                { id: lanConnId, type: 'directTcp', endpoint: lanEndpoint, useTls: false },
+                { id: tunnelConnId, type: 'directTcp', endpoint: tunnelEndpoint, useTls: true }
+              ],
+              preferredConnectionId: mode === 'tunnel' ? tunnelConnId : lanConnId,
+              createdAt: nowIso,
+              updatedAt: nowIso
+            });
+            changed = true;
+          }
+
           for (var i = 0; i < hosts.length; i++) {
             var h = hosts[i];
-            if (!h || !Array.isArray(h.connections) || h.connections.length === 0) continue;
+            if (!h || !Array.isArray(h.connections)) continue;
+            var isTargetHost = (h.serverId === serverId) || (hosts.length === 1);
+            if (isTargetHost) {
+              // 1. 内置 Daemon 访问密码，免手动输入
+              if (daemonPassword && h.password !== daemonPassword) {
+                h.password = daemonPassword;
+                h.updatedAt = nowIso;
+                changed = true;
+              }
+              // 2. 自动补齐 Cloudflare Tunnel 直连端点（directTcp + TLS）
+              var hasTunnelConn = false;
+              for (var k = 0; k < h.connections.length; k++) {
+                var conn = h.connections[k];
+                if (conn && conn.type === 'directTcp' && conn.endpoint === tunnelEndpoint) {
+                  hasTunnelConn = true;
+                  if (conn.useTls !== true) {
+                    conn.useTls = true;
+                    changed = true;
+                  }
+                  break;
+                }
+              }
+              if (!hasTunnelConn) {
+                h.connections.push({
+                  id: tunnelConnId,
+                  type: 'directTcp',
+                  endpoint: tunnelEndpoint,
+                  useTls: true
+                });
+                h.updatedAt = nowIso;
+                changed = true;
+              }
+            }
+
+            // 3. 按卡片或悬浮球选择的通道调整优先连接（direct / relay / tunnel）
+            if (mode !== 'relay' && mode !== 'direct' && mode !== 'tunnel') continue;
             var matchIdx = -1;
             for (var j = 0; j < h.connections.length; j++) {
               var c = h.connections[j];
-              if (c && c.type === targetType) {
+              if (!c) continue;
+              if (mode === 'relay' && c.type === 'relay') {
+                matchIdx = j;
+                break;
+              }
+              if (mode === 'tunnel' && c.type === 'directTcp' && (c.endpoint === tunnelEndpoint || c.useTls === true)) {
+                matchIdx = j;
+                if (c.endpoint === tunnelEndpoint) break;
+              }
+              if (mode === 'direct' && c.type === 'directTcp' && !c.useTls) {
                 matchIdx = j;
                 break;
               }
@@ -296,6 +371,7 @@ export class PaseoJsBridge {
                   h.connections.splice(matchIdx, 1);
                   h.connections.unshift(target);
                 }
+                h.updatedAt = nowIso;
                 changed = true;
               }
             }

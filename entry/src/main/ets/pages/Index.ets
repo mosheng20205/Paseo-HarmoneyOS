@@ -157,6 +157,19 @@ struct Index {
     this.draftNativeSpacer = true;
   }
 
+  private getHostSubtitle(item: HostConfig): string {
+    if (item.id === 'builtin-offline') {
+      return '内网 192.168.3.14:6767 · 离线前端';
+    }
+    if (item.id === 'official-relay') {
+      return 'relay.paseo.sh:443 · 官方 E2EE 中继';
+    }
+    if (item.id === 'cloudflare-tunnel') {
+      return 'wss://paseo.msimgimg.xyz:443 · 自有域名';
+    }
+    return item.url;
+  }
+
   private getGridColumns(): number {
     if (this.breakpoint === 'lg') {
       return 3;
@@ -326,7 +339,7 @@ struct Index {
                     .fontColor('#F8FAFC')
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(item.url)
+                  Text(this.getHostSubtitle(item))
                     .fontSize(12)
                     .fontColor('#94A3B8')
                     .maxLines(1)

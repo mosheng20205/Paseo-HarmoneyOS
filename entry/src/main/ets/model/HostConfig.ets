@@ -47,7 +47,7 @@ export class HostStore {
   private static createBuiltinOfflineHost(): HostConfig {
     return new HostConfig(
       'builtin-offline',
-      'Paseo 局域网优先（离线前端 · 自动回退公网）',
+      '局域网直连（Wi-Fi 优先）',
       OFFLINE_ENTRY_URL,
       true,
       true,
@@ -58,7 +58,18 @@ export class HostStore {
   private static createOfficialRelayHost(): HostConfig {
     return new HostConfig(
       'official-relay',
-      'Paseo 公网优先（离线前端 · E2EE Relay）',
+      '公网 · Paseo 官方 Relay',
+      OFFLINE_ENTRY_URL,
+      true,
+      true,
+      true
+    );
+  }
+
+  private static createCloudflareTunnelHost(): HostConfig {
+    return new HostConfig(
+      'cloudflare-tunnel',
+      '公网 · Cloudflare 隧道',
       OFFLINE_ENTRY_URL,
       true,
       true,
@@ -70,6 +81,7 @@ export class HostStore {
     return [
       HostStore.createBuiltinOfflineHost(),
       HostStore.createOfficialRelayHost(),
+      HostStore.createCloudflareTunnelHost(),
       new HostConfig(
         'local-daemon-demo',
         '局域网 Daemon 示例 (请改为你的内网 IP)',
@@ -93,6 +105,7 @@ export class HostStore {
       const parsed = JSON.parse(rawJson) as Array<RawHostItem>;
       const list: Array<HostConfig> = [];
       let hasBuiltin = false;
+      let hasTunnel = false;
       let migrated = false;
       for (let i = 0; i < parsed.length; i++) {
         const item = parsed[i];
@@ -104,17 +117,31 @@ export class HostStore {
           let ignoreSsl = item.ignoreSslErrors === true;
           if (id === 'builtin-offline') {
             hasBuiltin = true;
-            if (url !== OFFLINE_ENTRY_URL || name === 'Paseo 内置离线前端 (直连局域网 Daemon)') {
+            if (url !== OFFLINE_ENTRY_URL ||
+              name === 'Paseo 内置离线前端 (直连局域网 Daemon)' ||
+              name === 'Paseo 局域网优先（离线前端 · 自动回退公网）') {
               url = OFFLINE_ENTRY_URL;
-              name = 'Paseo 局域网优先（离线前端 · 自动回退公网）';
+              name = '局域网直连（Wi-Fi 优先）';
               allowMixed = true;
               ignoreSsl = true;
               migrated = true;
             }
           } else if (id === 'official-relay') {
-            if (url !== OFFLINE_ENTRY_URL || !allowMixed || name === 'Paseo 官方托管端 (E2EE Relay)') {
+            if (url !== OFFLINE_ENTRY_URL || !allowMixed ||
+              name === 'Paseo 官方托管端 (E2EE Relay)' ||
+              name === 'Paseo 公网优先（离线前端 · E2EE Relay）') {
               url = OFFLINE_ENTRY_URL;
-              name = 'Paseo 公网优先（离线前端 · E2EE Relay）';
+              name = '公网 · Paseo 官方 Relay';
+              allowMixed = true;
+              ignoreSsl = true;
+              migrated = true;
+            }
+          } else if (id === 'cloudflare-tunnel') {
+            hasTunnel = true;
+            if (url !== OFFLINE_ENTRY_URL || !allowMixed ||
+              name === 'Paseo 公网直连（离线前端 · Cloudflare 隧道）') {
+              url = OFFLINE_ENTRY_URL;
+              name = '公网 · Cloudflare 隧道';
               allowMixed = true;
               ignoreSsl = true;
               migrated = true;
@@ -135,6 +162,17 @@ export class HostStore {
       }
       if (!hasBuiltin) {
         list.unshift(HostStore.createBuiltinOfflineHost());
+        migrated = true;
+      }
+      if (!hasTunnel) {
+        let insertIdx = 1;
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].id === 'official-relay') {
+            insertIdx = i + 1;
+            break;
+          }
+        }
+        list.splice(insertIdx, 0, HostStore.createCloudflareTunnelHost());
         migrated = true;
       }
       if (migrated) {
