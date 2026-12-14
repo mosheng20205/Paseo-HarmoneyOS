@@ -51,51 +51,97 @@
       }
     </style>
     <style>
-      button,
-      a,
-      input,
-      textarea,
-      select,
-      [role="button"],
-      [role="link"],
-      [role="textbox"],
-      [role="combobox"],
-      [role="tab"],
-      [role="switch"],
-      [role="checkbox"],
-      [role="slider"],
-      [role="menuitem"],
-      [tabindex],
+      /* Only interactive controls that can overlap a window drag surface
+         emit -webkit-app-region: no-drag. Controls in ordinary window content
+         rely on normal DOM hit testing so scrolled viewports and parked
+         browser webviews never emit unclipped no-drag boxes over the titlebar. */
+      :is(
+          [data-window-drag-region] ~ *,
+          [style*="-webkit-app-region: drag"],
+          [style*="-webkit-app-region:drag"],
+          #overlay-root,
+          [data-window-overlay-host],
+          [role="dialog"],
+          [aria-modal="true"]
+        )
+        :is(
+          button,
+          a,
+          input,
+          textarea,
+          select,
+          [role="button"],
+          [role="link"],
+          [role="textbox"],
+          [role="combobox"],
+          [role="tab"],
+          [role="switch"],
+          [role="checkbox"],
+          [role="slider"],
+          [role="menuitem"],
+          [tabindex],
+          [contenteditable="true"]
+        ),
+      [data-window-drag-region]
+        ~ :is(
+          button,
+          a,
+          input,
+          textarea,
+          select,
+          [role="button"],
+          [role="link"],
+          [role="textbox"],
+          [role="combobox"],
+          [role="tab"],
+          [role="switch"],
+          [role="checkbox"],
+          [role="slider"],
+          [role="menuitem"],
+          [tabindex],
+          [contenteditable="true"]
+        ),
       [data-window-no-drag],
-      [contenteditable="true"] {
+      [data-window-no-drag] * {
         -webkit-app-region: no-drag !important;
-      }
-
-      /* Electron does not clip app-region rectangles to scroll viewports.
-         Content-only viewports emit no window regions, including from their
-         controls. Visible controls here use normal DOM hit testing.
-         Use initial: Blink parses the explicit value none as no-drag. */
-      [data-window-content],
-      [data-window-content] * {
-        -webkit-app-region: initial !important;
       }
 
       /* Suppress the browser's default focus outline — it appears on mouse
          clicks and looks out of place against our themed surfaces. Keep a
-         themed ring for keyboard users via :focus-visible. The ring is the active
-         theme's `ring` color, exposed by Unistyles as a CSS variable; the fallback
-         only shows before the theme mounts. */
-      *:focus {
+         themed ring for keyboard users via native :focus-visible scoped to
+         interactive controls (never containers, backdrops, menus, or
+         listboxes). Wrapping target selectors in :where() keeps specificity at
+         (0, 1, 0) so component-level Unistyles overrides (e.g. outlineWidth: 0
+         on custom-ringed inputs or outlineOffset: -2 on inset header buttons)
+         win by source order. */
+      :where(*:focus) {
         outline: none;
       }
-      *:focus-visible {
+      :where(
+        a[href],
+        button:not(:disabled),
+        input:not(:disabled),
+        select:not(:disabled),
+        textarea:not(:disabled),
+        summary,
+        [role="button"]:not([aria-disabled="true"]),
+        [role="link"]:not([aria-disabled="true"]),
+        [role="tab"]:not([aria-disabled="true"]),
+        [role="checkbox"]:not([aria-disabled="true"]),
+        [role="radio"]:not([aria-disabled="true"]),
+        [role="combobox"]:not([aria-disabled="true"]),
+        [role="slider"]:not([aria-disabled="true"])
+      ):focus-visible {
+        outline: 2px solid var(--colors-ring, #20744a);
+        outline-offset: 2px;
+      }
+      :where([role="switch"]:not([aria-disabled="true"]):focus-visible) [data-switch-track="true"] {
         outline: 2px solid var(--colors-ring, #20744a);
         outline-offset: 2px;
       }
     </style>
   <link rel="icon" href="/favicon.ico"/><link rel="preload" href="/_expo/static/css/xterm-3bb1704bf6cb0876640973dc0244b4cb.css" as="style">
-<link rel="stylesheet" href="/_expo/static/css/xterm-3bb1704bf6cb0876640973dc0244b4cb.css">
-    <script>
+<link rel="stylesheet" href="/_expo/static/css/xterm-3bb1704bf6cb0876640973dc0244b4cb.css"><script>
       (function () {
         if (window.__paseoTcpUrlPatched) return;
         window.__paseoTcpUrlPatched = true;
@@ -148,6 +194,6 @@
   <body>
     <noscript>You need to enable JavaScript to run this app.</noscript>
     <div id="root"></div>
-  <script src="/_expo/static/js/web/index-68d4a2acc224f38f3ea545ea77b95cc5.js" defer></script>
+  <script src="/_expo/static/js/web/__expo-metro-runtime-9f1a7b6acd20011e290bc79f0164ae37.js" defer></script><script src="/_expo/static/js/web/__common-d05e7b8c00c4e7845f668532854c2279.js" defer></script><script src="/_expo/static/js/web/index-f27d049051717f699d891af46b5e25d6.js" defer></script>
 </body>
 </html>
