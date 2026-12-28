@@ -1,6 +1,6 @@
 # Paseo HarmonyOS 上游同步、离线包构建与真机推送总结
 
-> 记录时间：2026-12-26  
+> 最近更新：2026-12-28（同步 `v0.23.0`）  
 > 适用仓库：`T:\github\paseo`（上游主仓） + `T:\github\paseo\HarmonyOS`（鸿蒙 NEXT 客户端）
 
 ---
@@ -9,16 +9,16 @@
 
 | 项目 | 更新前 | 更新后 |
 | --- | --- | --- |
-| 鸿蒙内置 Web 前端版本 | 约 `v0.21.3`（2026-12-13 构建） | `v0.22.4` + `origin/main` 最新（`d5ddd33b1`，2026-12-25） |
-| 本地主仓 `HEAD` | `31aa498a5`（`v0.18.0`） | `d5ddd33b1`（快进合并 1558 个提交） |
-| 影响前端/协议的提交 | — | 自 2026-12-15 起共 432 个（涉及 `app`/`client`/`protocol`/`plugin`） |
-| 最终产物 | `entry-default-signed.hap`（29.30 MB） | `entry-default-signed.hap`（`26.66 MB`） |
-| 推送目标真机 | — | `6UNBB26324039261`（覆盖安装成功） |
+| 鸿蒙内置 Web 前端版本 | `v0.22.4`（`d5ddd33b1`，2026-12-25） | `v0.23.0` + `origin/main` 最新（`290169715`，2026-12-28） |
+| 本地主仓 `HEAD` | `d5ddd33b1` | `290169715`（快进合并 267 个提交） |
+| 影响前端/协议的提交 | — | 203 个（涉及 `app`/`client`/`protocol`/`plugin`/`relay`/`highlight`） |
+| 最终产物 | `entry-default-signed.hap`（26.66 MB） | `entry-default-signed.hap`（28.41 MB） |
+| 推送目标真机 | `6UNBB26324039261` | 待推送（本次会话未连接真机） |
 
-### 为什么本次需要重新打包
-1. **鉴权与配对协议重构**：`access-decouple` / `single-host-access-ux` 调整了独立主机密码、设备凭证、paste pairing 及 `4401` 驱逐后重连逻辑，若电脑端 Daemon 升至 `v0.22.x`，旧版前端容易出现连接与鉴权不兼容。
-2. **多账号与 Provider 协议变更**：`multi-account` 与 `settings-providers` 在 `packages/protocol` 与 `packages/app` 中新增多实例 Provider、目录配置及按账号用量归因。
-3. **插件与 Web 渲染升级**：包含 `plugin-sdk-parity`、`plugins-ux`、`plugin-approval-hash`、`code-block-renderers`、`prompt-pills` 与 `markdown-matchers`。
+### 2026-12-26 同步记录（`v0.22.4`）
+- 鸿蒙内置 Web 前端从约 `v0.21.3` 升级到 `v0.22.4` + `origin/main`（`d5ddd33b1`），本地主仓从 `31aa498a5`（`v0.18.0`）快进合并 1558 个提交。
+- 驱动因素：鉴权与配对协议重构（`access-decouple` / `single-host-access-ux`）、多账号与 Provider 协议变更（`multi-account` / `settings-providers`）、插件与 Web 渲染升级（`plugin-sdk-parity` / `plugins-ux` / `plugin-approval-hash` / `code-block-renderers` / `prompt-pills` / `markdown-matchers`）。
+- 已推送真机 `6UNBB26324039261`（覆盖安装成功）。
 
 ---
 
@@ -66,6 +66,8 @@ npm install --registry=https://registry.npmmirror.com --no-audit --no-fund --pre
 # 2) 通过 npm 单独执行根目录补丁脚本（确保 patch-package.cmd 在 PATH 中）
 npm run postinstall
 ```
+
+> **卡点 4**：若 `npm run postinstall` 报 `react-native-svg` 补丁不匹配并自动删除 `packages/app/node_modules/react-native-svg`，重新执行一次上面的 `npm install`（`--ignore-scripts`）再跑 `npm run postinstall` 即可（旧版已打过补丁的残留目录会导致首次不匹配）。
 
 ---
 
