@@ -5,6 +5,7 @@ import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { NotificationService } from '../service/NotificationService';
 import { LiveViewAdapter } from '../service/LiveViewService';
+import { BackgroundKeepAliveService } from '../service/BackgroundKeepAliveService';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoJsBridge';
@@ -56,7 +57,9 @@ export class PaseoJsBridge {
       'updateAgentLiveStatus',
       'stopAgentLiveStatus',
       'copyText',
-      'goHostManager'
+      'goHostManager',
+      'isKeepAliveEnabled',
+      'setKeepAliveEnabled'
     ];
   }
 
@@ -152,6 +155,47 @@ export class PaseoJsBridge {
    */
   public goHostManager(): void {
     this.callbacks.onRequestGoHome();
+  }
+
+  /**
+   * 6. 查询 / 切换鸿蒙原生后台保活状态
+   */
+  public isKeepAliveEnabled(): boolean {
+    return BackgroundKeepAliveService.isEnabled();
+  }
+
+  public setKeepAliveEnabled(enabled: boolean): void {
+    BackgroundKeepAliveService.setEnabled(this.context, enabled);
+  }
+
+  /**
+   * 前台恢复通知：触发 Web 侧 visibilitychange 脉冲以唤醒 Paseo AppState 重连校验，
+   * 并对后台可能已假死的半开 WebSocket 执行 1.8s 快速探活熔断。
+   */
+  public notifyForegroundResume(backgroundDurationMs: number): void {
+    const safeDuration = Math.max(0, Math.round(backgroundDurationMs));
+    const script = `
+      (function() {
+        if (typeof window.__paseoOhosNotifyForeground === 'function') {
+          window.__paseoOhosNotifyForeground(${safeDuration});
+        }
+      })();
+    `;
+    this.safeRunJs(script);
+  }
+
+  /**
+   * 网络切换通知（Wi-Fi <-> 5G 等）：触发 Web 侧 online 事件与快速断链探测
+   */
+  public notifyNetworkChanged(): void {
+    const script = `
+      (function() {
+        if (typeof window.__paseoOhosNotifyNetworkChange === 'function') {
+          window.__paseoOhosNotifyNetworkChange();
+        }
+      })();
+    `;
+    this.safeRunJs(script);
   }
 
   /**
@@ -380,6 +424,128 @@ export class PaseoJsBridge {
             window.localStorage.setItem(key, JSON.stringify(hosts));
           }
         } catch (e) {}
+      })();
+      (function() {
+        if (window.__paseoWsFastResumePatched) return;
+        window.__paseoWsFastResumePatched = true;
+        var NativeWebSocket = window.WebSocket;
+        var tracked = new Set();
+        var watchdogTimer = null;
+
+        if (typeof NativeWebSocket === 'function') {
+          var WrappedWebSocket = function(url, protocols) {
+            var ws = protocols !== undefined
+              ? new NativeWebSocket(url, protocols)
+              : new NativeWebSocket(url);
+            var meta = { ws: ws, createdAt: Date.now(), lastInboundAt: Date.now() };
+            tracked.add(meta);
+            try {
+              ws.addEventListener('open', function() {
+                meta.lastInboundAt = Date.now();
+              });
+              ws.addEventListener('message', function() {
+                meta.lastInboundAt = Date.now();
+              });
+              ws.addEventListener('close', function() {
+                tracked.delete(meta);
+              });
+              ws.addEventListener('error', function() {
+                if (ws.readyState === 3) tracked.delete(meta);
+              });
+            } catch (e) {}
+            return ws;
+          };
+          WrappedWebSocket.prototype = NativeWebSocket.prototype;
+          WrappedWebSocket.CONNECTING = NativeWebSocket.CONNECTING;
+          WrappedWebSocket.OPEN = NativeWebSocket.OPEN;
+          WrappedWebSocket.CLOSING = NativeWebSocket.CLOSING;
+          WrappedWebSocket.CLOSED = NativeWebSocket.CLOSED;
+          window.WebSocket = WrappedWebSocket;
+        }
+
+        function pulseVisibilityAndOnline(reason, bgDurationMs) {
+          try {
+            Object.defineProperty(document, 'visibilityState', {
+              configurable: true,
+              get: function() { return 'hidden'; }
+            });
+            Object.defineProperty(document, 'hidden', {
+              configurable: true,
+              get: function() { return true; }
+            });
+            document.dispatchEvent(new Event('visibilitychange'));
+          } catch (e) {} finally {
+            try { delete document.visibilityState; } catch (e) {}
+            try { delete document.hidden; } catch (e) {}
+          }
+          try {
+            document.dispatchEvent(new Event('visibilitychange'));
+            window.dispatchEvent(new Event('focus'));
+            window.dispatchEvent(new Event('online'));
+            window.dispatchEvent(new CustomEvent('paseo:app-foreground', {
+              detail: { reason: reason, backgroundDurationMs: bgDurationMs }
+            }));
+          } catch (e) {}
+        }
+
+        function armStaleSocketWatchdog(wakeAt, timeoutMs) {
+          if (watchdogTimer) {
+            clearTimeout(watchdogTimer);
+            watchdogTimer = null;
+          }
+          var openCandidates = [];
+          var connectingCandidates = [];
+          tracked.forEach(function(meta) {
+            if (!meta || !meta.ws) return;
+            var rs = meta.ws.readyState;
+            if (rs === 1 && meta.createdAt <= wakeAt) {
+              openCandidates.push(meta);
+            } else if (rs === 0 && (wakeAt - meta.createdAt) >= 2000) {
+              connectingCandidates.push(meta);
+            } else if (rs === 3) {
+              tracked.delete(meta);
+            }
+          });
+          if (openCandidates.length === 0 && connectingCandidates.length === 0) {
+            return;
+          }
+          watchdogTimer = setTimeout(function() {
+            watchdogTimer = null;
+            for (var i = 0; i < openCandidates.length; i++) {
+              var item = openCandidates[i];
+              if (item.ws.readyState === 1 && item.lastInboundAt < wakeAt) {
+                try {
+                  item.ws.close(4000, 'ohos-foreground-stale');
+                } catch (e) {}
+              }
+            }
+            for (var j = 0; j < connectingCandidates.length; j++) {
+              var cItem = connectingCandidates[j];
+              if (cItem.ws.readyState === 0) {
+                try {
+                  cItem.ws.close(4001, 'ohos-foreground-stale-connecting');
+                } catch (e) {}
+              }
+            }
+          }, timeoutMs);
+        }
+
+        window.__paseoOhosNotifyForeground = function(bgDurationMs) {
+          var dur = typeof bgDurationMs === 'number' ? bgDurationMs : 0;
+          var wakeAt = Date.now();
+          pulseVisibilityAndOnline('foreground', dur);
+          // 后台离开超过 5 秒时启动 1.8 秒死连接快速熔断：
+          // 正常存活的连接会在 <300ms 内响应 Paseo 的前台 ping；半开僵死连接则在 1.8s 内立刻重连而非干等 10-50 秒
+          if (dur >= 5000) {
+            armStaleSocketWatchdog(wakeAt, 1800);
+          }
+        };
+
+        window.__paseoOhosNotifyNetworkChange = function() {
+          var wakeAt = Date.now();
+          pulseVisibilityAndOnline('network', 0);
+          armStaleSocketWatchdog(wakeAt, 1800);
+        };
       })();
     `;
   }

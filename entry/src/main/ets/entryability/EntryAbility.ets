@@ -2,17 +2,27 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
+import { connection } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { NotificationService } from '../service/NotificationService';
+import { BackgroundKeepAliveService } from '../service/BackgroundKeepAliveService';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoEntryAbility';
+const NET_CHANGE_IGNORE_BOOT_MS = 2000;
+const NET_CHANGE_DEBOUNCE_MS = 800;
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
+  private netConn: connection.NetConnection | null = null;
+  private bootTimestamp: number = 0;
+  private backgroundEnteredAt: number = 0;
+  private hasEnteredBackgroundOnce: boolean = false;
+  private lastNetworkNotifyAt: number = 0;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
+    this.bootTimestamp = Date.now();
     // 提前预热 ArkWeb 内核，减少首次打开 Paseo 页面的冷启动耗时
     try {
       webview.WebviewController.initializeWebEngine();
@@ -26,6 +36,95 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<string>('paseo_breakpoint', 'sm');
     AppStorage.setOrCreate<number>('paseo_window_width', 360);
     AppStorage.setOrCreate<number>('paseo_window_height', 780);
+    AppStorage.setOrCreate<boolean>('paseo_in_foreground', true);
+    AppStorage.setOrCreate<number>('paseo_foreground_seq', 0);
+    AppStorage.setOrCreate<number>('paseo_last_bg_duration_ms', 0);
+    AppStorage.setOrCreate<number>('paseo_network_change_seq', 0);
+
+    BackgroundKeepAliveService.init(this.context);
+    this.registerNetworkObserver();
+  }
+
+  onForeground(): void {
+    hilog.info(DOMAIN, TAG, 'EntryAbility onForeground');
+    const bgDurationMs = this.backgroundEnteredAt > 0
+      ? Math.max(0, Date.now() - this.backgroundEnteredAt)
+      : 0;
+    this.backgroundEnteredAt = 0;
+
+    BackgroundKeepAliveService.onEnterForeground(this.context);
+    AppStorage.setOrCreate<boolean>('paseo_in_foreground', true);
+    AppStorage.setOrCreate<number>('paseo_last_bg_duration_ms', bgDurationMs);
+
+    if (this.hasEnteredBackgroundOnce) {
+      const prevSeq = AppStorage.get<number>('paseo_foreground_seq') ?? 0;
+      AppStorage.setOrCreate<number>('paseo_foreground_seq', prevSeq + 1);
+    }
+  }
+
+  onBackground(): void {
+    hilog.info(DOMAIN, TAG, 'EntryAbility onBackground');
+    this.hasEnteredBackgroundOnce = true;
+    this.backgroundEnteredAt = Date.now();
+    AppStorage.setOrCreate<boolean>('paseo_in_foreground', false);
+    BackgroundKeepAliveService.onEnterBackground(this.context);
+  }
+
+  onDestroy(): void {
+    hilog.info(DOMAIN, TAG, 'EntryAbility onDestroy');
+    BackgroundKeepAliveService.onDestroy(this.context);
+    this.unregisterNetworkObserver();
+  }
+
+  private registerNetworkObserver(): void {
+    try {
+      const netConn = connection.createNetConnection();
+      this.netConn = netConn;
+
+      const triggerNetworkRefresh = () => {
+        const now = Date.now();
+        if (now - this.bootTimestamp < NET_CHANGE_IGNORE_BOOT_MS) {
+          return;
+        }
+        if (now - this.lastNetworkNotifyAt < NET_CHANGE_DEBOUNCE_MS) {
+          return;
+        }
+        this.lastNetworkNotifyAt = now;
+        const prevSeq = AppStorage.get<number>('paseo_network_change_seq') ?? 0;
+        AppStorage.setOrCreate<number>('paseo_network_change_seq', prevSeq + 1);
+      };
+
+      netConn.on('netAvailable', () => {
+        hilog.info(DOMAIN, TAG, 'Network available event received');
+        triggerNetworkRefresh();
+      });
+
+      netConn.on('netCapabilitiesChange', () => {
+        hilog.info(DOMAIN, TAG, 'Network capabilities changed');
+        triggerNetworkRefresh();
+      });
+
+      netConn.register((err: BusinessError) => {
+        if (err) {
+          hilog.warn(DOMAIN, TAG, 'netConn.register warning: %{public}d %{public}s', err.code, err.message);
+        }
+      });
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'registerNetworkObserver warning: %{public}s', err.message);
+    }
+  }
+
+  private unregisterNetworkObserver(): void {
+    if (!this.netConn) {
+      return;
+    }
+    try {
+      this.netConn.unregister((_err: BusinessError) => {});
+    } catch (_e) {
+      // ignore
+    }
+    this.netConn = null;
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {

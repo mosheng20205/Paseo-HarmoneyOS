@@ -8,6 +8,10 @@ import { BridgeHostCallbacks, PaseoJsBridge } from '../bridge/PaseoJsBridge';
 import { PermissionService } from '../service/PermissionService';
 import { FilePickerService } from '../service/FilePickerService';
 import { OFFLINE_VIRTUAL_ORIGIN, OfflineAssetService } from '../service/OfflineAssetService';
+import {
+  APP_STORAGE_KEEP_ALIVE_ENABLED,
+  BackgroundKeepAliveService
+} from '../service/BackgroundKeepAliveService';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoWebPage';
@@ -18,7 +22,7 @@ const FAB_EDGE_PADDING = 8;
 const QUICK_MENU_GAP = 10;
 const QUICK_MENU_BUTTON_WIDTH = 98;
 const QUICK_MENU_WIDTH = 118;
-const QUICK_MENU_HEIGHT = 288;
+const QUICK_MENU_HEIGHT = 326;
 const CLICK_SUPPRESS_AFTER_DRAG_MS = 180;
 const MAX_RENDER_EXIT_RETRIES = 2;
 
@@ -30,9 +34,11 @@ const MAX_RENDER_EXIT_RETRIES = 2;
 struct DraggableQuickTools {
   @Link showQuickTools: boolean;
   @Prop transportMode: string = 'direct';
+  @Prop keepAliveEnabled: boolean = true;
   onScan: () => void = () => {};
   onPastePair: () => void = () => {};
   onSelectTransport: (mode: string) => void = (_mode: string) => {};
+  onToggleKeepAlive: () => void = () => {};
   onRefresh: () => void = () => {};
   onSwitchHost: () => void = () => {};
 
@@ -305,6 +311,18 @@ struct DraggableQuickTools {
           this.showQuickTools = false;
           this.onSelectTransport('tunnel');
         })
+      Button(this.keepAliveEnabled ? '● 后台保活' : '后台保活:关')
+        .width(QUICK_MENU_BUTTON_WIDTH)
+        .fontSize(12)
+        .height(32)
+        .backgroundColor(this.keepAliveEnabled ? '#059669' : '#475569')
+        .onClick(() => {
+          if (this.shouldIgnoreClick()) {
+            return;
+          }
+          this.showQuickTools = false;
+          this.onToggleKeepAlive();
+        })
       Button('刷新页面')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(13)
@@ -397,6 +415,10 @@ export struct PaseoWebPage {
   @StorageProp('paseo_keyboard_height') @Watch('onLayoutMetricsChanged') keyboardHeight: number = 0;
   @StorageProp('paseo_breakpoint') @Watch('onLayoutMetricsChanged') breakpoint: string = 'sm';
   @StorageProp('paseo_window_width') @Watch('onLayoutMetricsChanged') windowWidth: number = 360;
+  @StorageProp('paseo_foreground_seq') @Watch('onAppForegroundChanged') foregroundSeq: number = 0;
+  @StorageProp('paseo_last_bg_duration_ms') lastBgDurationMs: number = 0;
+  @StorageProp('paseo_network_change_seq') @Watch('onNetworkChanged') networkChangeSeq: number = 0;
+  @StorageProp(APP_STORAGE_KEEP_ALIVE_ENABLED) keepAliveEnabled: boolean = true;
 
   @State loadProgress: number = 0;
   @State isLoading: boolean = true;
@@ -466,6 +488,42 @@ export struct PaseoWebPage {
       const effectiveBottom = this.host.nativeSafeAreaSpacer ? 0 : this.safeBottom;
       this.bridge.injectSafeAreaCss(effectiveTop, effectiveBottom, this.keyboardHeight, this.breakpoint, this.windowWidth);
     }
+  }
+
+  private onAppForegroundChanged(): void {
+    if (this.foregroundSeq <= 0) {
+      return;
+    }
+    try {
+      this.webController.onActive();
+      webview.WebviewController.resumeAllTimers();
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'wake ArkWeb on foreground warning: %{public}s', err.message);
+    }
+    if (this.bridge) {
+      this.bridge.notifyForegroundResume(this.lastBgDurationMs);
+    }
+  }
+
+  private onNetworkChanged(): void {
+    if (this.networkChangeSeq <= 0) {
+      return;
+    }
+    if (this.bridge) {
+      this.bridge.notifyNetworkChanged();
+    }
+  }
+
+  private toggleKeepAlive(): void {
+    if (!this.abilityContext) {
+      return;
+    }
+    const nextState = !this.keepAliveEnabled;
+    BackgroundKeepAliveService.setEnabled(this.abilityContext, nextState);
+    this.showToast(nextState
+      ? '后台保活已开启（切后台保持长连接）'
+      : '后台保活已关闭（仅切回前台快速重连）');
   }
 
   private switchTransportMode(nextMode: string): void {
@@ -809,6 +867,7 @@ export struct PaseoWebPage {
         DraggableQuickTools({
           showQuickTools: $showQuickTools,
           transportMode: this.transportMode,
+          keepAliveEnabled: this.keepAliveEnabled,
           onScan: () => {
             if (this.bridge) {
               this.bridge.startNativeScan('');
@@ -820,6 +879,9 @@ export struct PaseoWebPage {
           },
           onSelectTransport: (mode: string) => {
             this.switchTransportMode(mode);
+          },
+          onToggleKeepAlive: () => {
+            this.toggleKeepAlive();
           },
           onRefresh: () => {
             this.webController.refresh();
