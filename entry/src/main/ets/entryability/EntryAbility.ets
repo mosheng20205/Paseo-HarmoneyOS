@@ -1,4 +1,4 @@
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
@@ -6,6 +6,7 @@ import { connection } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { NotificationService } from '../service/NotificationService';
 import { BackgroundKeepAliveService } from '../service/BackgroundKeepAliveService';
+import { SystemBarService } from '../service/SystemBarService';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoEntryAbility';
@@ -53,6 +54,7 @@ export default class EntryAbility extends UIAbility {
     this.backgroundEnteredAt = 0;
 
     BackgroundKeepAliveService.onEnterForeground(this.context);
+    SystemBarService.reapply();
     AppStorage.setOrCreate<boolean>('paseo_in_foreground', true);
     AppStorage.setOrCreate<number>('paseo_last_bg_duration_ms', bgDurationMs);
 
@@ -68,6 +70,10 @@ export default class EntryAbility extends UIAbility {
     this.backgroundEnteredAt = Date.now();
     AppStorage.setOrCreate<boolean>('paseo_in_foreground', false);
     BackgroundKeepAliveService.onEnterBackground(this.context);
+  }
+
+  onConfigurationUpdate(_newConfig: Configuration): void {
+    SystemBarService.reapply();
   }
 
   onDestroy(): void {
@@ -146,12 +152,20 @@ export default class EntryAbility extends UIAbility {
       const win: window.Window = windowStage.getMainWindowSync();
       this.mainWindow = win;
 
-      // 1. 开启全屏沉浸式布局
+      // 1. 开启全屏沉浸式布局并设置状态栏/导航栏前景色，防止浅色系统模式下状态栏文字变黑与深色背景重叠
       win.setWindowLayoutFullScreen(true).then(() => {
         hilog.info(DOMAIN, TAG, 'Window full screen enabled.');
+        SystemBarService.attachWindow(win);
       }).catch((err: BusinessError) => {
         hilog.error(DOMAIN, TAG, 'setWindowLayoutFullScreen failed: %{public}s', err.message);
       });
+      try {
+        win.setWindowBackgroundColor('#000000');
+      } catch (bgErr) {
+        const err = bgErr as BusinessError;
+        hilog.warn(DOMAIN, TAG, 'setWindowBackgroundColor warning: %{public}s', err.message);
+      }
+      SystemBarService.attachWindow(win);
 
       // 2. 启用 RESIZE 软键盘避让模式（防止顶部导航栏被顶出屏幕）
       const uiContext = win.getUIContext();
@@ -232,6 +246,7 @@ export default class EntryAbility extends UIAbility {
         const err = e as BusinessError;
         hilog.warn(DOMAIN, TAG, 'window listener cleanup warning: %{public}s', err.message);
       }
+      SystemBarService.detachWindow();
       this.mainWindow = null;
     }
   }

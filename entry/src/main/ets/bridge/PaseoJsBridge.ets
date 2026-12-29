@@ -26,6 +26,7 @@ export interface BridgeHostCallbacks {
   onRequestGoHome: () => void;
   onScanCompleted: (rawValue: string) => void;
   onShowToast: (message: string) => void;
+  onThemeBarChanged?: (bgColor: string, isDark: boolean) => void;
 }
 
 /**
@@ -59,7 +60,8 @@ export class PaseoJsBridge {
       'copyText',
       'goHostManager',
       'isKeepAliveEnabled',
-      'setKeepAliveEnabled'
+      'setKeepAliveEnabled',
+      'syncThemeBar'
     ];
   }
 
@@ -166,6 +168,15 @@ export class PaseoJsBridge {
 
   public setKeepAliveEnabled(enabled: boolean): void {
     BackgroundKeepAliveService.setEnabled(this.context, enabled);
+  }
+
+  /**
+   * 7. 同步 Web 页面顶部背景色与深浅色主题到原生状态栏
+   */
+  public syncThemeBar(bgColor: string, isDark: boolean): void {
+    if (this.callbacks.onThemeBarChanged) {
+      this.callbacks.onThemeBarChanged(bgColor, isDark);
+    }
   }
 
   /**
@@ -602,6 +613,120 @@ export class PaseoJsBridge {
           OhosNotification.prototype.close = function() {};
           try {
             window.Notification = OhosNotification;
+          } catch (e) {}
+        }
+
+        // 同步 Paseo Web 顶部背景色与深浅色模式到鸿蒙原生状态栏，确保图标和文字始终清晰可见
+        if (window.paseoOhos && window.paseoOhos.syncThemeBar) {
+          var lastSentBg = '';
+          var lastSentDark = null;
+
+          function parseCssColor(raw) {
+            if (!raw || typeof raw !== 'string') return null;
+            var s = raw.trim();
+            if (!s || s === 'transparent' || s === 'none') return null;
+            var rgbMatch = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i);
+            if (rgbMatch) {
+              var alpha = rgbMatch[4] !== undefined ? parseFloat(rgbMatch[4]) : 1;
+              if (alpha < 0.5) return null;
+              return {
+                r: Math.min(255, parseInt(rgbMatch[1], 10)),
+                g: Math.min(255, parseInt(rgbMatch[2], 10)),
+                b: Math.min(255, parseInt(rgbMatch[3], 10))
+              };
+            }
+            var hexMatch = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+            if (hexMatch) {
+              var h = hexMatch[1];
+              if (h.length === 3) {
+                h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+              }
+              return {
+                r: parseInt(h.slice(0, 2), 16),
+                g: parseInt(h.slice(2, 4), 16),
+                b: parseInt(h.slice(4, 6), 16)
+              };
+            }
+            return null;
+          }
+
+          function toHexColor(c) {
+            function pad(n) {
+              var h = n.toString(16).toUpperCase();
+              return h.length < 2 ? '0' + h : h;
+            }
+            return '#' + pad(c.r) + pad(c.g) + pad(c.b);
+          }
+
+          function detectTopSurfaceColor() {
+            try {
+              var x = Math.max(8, Math.floor((window.innerWidth || 360) / 2));
+              var el = document.elementFromPoint(x, 4);
+              while (el && el !== document.documentElement) {
+                var parsed = parseCssColor(window.getComputedStyle(el).backgroundColor);
+                if (parsed) return parsed;
+                el = el.parentElement;
+              }
+            } catch (e) {}
+            try {
+              var rootEl = document.getElementById('root');
+              if (rootEl) {
+                var rootFirst = rootEl.firstElementChild;
+                if (rootFirst) {
+                  var c1 = parseCssColor(window.getComputedStyle(rootFirst).backgroundColor);
+                  if (c1) return c1;
+                }
+                var cRoot = parseCssColor(window.getComputedStyle(rootEl).backgroundColor);
+                if (cRoot) return cRoot;
+              }
+              var cBody = document.body ? parseCssColor(window.getComputedStyle(document.body).backgroundColor) : null;
+              if (cBody) return cBody;
+              var cHtml = parseCssColor(window.getComputedStyle(document.documentElement).backgroundColor);
+              if (cHtml) return cHtml;
+            } catch (e) {}
+            try {
+              var meta = document.querySelector('meta[name="theme-color"]');
+              if (meta && meta.content) {
+                var cMeta = parseCssColor(meta.content);
+                if (cMeta) return cMeta;
+              }
+            } catch (e) {}
+            return { r: 0, g: 0, b: 0 };
+          }
+
+          function reportThemeBar() {
+            try {
+              var c = detectTopSurfaceColor();
+              var hex = toHexColor(c);
+              var luminance = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+              var isDark = luminance < 140;
+              if (hex !== lastSentBg || isDark !== lastSentDark) {
+                lastSentBg = hex;
+                lastSentDark = isDark;
+                window.paseoOhos.syncThemeBar(hex, isDark);
+              }
+            } catch (e) {}
+          }
+
+          reportThemeBar();
+          setTimeout(reportThemeBar, 250);
+          setTimeout(reportThemeBar, 900);
+          setTimeout(reportThemeBar, 2000);
+
+          try {
+            var themeObserver = new MutationObserver(function() {
+              reportThemeBar();
+            });
+            themeObserver.observe(document.documentElement, {
+              attributes: true,
+              attributeFilter: ['class', 'style', 'data-theme']
+            });
+            if (document.body) {
+              themeObserver.observe(document.body, {
+                attributes: true,
+                attributeFilter: ['class', 'style', 'data-theme']
+              });
+            }
           } catch (e) {}
         }
       })();

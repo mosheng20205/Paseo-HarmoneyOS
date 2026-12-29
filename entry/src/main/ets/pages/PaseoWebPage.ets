@@ -12,6 +12,7 @@ import {
   APP_STORAGE_KEEP_ALIVE_ENABLED,
   BackgroundKeepAliveService
 } from '../service/BackgroundKeepAliveService';
+import { SystemBarService } from '../service/SystemBarService';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoWebPage';
@@ -427,6 +428,7 @@ export struct PaseoWebPage {
   @State pairInputText: string = '';
   @State transportMode: string = 'direct';
   @State loadErrorText: string = '';
+  @State statusBarBgColor: string = '#000000';
 
   private webController: webview.WebviewController = new webview.WebviewController();
   private bridge: PaseoJsBridge | null = null;
@@ -477,9 +479,26 @@ export struct PaseoWebPage {
       },
       onShowToast: (msg: string) => {
         this.showToast(msg);
+      },
+      onThemeBarChanged: (bgColor: string, isDark: boolean) => {
+        this.applyWebThemeBar(bgColor, isDark);
       }
     };
     this.bridge = new PaseoJsBridge(ctx, this.webController, callbacks);
+    SystemBarService.apply(true);
+  }
+
+  aboutToDisappear(): void {
+    SystemBarService.apply(true);
+  }
+
+  private applyWebThemeBar(bgColor: string, isDark: boolean): void {
+    if (/^#[0-9a-fA-F]{6}$/.test(bgColor)) {
+      this.statusBarBgColor = bgColor;
+    } else {
+      this.statusBarBgColor = isDark ? '#000000' : '#FFFFFF';
+    }
+    SystemBarService.apply(isDark);
   }
 
   private onLayoutMetricsChanged(): void {
@@ -699,7 +718,7 @@ export struct PaseoWebPage {
             Row()
               .width('100%')
               .height(this.safeTop)
-              .backgroundColor('#0F1117')
+              .backgroundColor(this.statusBarBgColor)
           }
 
           if (this.isLoading && this.loadProgress > 0 && this.loadProgress < 100) {
@@ -743,7 +762,7 @@ export struct PaseoWebPage {
             Web({ src: this.getInitialWebUrl(), controller: this.webController })
               .width('100%')
               .layoutWeight(1)
-              .backgroundColor('#0F1117')
+              .backgroundColor(this.statusBarBgColor)
               // 核心能力开启：JS / LocalStorage / IndexedDB / 文件访问 / 媒体播放
               .javaScriptAccess(true)
               .domStorageAccess(true)
@@ -856,12 +875,12 @@ export struct PaseoWebPage {
             Row()
               .width('100%')
               .height(this.safeBottom)
-              .backgroundColor('#0F1117')
+              .backgroundColor(this.statusBarBgColor)
           }
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#0F1117')
+        .backgroundColor(this.statusBarBgColor)
 
         // 轻量可折叠、可自由拖动悬浮工具球（独立子组件隔离渲染与手势）
         DraggableQuickTools({
