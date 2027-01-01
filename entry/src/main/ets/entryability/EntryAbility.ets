@@ -1,10 +1,14 @@
 import { AbilityConstant, Configuration, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
-import { webview } from '@kit.ArkWeb';
 import { connection } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { NotificationService } from '../service/NotificationService';
+import {
+  NotificationService,
+  WANT_PARAM_TARGET_AGENT_ID,
+  WANT_PARAM_TARGET_KIND,
+  WANT_PARAM_TARGET_TITLE
+} from '../service/NotificationService';
 import { BackgroundKeepAliveService } from '../service/BackgroundKeepAliveService';
 import { SystemBarService } from '../service/SystemBarService';
 
@@ -24,13 +28,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
     this.bootTimestamp = Date.now();
-    // 提前预热 ArkWeb 内核，减少首次打开 Paseo 页面的冷启动耗时
-    try {
-      webview.WebviewController.initializeWebEngine();
-    } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'initializeWebEngine warning: %{public}s', err.message);
-    }
+    // 路线 3：冷启动直进纯原生 ArkUI 客户端，不再预热 ArkWeb 内核，按需打开 Web 完整版时再延迟初始化
     AppStorage.setOrCreate<number>('paseo_safe_top', 36);
     AppStorage.setOrCreate<number>('paseo_safe_bottom', 28);
     AppStorage.setOrCreate<number>('paseo_keyboard_height', 0);
@@ -41,9 +39,46 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<number>('paseo_foreground_seq', 0);
     AppStorage.setOrCreate<number>('paseo_last_bg_duration_ms', 0);
     AppStorage.setOrCreate<number>('paseo_network_change_seq', 0);
+    AppStorage.setOrCreate<string>('paseo_nav_target_agent_id', '');
+    AppStorage.setOrCreate<string>('paseo_nav_target_title', '');
+    AppStorage.setOrCreate<string>('paseo_nav_target_kind', '');
+    AppStorage.setOrCreate<number>('paseo_nav_target_seq', 0);
 
+    this.handleNotificationWant(want);
     BackgroundKeepAliveService.init(this.context);
     this.registerNetworkObserver();
+  }
+
+  onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    hilog.info(DOMAIN, TAG, 'EntryAbility onNewWant');
+    this.handleNotificationWant(want);
+  }
+
+  private handleNotificationWant(want: Want): void {
+    try {
+      if (!want || !want.parameters) {
+        return;
+      }
+      const rawAgentId = want.parameters[WANT_PARAM_TARGET_AGENT_ID];
+      const agentId = typeof rawAgentId === 'string' ? rawAgentId.trim() : '';
+      if (agentId.length === 0) {
+        return;
+      }
+      const rawTitle = want.parameters[WANT_PARAM_TARGET_TITLE];
+      const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+      const rawKind = want.parameters[WANT_PARAM_TARGET_KIND];
+      const kind = typeof rawKind === 'string' ? rawKind.trim() : 'completed';
+
+      hilog.info(DOMAIN, TAG, 'Notification deep-link target: agentId=%{public}s kind=%{public}s', agentId, kind);
+      AppStorage.setOrCreate<string>('paseo_nav_target_agent_id', agentId);
+      AppStorage.setOrCreate<string>('paseo_nav_target_title', title);
+      AppStorage.setOrCreate<string>('paseo_nav_target_kind', kind);
+      const prevSeq = AppStorage.get<number>('paseo_nav_target_seq') ?? 0;
+      AppStorage.setOrCreate<number>('paseo_nav_target_seq', prevSeq + 1);
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'handleNotificationWant warning: %{public}s', err.message);
+    }
   }
 
   onForeground(): void {
@@ -160,7 +195,7 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, TAG, 'setWindowLayoutFullScreen failed: %{public}s', err.message);
       });
       try {
-        win.setWindowBackgroundColor('#000000');
+        win.setWindowBackgroundColor('#080C14');
       } catch (bgErr) {
         const err = bgErr as BusinessError;
         hilog.warn(DOMAIN, TAG, 'setWindowBackgroundColor warning: %{public}s', err.message);

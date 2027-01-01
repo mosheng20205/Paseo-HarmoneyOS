@@ -55,21 +55,10 @@ export class HostStore {
     );
   }
 
-  private static createOfficialRelayHost(): HostConfig {
+  private static createSelfHostedRelayHost(): HostConfig {
     return new HostConfig(
-      'official-relay',
-      '公网 · Paseo 官方 Relay',
-      OFFLINE_ENTRY_URL,
-      true,
-      true,
-      true
-    );
-  }
-
-  private static createCloudflareTunnelHost(): HostConfig {
-    return new HostConfig(
-      'cloudflare-tunnel',
-      '公网 · Cloudflare 隧道',
+      'selfhosted-relay',
+      '公网 · 自建中继（relay.lingbuilder.com）',
       OFFLINE_ENTRY_URL,
       true,
       true,
@@ -80,16 +69,7 @@ export class HostStore {
   private static getDefaultHosts(): Array<HostConfig> {
     return [
       HostStore.createBuiltinOfflineHost(),
-      HostStore.createOfficialRelayHost(),
-      HostStore.createCloudflareTunnelHost(),
-      new HostConfig(
-        'local-daemon-demo',
-        '局域网 Daemon 示例 (请改为你的内网 IP)',
-        'http://192.168.1.100:6767',
-        true,
-        true,
-        true
-      )
+      HostStore.createSelfHostedRelayHost()
     ];
   }
 
@@ -105,12 +85,16 @@ export class HostStore {
       const parsed = JSON.parse(rawJson) as Array<RawHostItem>;
       const list: Array<HostConfig> = [];
       let hasBuiltin = false;
-      let hasTunnel = false;
+      let hasSelfHostedRelay = false;
       let migrated = false;
       for (let i = 0; i < parsed.length; i++) {
         const item = parsed[i];
         if (item && item.url) {
           const id = item.id ? item.id : `host_${i}`;
+          if (id === 'official-relay' || id === 'cloudflare-tunnel' || id === 'local-daemon-demo') {
+            migrated = true;
+            continue;
+          }
           let name = item.name ? item.name : '未命名主机';
           let url = item.url;
           let allowMixed = item.allowMixedContent === true;
@@ -118,30 +102,21 @@ export class HostStore {
           if (id === 'builtin-offline') {
             hasBuiltin = true;
             if (url !== OFFLINE_ENTRY_URL ||
-              name === 'Paseo 内置离线前端 (直连局域网 Daemon)' ||
-              name === 'Paseo 局域网优先（离线前端 · 自动回退公网）') {
+              name !== '局域网直连（Wi-Fi 优先）' ||
+              !allowMixed || !ignoreSsl) {
               url = OFFLINE_ENTRY_URL;
               name = '局域网直连（Wi-Fi 优先）';
               allowMixed = true;
               ignoreSsl = true;
               migrated = true;
             }
-          } else if (id === 'official-relay') {
-            if (url !== OFFLINE_ENTRY_URL || !allowMixed ||
-              name === 'Paseo 官方托管端 (E2EE Relay)' ||
-              name === 'Paseo 公网优先（离线前端 · E2EE Relay）') {
+          } else if (id === 'selfhosted-relay') {
+            hasSelfHostedRelay = true;
+            if (url !== OFFLINE_ENTRY_URL ||
+              name !== '公网 · 自建中继（relay.lingbuilder.com）' ||
+              !allowMixed || !ignoreSsl) {
               url = OFFLINE_ENTRY_URL;
-              name = '公网 · Paseo 官方 Relay';
-              allowMixed = true;
-              ignoreSsl = true;
-              migrated = true;
-            }
-          } else if (id === 'cloudflare-tunnel') {
-            hasTunnel = true;
-            if (url !== OFFLINE_ENTRY_URL || !allowMixed ||
-              name === 'Paseo 公网直连（离线前端 · Cloudflare 隧道）') {
-              url = OFFLINE_ENTRY_URL;
-              name = '公网 · Cloudflare 隧道';
+              name = '公网 · 自建中继（relay.lingbuilder.com）';
               allowMixed = true;
               ignoreSsl = true;
               migrated = true;
@@ -158,21 +133,23 @@ export class HostStore {
         }
       }
       if (list.length === 0) {
-        return HostStore.getDefaultHosts();
+        const defaults = HostStore.getDefaultHosts();
+        HostStore.saveHosts(context, defaults);
+        return defaults;
       }
       if (!hasBuiltin) {
         list.unshift(HostStore.createBuiltinOfflineHost());
         migrated = true;
       }
-      if (!hasTunnel) {
+      if (!hasSelfHostedRelay) {
         let insertIdx = 1;
         for (let i = 0; i < list.length; i++) {
-          if (list[i].id === 'official-relay') {
+          if (list[i].id === 'builtin-offline') {
             insertIdx = i + 1;
             break;
           }
         }
-        list.splice(insertIdx, 0, HostStore.createCloudflareTunnelHost());
+        list.splice(insertIdx, 0, HostStore.createSelfHostedRelayHost());
         migrated = true;
       }
       if (migrated) {

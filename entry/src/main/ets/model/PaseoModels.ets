@@ -1,0 +1,1081 @@
+import { preferences } from '@kit.ArkData';
+import { common } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { decodeBase64, utf8Decode } from '../crypto/NoiseCrypto';
+
+const DOMAIN = 0x0000;
+const TAG = 'PaseoModels';
+
+export const BUILTIN_SERVER_ID = 'srv_dYbiDEut--6v';
+export const BUILTIN_DAEMON_PASSWORD = '462030';
+export const BUILTIN_DAEMON_PUBLIC_KEY_B64 = 'p9JyM7OfNIOpPntDwaO+Yi1HPjQTJYB2erV6Q86fh1k=';
+export const BUILTIN_RELAY_ENDPOINT = 'relay.lingbuilder.com:443';
+export const BUILTIN_LAN_ENDPOINT = '192.168.3.14:6767';
+
+const NATIVE_STORE_NAME = 'paseo_native_profiles_v1';
+const KEY_PROFILES = 'profiles_json';
+const KEY_ACTIVE_ID = 'active_profile_id';
+const KEY_PINNED_AGENTS = 'pinned_agent_ids_json';
+const KEY_ALWAYS_EXPAND_REASONING = 'always_expand_reasoning';
+
+export const APP_STORAGE_ALWAYS_EXPAND_REASONING = 'paseo_always_expand_reasoning';
+
+export type TransportChannel = 'auto' | 'direct' | 'relay';
+export type SessionIsolationMode = 'directory' | 'worktree' | 'managed_directory';
+
+export class NativeHostProfile {
+  id: string = '';
+  name: string = '';
+  serverId: string = '';
+  lanEndpoint: string = '';
+  lanUseTls: boolean = false;
+  relayEndpoint: string = '';
+  relayUseTls: boolean = true;
+  daemonPublicKeyB64: string = '';
+  password: string = '';
+  preferChannel: TransportChannel = 'auto';
+
+  constructor(
+    id: string,
+    name: string,
+    serverId: string,
+    lanEndpoint: string,
+    lanUseTls: boolean,
+    relayEndpoint: string,
+    relayUseTls: boolean,
+    daemonPublicKeyB64: string,
+    password: string,
+    preferChannel: TransportChannel = 'auto'
+  ) {
+    this.id = id;
+    this.name = name;
+    this.serverId = serverId;
+    this.lanEndpoint = lanEndpoint;
+    this.lanUseTls = lanUseTls;
+    this.relayEndpoint = relayEndpoint;
+    this.relayUseTls = relayUseTls;
+    this.daemonPublicKeyB64 = daemonPublicKeyB64;
+    this.password = password;
+    this.preferChannel = preferChannel;
+  }
+
+  public clone(): NativeHostProfile {
+    return new NativeHostProfile(
+      this.id,
+      this.name,
+      this.serverId,
+      this.lanEndpoint,
+      this.lanUseTls,
+      this.relayEndpoint,
+      this.relayUseTls,
+      this.daemonPublicKeyB64,
+      this.password,
+      this.preferChannel
+    );
+  }
+}
+
+interface RawProfileJson {
+  id?: string;
+  name?: string;
+  serverId?: string;
+  lanEndpoint?: string;
+  lanUseTls?: boolean;
+  relayEndpoint?: string;
+  relayUseTls?: boolean;
+  daemonPublicKeyB64?: string;
+  password?: string;
+  preferChannel?: string;
+}
+
+export class PermissionActionOption {
+  id: string = '';
+  label: string = '';
+  behavior: string = 'allow';
+  variant: string = 'primary';
+
+  constructor(id: string, label: string, behavior: string, variant: string = 'primary') {
+    this.id = id;
+    this.label = label;
+    this.behavior = behavior;
+    this.variant = variant;
+  }
+}
+
+export class PermissionRequestItem {
+  id: string = '';
+  agentId: string = '';
+  provider: string = '';
+  name: string = '';
+  kind: string = 'tool';
+  title: string = '';
+  description: string = '';
+  preview: string = '';
+  actions: Array<PermissionActionOption> = [];
+
+  constructor(
+    id: string,
+    agentId: string,
+    provider: string,
+    name: string,
+    kind: string,
+    title: string,
+    description: string,
+    preview: string,
+    actions: Array<PermissionActionOption>
+  ) {
+    this.id = id;
+    this.agentId = agentId;
+    this.provider = provider;
+    this.name = name;
+    this.kind = kind;
+    this.title = title;
+    this.description = description;
+    this.preview = preview;
+    this.actions = actions;
+  }
+}
+
+export class AgentModeItem {
+  id: string = '';
+  label: string = '';
+  description: string = '';
+  colorTier: string = '';
+
+  constructor(id: string, label: string, description: string = '', colorTier: string = '') {
+    this.id = id;
+    this.label = label;
+    this.description = description;
+    this.colorTier = colorTier;
+  }
+
+  public getFriendlyLabel(): string {
+    const low = this.id.toLowerCase();
+    if (low === 'default') {
+      return '需要审批';
+    }
+    if (low === 'bypasspermissions' || low === 'full-access' || low === 'yolo') {
+      return '完全访问';
+    }
+    if (low === 'acceptedits' || low === 'accept-edits') {
+      return '自动编辑';
+    }
+    if (low === 'auto' || low === 'auto-review') {
+      return '自动模式';
+    }
+    if (low === 'plan') {
+      return '计划模式';
+    }
+    if (low === 'dontask') {
+      return '静默拒绝';
+    }
+    return this.label.length > 0 ? this.label : this.id;
+  }
+}
+
+export class ProviderModelInfo {
+  id: string = '';
+  label: string = '';
+  isDefault: boolean = false;
+
+  constructor(id: string, label: string, isDefault: boolean = false) {
+    this.id = id;
+    this.label = label.length > 0 ? label : id;
+    this.isDefault = isDefault;
+  }
+}
+
+export class ProviderSnapshotItem {
+  provider: string = '';
+  label: string = '';
+  status: string = 'ready';
+  enabled: boolean = true;
+  defaultModeId: string = '';
+  models: Array<ProviderModelInfo> = [];
+  modes: Array<AgentModeItem> = [];
+
+  constructor(provider: string, label: string, status: string, enabled: boolean, defaultModeId: string = '') {
+    this.provider = provider;
+    this.label = label.length > 0 ? label : provider;
+    this.status = status;
+    this.enabled = enabled;
+    this.defaultModeId = defaultModeId;
+  }
+}
+
+export class AgentSlashCommandItem {
+  name: string = '';
+  description: string = '';
+  argumentHint: string = '';
+  kind: string = 'command'; // 'command' | 'skill'
+
+  constructor(name: string, description: string = '', argumentHint: string = '', kind: string = 'command') {
+    this.name = name;
+    this.description = description;
+    this.argumentHint = argumentHint;
+    this.kind = kind === 'skill' ? 'skill' : 'command';
+  }
+
+  public isSkill(): boolean {
+    return this.kind === 'skill';
+  }
+}
+
+export class WorkspaceFileSuggestion {
+  path: string = '';
+  kind: string = 'file'; // 'file' | 'directory'
+
+  constructor(path: string, kind: string = 'file') {
+    this.path = path;
+    this.kind = kind === 'directory' ? 'directory' : 'file';
+  }
+
+  public isDirectory(): boolean {
+    return this.kind === 'directory';
+  }
+
+  public getBaseName(): string {
+    const normalized = this.path.replace(/\\/g, '/').replace(/\/+$/, '');
+    const idx = normalized.lastIndexOf('/');
+    return idx >= 0 ? normalized.substring(idx + 1) : normalized;
+  }
+
+  public getParentDir(): string {
+    const normalized = this.path.replace(/\\/g, '/').replace(/\/+$/, '');
+    const idx = normalized.lastIndexOf('/');
+    return idx > 0 ? normalized.substring(0, idx) : '';
+  }
+}
+
+export class UploadedFileRecord {
+  id: string = '';
+  fileName: string = '';
+  mimeType: string = '';
+  size: number = 0;
+  path: string = '';
+  isImage: boolean = false;
+
+  constructor(id: string, fileName: string, mimeType: string, size: number, path: string, isImage: boolean) {
+    this.id = id;
+    this.fileName = fileName;
+    this.mimeType = mimeType;
+    this.size = size;
+    this.path = path;
+    this.isImage = isImage;
+  }
+}
+
+export class PendingComposerAttachment {
+  id: string = '';
+  uri: string = '';
+  fileName: string = '';
+  mimeType: string = '';
+  size: number = 0;
+  isImage: boolean = false;
+  bytes: Uint8Array = new Uint8Array(0);
+  base64Data: string = '';
+
+  constructor(
+    id: string,
+    uri: string,
+    fileName: string,
+    mimeType: string,
+    size: number,
+    isImage: boolean,
+    bytes: Uint8Array,
+    base64Data: string = ''
+  ) {
+    this.id = id;
+    this.uri = uri;
+    this.fileName = fileName;
+    this.mimeType = mimeType;
+    this.size = size;
+    this.isImage = isImage;
+    this.bytes = bytes;
+    this.base64Data = base64Data;
+  }
+
+  public getSizeLabel(): string {
+    if (this.size < 1024) {
+      return `${this.size} B`;
+    }
+    if (this.size < 1024 * 1024) {
+      return `${Math.round(this.size / 102.4) / 10} KB`;
+    }
+    return `${Math.round(this.size / (1024 * 102.4)) / 10} MB`;
+  }
+}
+
+export class PlanStepItem {
+  id: string = '';
+  text: string = '';
+  status: string = 'pending'; // 'pending' | 'in_progress' | 'completed'
+  activeForm: string = '';
+
+  constructor(id: string, text: string, status: string = 'pending', activeForm: string = '') {
+    this.id = id;
+    this.text = text;
+    this.status = status === 'completed' ? 'completed' : (status === 'in_progress' ? 'in_progress' : 'pending');
+    this.activeForm = activeForm;
+  }
+
+  public isCompleted(): boolean {
+    return this.status === 'completed';
+  }
+
+  public isInProgress(): boolean {
+    return this.status === 'in_progress';
+  }
+
+  public getDisplayText(): string {
+    if (this.isInProgress() && this.activeForm.trim().length > 0) {
+      return this.activeForm.trim();
+    }
+    return this.text;
+  }
+}
+
+export class AgentUsageSnapshot {
+  inputTokens: number = 0;
+  cachedInputTokens: number = 0;
+  outputTokens: number = 0;
+  contextWindowUsedTokens: number = 0;
+  contextWindowMaxTokens: number = 0;
+  totalCostUsd: number = 0;
+
+  public hasData(): boolean {
+    return this.inputTokens > 0 ||
+      this.cachedInputTokens > 0 ||
+      this.outputTokens > 0 ||
+      this.contextWindowUsedTokens > 0 ||
+      this.contextWindowMaxTokens > 0;
+  }
+
+  public getContextPercent(): number {
+    if (this.contextWindowMaxTokens <= 0) {
+      return -1;
+    }
+    const used = this.contextWindowUsedTokens > 0
+      ? this.contextWindowUsedTokens
+      : (this.inputTokens + this.cachedInputTokens);
+    if (used <= 0) {
+      return 0;
+    }
+    return Math.min(100, Math.round((used / this.contextWindowMaxTokens) * 100));
+  }
+
+  public clone(): AgentUsageSnapshot {
+    const c = new AgentUsageSnapshot();
+    c.inputTokens = this.inputTokens;
+    c.cachedInputTokens = this.cachedInputTokens;
+    c.outputTokens = this.outputTokens;
+    c.contextWindowUsedTokens = this.contextWindowUsedTokens;
+    c.contextWindowMaxTokens = this.contextWindowMaxTokens;
+    c.totalCostUsd = this.totalCostUsd;
+    return c;
+  }
+}
+
+export class AgentMetricItem {
+  label: string = '';
+  value: string = '';
+  tone: string = 'default'; // 'default' | 'ok' | 'warning' | 'danger'
+
+  constructor(label: string, value: string, tone: string = 'default') {
+    this.label = label;
+    this.value = value;
+    this.tone = tone;
+  }
+}
+
+export class AgentSummary {
+  id: string = '';
+  title: string = '';
+  provider: string = '';
+  model: string = '';
+  status: string = 'idle';
+  workspaceId: string = '';
+  projectName: string = '';
+  cwd: string = '';
+  updatedAt: string = '';
+  createdAt: string = '';
+  requiresAttention: boolean = false;
+  attentionReason: string = '';
+  lastError: string = '';
+  currentModeId: string = '';
+  availableModes: Array<AgentModeItem> = [];
+  pendingPermissions: Array<PermissionRequestItem> = [];
+  archivedAt: string = '';
+  background: boolean = false;
+  providerUnavailable: boolean = false;
+  lastUsage: AgentUsageSnapshot | null = null;
+  sessionMetrics: Array<AgentMetricItem> = [];
+
+  public getDisplayTitle(): string {
+    if (this.title.trim().length > 0) {
+      return this.title.trim();
+    }
+    if (this.projectName.trim().length > 0) {
+      return this.projectName.trim();
+    }
+    return this.id.length > 10 ? `会话 ${this.id.substring(0, 8)}` : `会话 ${this.id}`;
+  }
+
+  public getShortPath(): string {
+    if (this.cwd.length === 0) {
+      return '';
+    }
+    const normalized = this.cwd.replace(/\\/g, '/');
+    const parts = normalized.split('/');
+    const nonEmpty: Array<string> = [];
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].length > 0) {
+        nonEmpty.push(parts[i]);
+      }
+    }
+    if (nonEmpty.length === 0) {
+      return this.cwd;
+    }
+    if (nonEmpty.length === 1) {
+      return nonEmpty[0];
+    }
+    return `${nonEmpty[nonEmpty.length - 2]}/${nonEmpty[nonEmpty.length - 1]}`;
+  }
+
+  public getCurrentModeLabel(): string {
+    if (this.currentModeId.length === 0) {
+      return '默认权限';
+    }
+    for (let i = 0; i < this.availableModes.length; i++) {
+      if (this.availableModes[i].id === this.currentModeId) {
+        return this.availableModes[i].getFriendlyLabel();
+      }
+    }
+    const tmp = new AgentModeItem(this.currentModeId, this.currentModeId);
+    return tmp.getFriendlyLabel();
+  }
+}
+
+export class WorkspaceSummary {
+  id: string = '';
+  projectId: string = '';
+  name: string = '';
+  projectDisplayName: string = '';
+  projectRootPath: string = '';
+  projectKind: string = '';
+  workspaceKind: string = '';
+  branch: string = '';
+  status: string = 'done';
+  workspaceDirectory: string = '';
+  activityAt: string = '';
+  updatedAt: string = '';
+  pinnedAt: string = '';
+  waitingOn: number = 0;
+  agentCount: number = 0;
+  runningCount: number = 0;
+  pendingPermissionCount: number = 0;
+  primaryAgentId: string = '';
+  primaryAgentTitle: string = '';
+  primaryProvider: string = '';
+
+  public isPinned(): boolean {
+    return this.pinnedAt.length > 0;
+  }
+
+  public isGitProject(): boolean {
+    return this.projectKind === 'git' || this.branch.length > 0 || this.workspaceKind === 'worktree';
+  }
+
+  public getDisplayName(): string {
+    if (this.name.trim().length > 0) {
+      return this.name.trim();
+    }
+    if (this.projectDisplayName.trim().length > 0) {
+      return this.projectDisplayName.trim();
+    }
+    return this.id;
+  }
+}
+
+export class ProjectWorkspaceGroup {
+  projectId: string = '';
+  projectName: string = '';
+  rootPath: string = '';
+  projectKind: string = '';
+  badgeLetter: string = 'P';
+  badgeColor: string = '#3B82F6';
+  workspaces: Array<WorkspaceSummary> = [];
+  runningCount: number = 0;
+  pendingPermissionCount: number = 0;
+  pinnedCount: number = 0;
+  latestActivityTs: number = 0;
+
+  constructor(projectId: string, projectName: string, rootPath: string, projectKind: string = '') {
+    this.projectId = projectId;
+    this.projectName = projectName.trim().length > 0 ? projectName.trim() : '未分组';
+    this.rootPath = rootPath;
+    this.projectKind = projectKind;
+    this.badgeLetter = ProjectWorkspaceGroup.computeBadgeLetter(this.projectName);
+    this.badgeColor = ProjectWorkspaceGroup.computeBadgeColor(this.projectName);
+  }
+
+  public isGitProject(): boolean {
+    if (this.projectKind === 'git') {
+      return true;
+    }
+    for (let i = 0; i < this.workspaces.length; i++) {
+      if (this.workspaces[i].isGitProject()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public hasRealProjectId(): boolean {
+    return this.projectId.length > 0 &&
+      !this.projectId.startsWith('name:') &&
+      this.projectId !== 'ungrouped';
+  }
+
+  private static computeBadgeLetter(name: string): string {
+    const trimmed = name.trim();
+    if (trimmed.length === 0) {
+      return 'P';
+    }
+    return trimmed.substring(0, 1).toUpperCase();
+  }
+
+  private static computeBadgeColor(name: string): string {
+    const palette: Array<string> = [
+      '#9E4747',
+      '#9A5B30',
+      '#84762F',
+      '#3F7A52',
+      '#2E6F8E',
+      '#4E5FA6',
+      '#7B4E9A',
+      '#8E4A6D'
+    ];
+    let hash = 0;
+    for (let i = 0; i < name.length; i++) {
+      hash = ((hash * 31) + name.charCodeAt(i)) & 0x7fffffff;
+    }
+    return palette[hash % palette.length];
+  }
+}
+
+export type TimelineKind =
+  | 'user'
+  | 'assistant'
+  | 'reasoning'
+  | 'tool'
+  | 'todo'
+  | 'error'
+  | 'notification'
+  | 'system';
+
+export class TimelineImageItem {
+  id: string = '';
+  fileName: string = '';
+  mimeType: string = '';
+  size: number = 0;
+  path: string = '';
+  localUri: string = '';
+
+  constructor(
+    id: string,
+    fileName: string,
+    mimeType: string,
+    size: number,
+    path: string,
+    localUri: string = ''
+  ) {
+    this.id = id;
+    this.fileName = fileName;
+    this.mimeType = mimeType;
+    this.size = size;
+    this.path = path;
+    this.localUri = localUri;
+  }
+}
+
+export class TimelineMessageItem {
+  key: string = '';
+  seqStart: number = 0;
+  seqEnd: number = 0;
+  kind: TimelineKind = 'assistant';
+  text: string = '';
+  title: string = '';
+  subtitle: string = '';
+  detailText: string = '';
+  status: string = '';
+  callId: string = '';
+  timestamp: string = '';
+  expanded: boolean = false;
+  images: Array<TimelineImageItem> = [];
+  todoItems: Array<PlanStepItem> = [];
+
+  constructor(
+    key: string,
+    seqStart: number,
+    seqEnd: number,
+    kind: TimelineKind,
+    text: string,
+    title: string = '',
+    subtitle: string = '',
+    detailText: string = '',
+    status: string = '',
+    callId: string = '',
+    timestamp: string = '',
+    images: Array<TimelineImageItem> = [],
+    todoItems: Array<PlanStepItem> = []
+  ) {
+    this.key = key;
+    this.seqStart = seqStart;
+    this.seqEnd = seqEnd;
+    this.kind = kind;
+    this.text = text;
+    this.title = title;
+    this.subtitle = subtitle;
+    this.detailText = detailText;
+    this.status = status;
+    this.callId = callId;
+    this.timestamp = timestamp;
+    this.images = images;
+    this.todoItems = todoItems;
+  }
+}
+
+export interface ParsedPairingResult {
+  ok: boolean;
+  error: string;
+  serverId: string;
+  lanEndpoint: string;
+  lanUseTls: boolean;
+  relayEndpoint: string;
+  relayUseTls: boolean;
+  daemonPublicKeyB64: string;
+  password: string;
+  label: string;
+}
+
+interface OfferRelayPayload {
+  endpoint?: string;
+  useTls?: boolean;
+}
+
+interface OfferJsonPayload {
+  serverId?: string;
+  daemonPublicKeyB64?: string;
+  relay?: OfferRelayPayload;
+  password?: string;
+  label?: string;
+}
+
+export class NativeProfileStore {
+  public static createDefaultProfile(): NativeHostProfile {
+    return new NativeHostProfile(
+      'builtin-default',
+      'DESKTOP-19TE7GR',
+      BUILTIN_SERVER_ID,
+      BUILTIN_LAN_ENDPOINT,
+      false,
+      BUILTIN_RELAY_ENDPOINT,
+      true,
+      BUILTIN_DAEMON_PUBLIC_KEY_B64,
+      BUILTIN_DAEMON_PASSWORD,
+      'auto'
+    );
+  }
+
+  public static loadProfiles(context: common.Context): Array<NativeHostProfile> {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      const rawJson = pref.getSync(KEY_PROFILES, '') as string;
+      if (!rawJson || rawJson.trim().length === 0) {
+        const defaults = [NativeProfileStore.createDefaultProfile()];
+        NativeProfileStore.saveProfiles(context, defaults);
+        return defaults;
+      }
+      const parsed = JSON.parse(rawJson) as Array<RawProfileJson>;
+      const list: Array<NativeHostProfile> = [];
+      let hasBuiltin = false;
+      for (let i = 0; i < parsed.length; i++) {
+        const item = parsed[i];
+        if (!item) {
+          continue;
+        }
+        const id = item.id ? item.id : `host_${i}`;
+        if (id === 'builtin-default') {
+          hasBuiltin = true;
+        }
+        const prefer: TransportChannel =
+          item.preferChannel === 'direct'
+            ? 'direct'
+            : (item.preferChannel === 'relay' ? 'relay' : 'auto');
+        list.push(new NativeHostProfile(
+          id,
+          item.name ? item.name : 'Paseo 主机',
+          item.serverId ? item.serverId : '',
+          item.lanEndpoint ? item.lanEndpoint : '',
+          item.lanUseTls === true,
+          item.relayEndpoint ? item.relayEndpoint : '',
+          item.relayUseTls !== false,
+          item.daemonPublicKeyB64 ? item.daemonPublicKeyB64 : '',
+          item.password ? item.password : '',
+          prefer
+        ));
+      }
+      if (!hasBuiltin) {
+        list.unshift(NativeProfileStore.createDefaultProfile());
+        NativeProfileStore.saveProfiles(context, list);
+      }
+      return list;
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.error(DOMAIN, TAG, 'loadProfiles failed: %{public}s', err.message);
+      return [NativeProfileStore.createDefaultProfile()];
+    }
+  }
+
+  public static saveProfiles(context: common.Context, profiles: Array<NativeHostProfile>): void {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_PROFILES, JSON.stringify(profiles));
+      pref.flush().catch((err: BusinessError) => {
+        hilog.error(DOMAIN, TAG, 'flush profiles failed: %{public}s', err.message);
+      });
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.error(DOMAIN, TAG, 'saveProfiles failed: %{public}s', err.message);
+    }
+  }
+
+  public static loadActiveProfileId(context: common.Context): string {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      return pref.getSync(KEY_ACTIVE_ID, 'builtin-default') as string;
+    } catch (_e) {
+      return 'builtin-default';
+    }
+  }
+
+  public static saveActiveProfileId(context: common.Context, profileId: string): void {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_ACTIVE_ID, profileId);
+      pref.flush().catch(() => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  public static loadPinnedAgentIds(context: common.Context): Array<string> {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      const raw = pref.getSync(KEY_PINNED_AGENTS, '[]') as string;
+      const arr = JSON.parse(raw) as Array<string>;
+      return Array.isArray(arr) ? arr : [];
+    } catch (_e) {
+      return [];
+    }
+  }
+
+  public static savePinnedAgentIds(context: common.Context, ids: Array<string>): void {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_PINNED_AGENTS, JSON.stringify(ids));
+      pref.flush().catch(() => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  public static loadAlwaysExpandReasoning(context: common.Context): boolean {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      const val = pref.getSync(KEY_ALWAYS_EXPAND_REASONING, false) as boolean;
+      AppStorage.setOrCreate<boolean>(APP_STORAGE_ALWAYS_EXPAND_REASONING, val === true);
+      return val === true;
+    } catch (_e) {
+      AppStorage.setOrCreate<boolean>(APP_STORAGE_ALWAYS_EXPAND_REASONING, false);
+      return false;
+    }
+  }
+
+  public static saveAlwaysExpandReasoning(context: common.Context, enabled: boolean): void {
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_ALWAYS_EXPAND_REASONING, enabled);
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_ALWAYS_EXPAND_REASONING, enabled);
+      pref.flush().catch(() => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  public static parsePairingInput(rawInput: string): ParsedPairingResult {
+    const empty: ParsedPairingResult = {
+      ok: false,
+      error: '未识别的连接格式',
+      serverId: '',
+      lanEndpoint: '',
+      lanUseTls: false,
+      relayEndpoint: '',
+      relayUseTls: true,
+      daemonPublicKeyB64: '',
+      password: '',
+      label: ''
+    };
+    const trimmed = rawInput.trim();
+    if (trimmed.length === 0) {
+      empty.error = '输入不能为空';
+      return empty;
+    }
+
+    const lower = trimmed.toLowerCase();
+    const offerIdx = lower.indexOf('#offer=');
+    if (offerIdx >= 0) {
+      try {
+        let token = trimmed.substring(offerIdx + '#offer='.length);
+        const ampIdx = token.indexOf('&');
+        if (ampIdx >= 0) {
+          token = token.substring(0, ampIdx);
+        }
+        const b64 = token.replace(/-/g, '+').replace(/_/g, '/');
+        const padLen = (4 - (b64.length % 4)) % 4;
+        const padded = b64 + '='.repeat(padLen);
+        const jsonStr = utf8Decode(decodeBase64(padded));
+        const offer = JSON.parse(jsonStr) as OfferJsonPayload;
+        if (offer.serverId && offer.daemonPublicKeyB64 && offer.relay && offer.relay.endpoint) {
+          return {
+            ok: true,
+            error: '',
+            serverId: offer.serverId,
+            lanEndpoint: '',
+            lanUseTls: false,
+            relayEndpoint: offer.relay.endpoint,
+            relayUseTls: offer.relay.useTls !== false,
+            daemonPublicKeyB64: offer.daemonPublicKeyB64,
+            password: offer.password ? offer.password : '',
+            label: offer.label ? offer.label : offer.serverId
+          };
+        }
+      } catch (_e) {
+        empty.error = '配对 #offer 链接解析失败';
+        return empty;
+      }
+    }
+
+    let targetUri = trimmed;
+    const connectIdx = lower.indexOf('#connect=');
+    if (connectIdx >= 0) {
+      try {
+        targetUri = decodeURIComponent(trimmed.substring(connectIdx + '#connect='.length));
+      } catch (_e) {
+        targetUri = trimmed.substring(connectIdx + '#connect='.length);
+      }
+    }
+
+    if (targetUri.toLowerCase().startsWith('relay://')) {
+      const rest = targetUri.substring('relay://'.length);
+      const qIdx = rest.indexOf('?');
+      const authorityAndPath = qIdx >= 0 ? rest.substring(0, qIdx) : rest;
+      const queryStr = qIdx >= 0 ? rest.substring(qIdx + 1) : '';
+      const slashIdx = authorityAndPath.indexOf('/');
+      if (slashIdx > 0) {
+        const endpoint = authorityAndPath.substring(0, slashIdx);
+        const serverId = decodeURIComponent(authorityAndPath.substring(slashIdx + 1));
+        const params = NativeProfileStore.parseQueryParams(queryStr);
+        const key = params.get('key') ?? '';
+        const ssl = params.get('ssl') ?? '';
+        const password = params.get('password') ?? '';
+        if (endpoint.length > 0 && serverId.length > 0 && key.length > 0) {
+          return {
+            ok: true,
+            error: '',
+            serverId: serverId,
+            lanEndpoint: '',
+            lanUseTls: false,
+            relayEndpoint: endpoint,
+            relayUseTls: ssl === 'true' || endpoint.endsWith(':443'),
+            daemonPublicKeyB64: key,
+            password: password,
+            label: serverId
+          };
+        }
+      }
+      empty.error = 'relay:// 链接缺少 serverId 或 key';
+      return empty;
+    }
+
+    let directRest = targetUri;
+    let useTls = false;
+    if (directRest.toLowerCase().startsWith('tcp://')) {
+      directRest = directRest.substring(6);
+    } else if (directRest.toLowerCase().startsWith('ws://')) {
+      directRest = directRest.substring(5);
+    } else if (directRest.toLowerCase().startsWith('wss://')) {
+      directRest = directRest.substring(6);
+      useTls = true;
+    } else if (directRest.toLowerCase().startsWith('http://')) {
+      directRest = directRest.substring(7);
+    } else if (directRest.toLowerCase().startsWith('https://')) {
+      directRest = directRest.substring(8);
+      useTls = true;
+    }
+    const qIdx2 = directRest.indexOf('?');
+    const queryStr2 = qIdx2 >= 0 ? directRest.substring(qIdx2 + 1) : '';
+    let hostPart = qIdx2 >= 0 ? directRest.substring(0, qIdx2) : directRest;
+    const slashIdx2 = hostPart.indexOf('/');
+    if (slashIdx2 >= 0) {
+      hostPart = hostPart.substring(0, slashIdx2);
+    }
+    const params2 = NativeProfileStore.parseQueryParams(queryStr2);
+    if (params2.get('ssl') === 'true') {
+      useTls = true;
+    }
+    const pwd2 = params2.get('password') ?? '';
+    if (hostPart.indexOf(':') < 0) {
+      hostPart = `${hostPart}:6767`;
+    }
+    if (hostPart.length > 0 && hostPart.indexOf(' ') < 0) {
+      return {
+        ok: true,
+        error: '',
+        serverId: '',
+        lanEndpoint: hostPart,
+        lanUseTls: useTls,
+        relayEndpoint: '',
+        relayUseTls: true,
+        daemonPublicKeyB64: '',
+        password: pwd2,
+        label: hostPart
+      };
+    }
+
+    return empty;
+  }
+
+  private static parseQueryParams(query: string): Map<string, string> {
+    const map = new Map<string, string>();
+    if (query.length === 0) {
+      return map;
+    }
+    const pairs = query.split('&');
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i];
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx > 0) {
+        const k = pair.substring(0, eqIdx);
+        const v = pair.substring(eqIdx + 1);
+        try {
+          map.set(decodeURIComponent(k), decodeURIComponent(v));
+        } catch (_e) {
+          map.set(k, v);
+        }
+      }
+    }
+    return map;
+  }
+}
+
+export function formatRelativeTime(isoStr: string): string {
+  if (!isoStr || isoStr.length === 0) {
+    return '';
+  }
+  const ts = Date.parse(isoStr);
+  if (Number.isNaN(ts)) {
+    return '';
+  }
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) {
+    return '刚刚';
+  }
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) {
+    return `${diffMin}分钟前`;
+  }
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) {
+    return `${diffHour}小时前`;
+  }
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 30) {
+    return `${diffDay}天前`;
+  }
+  const d = new Date(ts);
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  return `${m}/${day}`;
+}
+
+export function formatShortDate(isoStr: string): string {
+  if (!isoStr || isoStr.length === 0) {
+    return '';
+  }
+  const ts = Date.parse(isoStr);
+  if (Number.isNaN(ts)) {
+    return '';
+  }
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) {
+    return '刚刚';
+  }
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) {
+    return `${diffMin}m`;
+  }
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) {
+    return `${diffHour}h`;
+  }
+  const d = new Date(ts);
+  const months: Array<string> = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${months[d.getMonth()]} ${d.getDate()}`;
+}
+
+export function guessMimeType(fileName: string, isImageHint: boolean): string {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    return 'image/jpeg';
+  }
+  if (lower.endsWith('.png')) {
+    return 'image/png';
+  }
+  if (lower.endsWith('.webp')) {
+    return 'image/webp';
+  }
+  if (lower.endsWith('.gif')) {
+    return 'image/gif';
+  }
+  if (lower.endsWith('.pdf')) {
+    return 'application/pdf';
+  }
+  if (lower.endsWith('.md')) {
+    return 'text/markdown';
+  }
+  if (lower.endsWith('.txt') || lower.endsWith('.log')) {
+    return 'text/plain';
+  }
+  if (lower.endsWith('.json')) {
+    return 'application/json';
+  }
+  if (lower.endsWith('.csv')) {
+    return 'text/csv';
+  }
+  if (lower.endsWith('.doc')) {
+    return 'application/msword';
+  }
+  if (lower.endsWith('.docx')) {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  if (lower.endsWith('.xls') || lower.endsWith('.xlsx')) {
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  }
+  if (lower.endsWith('.zip')) {
+    return 'application/zip';
+  }
+  return isImageHint ? 'image/jpeg' : 'application/octet-stream';
+}

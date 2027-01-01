@@ -7,7 +7,7 @@ import { HostConfig } from '../model/HostConfig';
 import { BridgeHostCallbacks, PaseoJsBridge } from '../bridge/PaseoJsBridge';
 import { PermissionService } from '../service/PermissionService';
 import { FilePickerService } from '../service/FilePickerService';
-import { OFFLINE_VIRTUAL_ORIGIN, OfflineAssetService } from '../service/OfflineAssetService';
+import { OFFLINE_ENTRY_URL, OFFLINE_VIRTUAL_ORIGIN, OfflineAssetService } from '../service/OfflineAssetService';
 import {
   APP_STORAGE_KEEP_ALIVE_ENABLED,
   BackgroundKeepAliveService
@@ -23,7 +23,7 @@ const FAB_EDGE_PADDING = 8;
 const QUICK_MENU_GAP = 10;
 const QUICK_MENU_BUTTON_WIDTH = 98;
 const QUICK_MENU_WIDTH = 118;
-const QUICK_MENU_HEIGHT = 326;
+const QUICK_MENU_HEIGHT = 288;
 const CLICK_SUPPRESS_AFTER_DRAG_MS = 180;
 const MAX_RENDER_EXIT_RETRIES = 2;
 
@@ -288,7 +288,7 @@ struct DraggableQuickTools {
           this.showQuickTools = false;
           this.onSelectTransport('direct');
         })
-      Button(this.transportMode === 'relay' ? '● 公网Relay' : '公网 Relay')
+      Button(this.transportMode === 'relay' ? '● 自建中继' : '自建中继')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(12)
         .height(32)
@@ -299,18 +299,6 @@ struct DraggableQuickTools {
           }
           this.showQuickTools = false;
           this.onSelectTransport('relay');
-        })
-      Button(this.transportMode === 'tunnel' ? '● CF隧道' : 'CF 隧道')
-        .width(QUICK_MENU_BUTTON_WIDTH)
-        .fontSize(12)
-        .height(32)
-        .backgroundColor(this.transportMode === 'tunnel' ? '#D97706' : '#1E293B')
-        .onClick(() => {
-          if (this.shouldIgnoreClick()) {
-            return;
-          }
-          this.showQuickTools = false;
-          this.onSelectTransport('tunnel');
         })
       Button(this.keepAliveEnabled ? '● 后台保活' : '后台保活:关')
         .width(QUICK_MENU_BUTTON_WIDTH)
@@ -336,7 +324,7 @@ struct DraggableQuickTools {
           this.showQuickTools = false;
           this.onRefresh();
         })
-      Button('切换主机')
+      Button('返回原生')
         .width(QUICK_MENU_BUTTON_WIDTH)
         .fontSize(13)
         .height(34)
@@ -408,7 +396,7 @@ struct DraggableQuickTools {
 
 @Component
 export struct PaseoWebPage {
-  @Prop host: HostConfig = new HostConfig('default', 'Paseo', 'https://app.paseo.sh');
+  @Prop host: HostConfig = new HostConfig('builtin-offline', '局域网直连（Wi-Fi 优先）', OFFLINE_ENTRY_URL, true, true, true);
   pathStack: NavPathStack = new NavPathStack();
 
   @StorageProp('paseo_safe_top') @Watch('onLayoutMetricsChanged') safeTop: number = 36;
@@ -440,15 +428,11 @@ export struct PaseoWebPage {
 
   private isOfflineModeHost(): boolean {
     return this.host.id === 'builtin-offline' ||
-      this.host.id === 'official-relay' ||
-      this.host.id === 'cloudflare-tunnel';
+      this.host.id === 'selfhosted-relay';
   }
 
   private getInitialTransportMode(): string {
-    if (this.host.id === 'cloudflare-tunnel') {
-      return 'tunnel';
-    }
-    if (this.host.id === 'official-relay') {
+    if (this.host.id === 'selfhosted-relay') {
       return 'relay';
     }
     return 'direct';
@@ -459,7 +443,7 @@ export struct PaseoWebPage {
       return this.host.url;
     }
     const raw = this.host.url;
-    if (raw.indexOf('#offer=') >= 0 || raw.indexOf('#connect=') >= 0) {
+    if (raw.indexOf('#offer=') >= 0 || raw.indexOf('#connect=') >= 0 || raw.indexOf('prefer=') >= 0) {
       return raw;
     }
     return `${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${this.getInitialTransportMode()}`;
@@ -546,17 +530,15 @@ export struct PaseoWebPage {
   }
 
   private switchTransportMode(nextMode: string): void {
-    this.transportMode = nextMode;
-    let toastLabel = '已切换为局域网优先';
-    if (nextMode === 'relay') {
-      toastLabel = '已切换为公网优先（E2EE Relay）';
-    } else if (nextMode === 'tunnel') {
-      toastLabel = '已切换为 Cloudflare 隧道（paseo.msimgimg.xyz）';
-    }
+    const resolvedMode = nextMode === 'relay' ? 'relay' : 'direct';
+    this.transportMode = resolvedMode;
+    const toastLabel = resolvedMode === 'relay'
+      ? '已切换为自建中继（relay.lingbuilder.com）'
+      : '已切换为局域网直连优先';
     this.showToast(toastLabel);
     try {
       if (this.isOfflineModeHost()) {
-        this.webController.loadUrl(`${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${nextMode}&net_ts=${Date.now()}`);
+        this.webController.loadUrl(`${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${resolvedMode}&net_ts=${Date.now()}`);
       } else {
         this.webController.refresh();
       }
@@ -650,7 +632,7 @@ export struct PaseoWebPage {
         .fontColor('#F8FAFC')
         .width('100%')
 
-      Text('支持 https://app.paseo.sh/#offer=... 或 relay://... 连接串，导入后将自动合并到同一主机。')
+      Text('支持自建中继配对链接（#offer=...）或 relay://relay.lingbuilder.com:443/... 连接串，导入后将自动合并到同一主机。')
         .fontSize(12)
         .fontColor('#94A3B8')
         .width('100%')

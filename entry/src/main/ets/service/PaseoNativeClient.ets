@@ -1,0 +1,3172 @@
+import { webSocket } from '@kit.NetworkKit';
+import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { NoiseNkClientSession } from '../crypto/NoiseNkChannel';
+import { decodeBase64, encodeBase64, utf8Decode, utf8Encode, concatBytes } from '../crypto/NoiseCrypto';
+import {
+  AgentMetricItem,
+  AgentModeItem,
+  AgentSlashCommandItem,
+  AgentSummary,
+  AgentUsageSnapshot,
+  NativeHostProfile,
+  PendingComposerAttachment,
+  PermissionActionOption,
+  PermissionRequestItem,
+  PlanStepItem,
+  ProjectWorkspaceGroup,
+  ProviderModelInfo,
+  ProviderSnapshotItem,
+  SessionIsolationMode,
+  TimelineImageItem,
+  TimelineMessageItem,
+  UploadedFileRecord,
+  WorkspaceFileSuggestion,
+  WorkspaceSummary
+} from '../model/PaseoModels';
+import { NotificationAlertKind, NotificationService } from './NotificationService';
+
+const DOMAIN = 0x0000;
+const TAG = 'PaseoNativeClient';
+const APP_VERSION = '0.23.0-ohos-native';
+const LAN_FALLBACK_TIMEOUT_MS = 3200;
+const HEARTBEAT_INTERVAL_MS = 10000;
+const RPC_TIMEOUT_MS = 25000;
+const FILE_UPLOAD_CHUNK_BYTES = 48 * 1024;
+const OPCODE_FILE_BEGIN = 0x10;
+const OPCODE_FILE_CHUNK = 0x11;
+const OPCODE_FILE_END = 0x12;
+
+export type NativeConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'handshaking'
+  | 'connected'
+  | 'error';
+
+export interface NativeConnectionState {
+  status: NativeConnectionStatus;
+  activeChannel: string; // 'direct' | 'relay' | ''
+  endpointLabel: string;
+  serverId: string;
+  serverVersion: string;
+  errorMessage: string;
+}
+
+export interface TimelineFetchResult {
+  agent: AgentSummary | null;
+  entries: Array<TimelineMessageItem>;
+  hasOlder: boolean;
+  startCursorEpoch: string;
+  startCursorSeq: number;
+  epoch: string;
+}
+
+export interface TimelineStreamUpdate {
+  agentId: string;
+  eventType: string;
+  item: TimelineMessageItem | null;
+  permissionRequest: PermissionRequestItem | null;
+  resolvedPermissionId: string;
+  errorMessage: string;
+  newModeId: string;
+  newModes: Array<AgentModeItem>;
+  newModelId: string;
+  usage: AgentUsageSnapshot | null;
+  metrics: Array<AgentMetricItem>;
+  seq: number;
+  seqStart: number;
+  timestamp: string;
+}
+
+export interface AgentTokenRateCache {
+  tokensPerSecond: number;
+  exact: boolean;
+  updatedAt: number;
+}
+
+export interface PaseoClientListener {
+  onConnectionStateChanged?: (state: NativeConnectionState) => void;
+  onWorkspacesChanged?: (workspaces: Array<WorkspaceSummary>) => void;
+  onAgentsChanged?: (agents: Array<AgentSummary>) => void;
+  onProvidersChanged?: (providers: Array<ProviderSnapshotItem>) => void;
+  onTimelineStream?: (update: TimelineStreamUpdate) => void;
+  onPermissionRequested?: (agentId: string, req: PermissionRequestItem) => void;
+  onPermissionResolved?: (agentId: string, requestId: string) => void;
+}
+
+export interface DaemonReadFileResult {
+  bytes: Uint8Array;
+  mime: string;
+  size: number;
+  revision: string;
+}
+
+export interface CreateSessionResult {
+  workspaceId: string;
+  workspaceName: string;
+  agentId: string;
+}
+
+interface PendingRpc {
+  requestId: string;
+  expectedType: string;
+  resolve: (payload: Record<string, Object>) => void;
+  reject: (err: Error) => void;
+  timerId: number;
+}
+
+interface PendingFileRead {
+  requestId: string;
+  cwd: string;
+  path: string;
+  maxBytes: number;
+  resolve: (result: DaemonReadFileResult) => void;
+  reject: (err: Error) => void;
+  timerId: number;
+}
+
+interface ActiveBinaryFileDownload {
+  requestId: string;
+  mime: string;
+  size: number;
+  encoding: string;
+  revision: string;
+  maxBytes: number;
+  chunks: Array<Uint8Array>;
+  receivedBytes: number;
+}
+
+class JsonHelper {
+  public static asRecord(val: Object | undefined | null): Record<string, Object> | null {
+    if (val !== null && val !== undefined && typeof val === 'object' && !Array.isArray(val)) {
+      return val as Record<string, Object>;
+    }
+    return null;
+  }
+
+  public static asArray(val: Object | undefined | null): Array<Object> {
+    if (val !== null && val !== undefined && Array.isArray(val)) {
+      return val as Array<Object>;
+    }
+    return [];
+  }
+
+  public static str(rec: Record<string, Object> | null, key: string, fallback: string = ''): string {
+    if (!rec) {
+      return fallback;
+    }
+    const v = rec[key];
+    return typeof v === 'string' ? v : fallback;
+  }
+
+  public static num(rec: Record<string, Object> | null, key: string, fallback: number = 0): number {
+    if (!rec) {
+      return fallback;
+    }
+    const v = rec[key];
+    return typeof v === 'number' ? v : fallback;
+  }
+
+  public static bool(rec: Record<string, Object> | null, key: string, fallback: boolean = false): boolean {
+    if (!rec) {
+      return fallback;
+    }
+    const v = rec[key];
+    return typeof v === 'boolean' ? v : fallback;
+  }
+}
+
+export class PaseoNativeClient {
+  private static instance: PaseoNativeClient | null = null;
+
+  public static getInstance(): PaseoNativeClient {
+    if (!PaseoNativeClient.instance) {
+      PaseoNativeClient.instance = new PaseoNativeClient();
+    }
+    return PaseoNativeClient.instance;
+  }
+
+  private context: common.UIAbilityContext | null = null;
+  private profile: NativeHostProfile | null = null;
+  private ws: webSocket.WebSocket | null = null;
+  private noiseSession: NoiseNkClientSession | null = null;
+  private usingRelay: boolean = false;
+  private generation: number = 0;
+  private seqCounter: number = 1;
+  private clientId: string = `ohos_native_${Date.now()}`;
+
+  private connState: NativeConnectionState = {
+    status: 'disconnected',
+    activeChannel: '',
+    endpointLabel: '',
+    serverId: '',
+    serverVersion: '',
+    errorMessage: ''
+  };
+
+  private listeners: Set<PaseoClientListener> = new Set<PaseoClientListener>();
+  private pendingRpcs: Map<string, PendingRpc> = new Map<string, PendingRpc>();
+  private pendingFileReads: Map<string, PendingFileRead> = new Map<string, PendingFileRead>();
+  private activeFileDownloads: Map<string, ActiveBinaryFileDownload> = new Map<string, ActiveBinaryFileDownload>();
+  private notifiedPermissionIds: Set<string> = new Set<string>();
+  private workspacesMap: Map<string, WorkspaceSummary> = new Map<string, WorkspaceSummary>();
+  private emptyProjectsMap: Map<string, ProjectWorkspaceGroup> = new Map<string, ProjectWorkspaceGroup>();
+  private agentsMap: Map<string, AgentSummary> = new Map<string, AgentSummary>();
+  private agentTokenRates: Map<string, AgentTokenRateCache> = new Map<string, AgentTokenRateCache>();
+  private providersCache: Array<ProviderSnapshotItem> = [];
+
+  private activeSubscribedAgentId: string = '';
+  private heartbeatTimer: number = -1;
+  private reconnectTimer: number = -1;
+  private lanFallbackTimer: number = -1;
+  private relayHelloRetryTimer: number = -1;
+  private reconnectAttempt: number = 0;
+  private manualDisconnect: boolean = false;
+  private lastInboundAt: number = 0;
+  private authRejected: boolean = false;
+
+  public attachContext(ctx: common.UIAbilityContext): void {
+    this.context = ctx;
+  }
+
+  public getContext(): common.UIAbilityContext | null {
+    return this.context;
+  }
+
+  public addListener(listener: PaseoClientListener): void {
+    this.listeners.add(listener);
+  }
+
+  public removeListener(listener: PaseoClientListener): void {
+    this.listeners.delete(listener);
+  }
+
+  public getConnectionState(): NativeConnectionState {
+    return {
+      status: this.connState.status,
+      activeChannel: this.connState.activeChannel,
+      endpointLabel: this.connState.endpointLabel,
+      serverId: this.connState.serverId,
+      serverVersion: this.connState.serverVersion,
+      errorMessage: this.connState.errorMessage
+    };
+  }
+
+  public getActiveProfile(): NativeHostProfile | null {
+    return this.profile;
+  }
+
+  public getCachedWorkspaces(): Array<WorkspaceSummary> {
+    return this.buildSortedWorkspaces();
+  }
+
+  public getCachedProjectGroups(): Array<ProjectWorkspaceGroup> {
+    return this.buildProjectGroups();
+  }
+
+  public getCachedAgents(): Array<AgentSummary> {
+    return this.buildSortedAgents();
+  }
+
+  public getCachedProviders(): Array<ProviderSnapshotItem> {
+    return this.providersCache;
+  }
+
+  public getCachedAgentById(agentId: string): AgentSummary | null {
+    return this.agentsMap.get(agentId) ?? null;
+  }
+
+  public getCachedTokenRate(agentId: string): AgentTokenRateCache | null {
+    return this.agentTokenRates.get(agentId) ?? null;
+  }
+
+  public setCachedTokenRate(agentId: string, tokensPerSecond: number, exact: boolean): void {
+    if (agentId.length === 0 || tokensPerSecond <= 0) {
+      return;
+    }
+    this.agentTokenRates.set(agentId, {
+      tokensPerSecond: tokensPerSecond,
+      exact: exact,
+      updatedAt: Date.now()
+    });
+  }
+
+  /**
+   * 可选调用 agent-observatory 插件的 observatory.tokens.live RPC 获取主机级实时输出速率（tok/s）
+   * 若主机未安装该插件则静默返回 0，不影响本地流式速率统计。
+   */
+  public async fetchAgentObservatoryLiveRate(agentId: string): Promise<number> {
+    if (agentId.length === 0 || this.connState.status !== 'connected') {
+      return 0;
+    }
+    try {
+      const reqId = this.nextRequestId('obsv');
+      const inputObj: Record<string, Object> = {
+        'windowMinutes': 30,
+        'utcOffsetMinutes': -new Date().getTimezoneOffset(),
+        'detail': 'agents'
+      };
+      const reqObj: Record<string, Object> = {
+        'type': 'plugin.rpc.invoke.request',
+        'requestId': reqId,
+        'pluginId': 'agent-observatory',
+        'method': 'observatory.tokens.live',
+        'input': inputObj
+      };
+      const payload = await this.sendRpc(reqId, 'plugin.rpc.invoke.response', reqObj, 6000);
+      const outputRec = JsonHelper.asRecord(payload['output']);
+      if (!outputRec) {
+        return 0;
+      }
+      const agentsArr = JsonHelper.asArray(outputRec['agents']);
+      for (let i = 0; i < agentsArr.length; i++) {
+        const aRec = JsonHelper.asRecord(agentsArr[i]);
+        if (!aRec) {
+          continue;
+        }
+        const aId = JsonHelper.str(aRec, 'agentId');
+        if (aId === agentId) {
+          const isArrival = JsonHelper.bool(aRec, 'arrival', false);
+          const rate = JsonHelper.num(aRec, 'outputPerSec', 0);
+          if (!isArrival && rate > 0) {
+            this.setCachedTokenRate(agentId, rate, true);
+            return rate;
+          }
+          break;
+        }
+      }
+      return 0;
+    } catch (_e) {
+      return 0;
+    }
+  }
+
+  public getCachedWorkspaceById(workspaceId: string): WorkspaceSummary | null {
+    if (workspaceId.length === 0) {
+      return null;
+    }
+    return this.workspacesMap.get(workspaceId) ?? null;
+  }
+
+  public getAgentsForWorkspace(workspaceId: string): Array<AgentSummary> {
+    const out: Array<AgentSummary> = [];
+    if (workspaceId.length === 0) {
+      return out;
+    }
+    this.agentsMap.forEach((ag: AgentSummary) => {
+      if (ag.workspaceId === workspaceId && ag.archivedAt.length === 0 && !ag.background) {
+        out.push(ag);
+      }
+    });
+    // 按创建时间升序排列，保证会话内多标签页位置稳定（新建标签出现在右侧）
+    out.sort((a: AgentSummary, b: AgentSummary) => {
+      const ta = Date.parse(a.createdAt || a.updatedAt) || 0;
+      const tb = Date.parse(b.createdAt || b.updatedAt) || 0;
+      if (ta !== tb) {
+        return ta - tb;
+      }
+      return a.id.localeCompare(b.id);
+    });
+    return out;
+  }
+
+  public connect(profile: NativeHostProfile): void {
+    this.profile = profile.clone();
+    this.manualDisconnect = false;
+    this.authRejected = false;
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
+
+    const useRelayFirst = this.shouldUseRelayFirst(this.profile);
+    this.openSocket(useRelayFirst, this.profile.preferChannel === 'auto' && !useRelayFirst);
+  }
+
+  public disconnect(): void {
+    this.manualDisconnect = true;
+    this.clearAllTimers();
+    this.closeCurrentSocket();
+    this.rejectAllPendingRpcs('连接已断开');
+    this.updateState('disconnected', '', '', '', '', '');
+  }
+
+  public switchChannel(mode: 'direct' | 'relay' | 'auto'): void {
+    if (!this.profile) {
+      return;
+    }
+    this.profile.preferChannel = mode;
+    this.connect(this.profile);
+  }
+
+  public handleForegroundResume(bgDurationMs: number): void {
+    if (this.manualDisconnect || !this.profile) {
+      return;
+    }
+    if (this.connState.status !== 'connected') {
+      this.connect(this.profile);
+      return;
+    }
+    if (bgDurationMs >= 4000) {
+      const probeAt = Date.now();
+      this.sendRawJson('{"type":"ping"}');
+      setTimeout(() => {
+        if (!this.manualDisconnect && this.connState.status === 'connected' && this.lastInboundAt < probeAt) {
+          hilog.warn(DOMAIN, TAG, 'Foreground ping probe timed out, reconnecting...');
+          if (this.profile) {
+            this.connect(this.profile);
+          }
+        }
+      }, 2000);
+    }
+  }
+
+  public handleNetworkChanged(): void {
+    if (this.manualDisconnect || !this.profile) {
+      return;
+    }
+    hilog.info(DOMAIN, TAG, 'Network changed, re-establishing native connection...');
+    this.connect(this.profile);
+  }
+
+  private shouldUseRelayFirst(profile: NativeHostProfile): boolean {
+    const hasLan = profile.lanEndpoint.trim().length > 0;
+    const hasRelay = this.hasRelayConfig(profile);
+    if (profile.preferChannel === 'relay' && hasRelay) {
+      return true;
+    }
+    if (profile.preferChannel === 'direct' && hasLan) {
+      return false;
+    }
+    if (hasLan) {
+      return false;
+    }
+    return hasRelay;
+  }
+
+  private hasRelayConfig(profile: NativeHostProfile): boolean {
+    return (
+      profile.relayEndpoint.trim().length > 0 &&
+      profile.serverId.trim().length > 0 &&
+      profile.daemonPublicKeyB64.trim().length > 0
+    );
+  }
+
+  private openSocket(useRelay: boolean, allowFallbackToRelay: boolean): void {
+    if (!this.profile) {
+      return;
+    }
+    this.clearAllTimers();
+    this.closeCurrentSocket();
+    this.generation += 1;
+    const myGen = this.generation;
+    this.usingRelay = useRelay;
+
+    let wsUrl = '';
+    let endpointLabel = '';
+    if (useRelay) {
+      if (!this.hasRelayConfig(this.profile)) {
+        this.updateState('error', 'relay', '', '', '', '未配置自建中继地址或 Daemon 公钥');
+        return;
+      }
+      const scheme = this.profile.relayUseTls ? 'wss' : 'ws';
+      const sid = encodeURIComponent(this.profile.serverId.trim());
+      wsUrl = `${scheme}://${this.profile.relayEndpoint.trim()}/ws?serverId=${sid}&role=client&v=2`;
+      endpointLabel = this.profile.relayEndpoint.trim();
+      try {
+        this.noiseSession = new NoiseNkClientSession(this.profile.daemonPublicKeyB64);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'E2EE 公钥初始化失败';
+        this.updateState('error', 'relay', endpointLabel, '', '', msg);
+        return;
+      }
+    } else {
+      if (this.profile.lanEndpoint.trim().length === 0) {
+        if (this.hasRelayConfig(this.profile)) {
+          this.openSocket(true, false);
+          return;
+        }
+        this.updateState('error', 'direct', '', '', '', '未配置直连地址');
+        return;
+      }
+      const scheme = this.profile.lanUseTls ? 'wss' : 'ws';
+      wsUrl = `${scheme}://${this.profile.lanEndpoint.trim()}/ws`;
+      endpointLabel = this.profile.lanEndpoint.trim();
+      this.noiseSession = null;
+    }
+
+    this.updateState('connecting', useRelay ? 'relay' : 'direct', endpointLabel, '', '', '');
+    hilog.info(DOMAIN, TAG, 'Connecting native WS (gen=%{public}d, relay=%{public}s): %{public}s',
+      myGen, String(useRelay), wsUrl);
+
+    if (allowFallbackToRelay && this.hasRelayConfig(this.profile)) {
+      this.lanFallbackTimer = setTimeout(() => {
+        if (this.generation !== myGen || this.connState.status === 'connected') {
+          return;
+        }
+        hilog.info(DOMAIN, TAG, 'LAN connect timed out, falling back to self-hosted E2EE relay');
+        this.openSocket(true, false);
+      }, LAN_FALLBACK_TIMEOUT_MS);
+    }
+
+    const sock = webSocket.createWebSocket();
+    this.ws = sock;
+
+    sock.on('open', (err: BusinessError, _value: Object) => {
+      if (this.generation !== myGen) {
+        return;
+      }
+      if (err) {
+        this.handleSocketFailure(myGen, allowFallbackToRelay, err.message);
+        return;
+      }
+      this.lastInboundAt = Date.now();
+      this.clearLanFallbackTimer();
+      this.updateState('handshaking', useRelay ? 'relay' : 'direct', endpointLabel, '', '', '');
+      if (useRelay) {
+        this.startRelayNoiseHandshake(myGen);
+      } else {
+        this.sendDaemonHello();
+      }
+    });
+
+    sock.on('message', (err: BusinessError, value: string | ArrayBuffer) => {
+      if (this.generation !== myGen || err) {
+        return;
+      }
+      this.lastInboundAt = Date.now();
+      this.handleRawInbound(myGen, value);
+    });
+
+    sock.on('close', (err: BusinessError, closeResult: webSocket.CloseResult) => {
+      if (this.generation !== myGen) {
+        return;
+      }
+      const code = closeResult ? closeResult.code : 0;
+      const reason = closeResult && closeResult.reason ? closeResult.reason : (err ? err.message : '');
+      this.handleSocketFailure(
+        myGen,
+        allowFallbackToRelay && this.connState.status !== 'connected',
+        reason.length > 0 ? reason : `连接已关闭 (${code})`
+      );
+    });
+
+    sock.on('error', (err: BusinessError) => {
+      if (this.generation !== myGen) {
+        return;
+      }
+      const codeStr = err && err.code !== undefined ? `${err.code}` : 'unknown';
+      const msg = err && err.message && err.message.length > 0
+        ? err.message
+        : (useRelay ? `中继连接失败 (${codeStr})` : `局域网直连失败 (${codeStr})，请检查同局域网或防火墙放行 6767`);
+      hilog.warn(DOMAIN, TAG, 'WS error (gen=%{public}d, code=%{public}s): %{public}s', myGen, codeStr, msg);
+      this.handleSocketFailure(myGen, allowFallbackToRelay && this.connState.status !== 'connected', msg);
+    });
+
+    const headerObj: Record<string, string> = {
+      'Origin': 'https://app.paseo.sh'
+    };
+    const opts: webSocket.WebSocketRequestOptions = wsUrl.startsWith('wss://')
+      ? { header: headerObj, skipServerCertVerification: true }
+      : { header: headerObj, proxy: 'no-proxy' };
+    sock.connect(wsUrl, opts, (err: BusinessError, _ok: boolean) => {
+      if (this.generation !== myGen) {
+        return;
+      }
+      if (err) {
+        this.handleSocketFailure(myGen, allowFallbackToRelay, err.message);
+      }
+    });
+  }
+
+  private startRelayNoiseHandshake(myGen: number): void {
+    if (!this.noiseSession || !this.ws) {
+      return;
+    }
+    const sendHello = () => {
+      if (this.generation !== myGen || !this.noiseSession || this.noiseSession.isReady() || !this.ws) {
+        this.clearRelayHelloRetryTimer();
+        return;
+      }
+      try {
+        const helloText = this.noiseSession.getOrBuildHelloJson();
+        this.ws.send(helloText).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'send e2ee_hello failed: %{public}s', err.message);
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'Noise 握手初始化失败';
+        this.handleSocketFailure(myGen, false, msg);
+      }
+    };
+    sendHello();
+    this.relayHelloRetryTimer = setInterval(() => {
+      sendHello();
+    }, 1000);
+  }
+
+  private handleRawInbound(myGen: number, value: string | ArrayBuffer): void {
+    if (this.usingRelay) {
+      if (!this.noiseSession) {
+        return;
+      }
+      if (!this.noiseSession.isReady()) {
+        if (typeof value !== 'string') {
+          return;
+        }
+        try {
+          const obj = JSON.parse(value) as Record<string, Object>;
+          if (JsonHelper.str(obj, 'type') !== 'e2ee_ready') {
+            return;
+          }
+          const prot = JsonHelper.asRecord(obj['protected']);
+          if (!prot) {
+            this.handleSocketFailure(myGen, false, '服务端仅支持旧版非保护中继协议');
+            return;
+          }
+          const msg2B64 = JsonHelper.str(prot, 'message');
+          if (msg2B64.length === 0) {
+            this.handleSocketFailure(myGen, false, '中继握手响应缺少 protected.message');
+            return;
+          }
+          this.noiseSession.acceptReadyMessageB64(msg2B64);
+          this.clearRelayHelloRetryTimer();
+          this.sendDaemonHello();
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : 'E2EE 握手失败';
+          this.handleSocketFailure(myGen, false, msg);
+        }
+        return;
+      }
+
+      try {
+        let recordBytes: Uint8Array;
+        if (typeof value === 'string') {
+          recordBytes = decodeBase64(value);
+        } else {
+          recordBytes = new Uint8Array(value);
+        }
+        const decoded = this.noiseSession.decryptRecord(recordBytes);
+        if (decoded.isBinary && decoded.binary.byteLength > 0) {
+          this.handleInboundBinaryFrame(decoded.binary);
+        } else if (!decoded.isBinary && decoded.text.length > 0) {
+          this.handleDaemonJsonText(myGen, decoded.text);
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'E2EE 记录解密失败';
+        this.handleSocketFailure(myGen, false, msg);
+      }
+      return;
+    }
+
+    if (typeof value === 'string') {
+      this.handleDaemonJsonText(myGen, value);
+    } else {
+      const bytes = new Uint8Array(value);
+      if (bytes.byteLength === 0) {
+        return;
+      }
+      const op = bytes[0];
+      if (op === OPCODE_FILE_BEGIN || op === OPCODE_FILE_CHUNK || op === OPCODE_FILE_END) {
+        this.handleInboundBinaryFrame(bytes);
+      } else if (op === 0x7b) {
+        this.handleDaemonJsonText(myGen, utf8Decode(bytes));
+      }
+    }
+  }
+
+  private handleInboundBinaryFrame(bytes: Uint8Array): void {
+    if (bytes.byteLength < 2) {
+      return;
+    }
+    const opcode = bytes[0];
+    if (opcode !== OPCODE_FILE_BEGIN && opcode !== OPCODE_FILE_CHUNK && opcode !== OPCODE_FILE_END) {
+      return;
+    }
+    const reqIdLen = bytes[1];
+    if (reqIdLen === 0 || reqIdLen > bytes.byteLength - 2) {
+      return;
+    }
+    const reqId = utf8Decode(bytes.subarray(2, 2 + reqIdLen));
+    const body = bytes.subarray(2 + reqIdLen);
+
+    if (opcode === OPCODE_FILE_BEGIN) {
+      const pending = this.pendingFileReads.get(reqId);
+      if (!pending || body.byteLength < 2) {
+        return;
+      }
+      const metaLen = ((body[0] << 8) | body[1]) & 0xffff;
+      if (metaLen !== body.byteLength - 2) {
+        return;
+      }
+      let metaRec: Record<string, Object> | null = null;
+      try {
+        metaRec = JsonHelper.asRecord(JSON.parse(utf8Decode(body.subarray(2))) as Object);
+      } catch (_e) {
+        metaRec = null;
+      }
+      if (!metaRec) {
+        return;
+      }
+      const mime = JsonHelper.str(metaRec, 'mime', 'application/octet-stream');
+      const size = JsonHelper.num(metaRec, 'size', 0);
+      const encoding = JsonHelper.str(metaRec, 'encoding', 'binary');
+      const revision = JsonHelper.str(metaRec, 'revision');
+      if (pending.maxBytes > 0 && size > pending.maxBytes) {
+        clearTimeout(pending.timerId);
+        this.pendingFileReads.delete(reqId);
+        this.activeFileDownloads.delete(reqId);
+        pending.reject(new Error('文件过大，无法显示'));
+        return;
+      }
+      this.activeFileDownloads.set(reqId, {
+        requestId: reqId,
+        mime: mime,
+        size: size,
+        encoding: encoding,
+        revision: revision,
+        maxBytes: pending.maxBytes,
+        chunks: [],
+        receivedBytes: 0
+      });
+      return;
+    }
+
+    const download = this.activeFileDownloads.get(reqId);
+    if (!download) {
+      return;
+    }
+
+    if (opcode === OPCODE_FILE_CHUNK) {
+      const nextReceived = download.receivedBytes + body.byteLength;
+      if (nextReceived > download.size || (download.maxBytes > 0 && nextReceived > download.maxBytes)) {
+        this.activeFileDownloads.delete(reqId);
+        const pending = this.pendingFileReads.get(reqId);
+        if (pending) {
+          clearTimeout(pending.timerId);
+          this.pendingFileReads.delete(reqId);
+          pending.reject(new Error('文件分片超出声明大小'));
+        }
+        return;
+      }
+      const copy = new Uint8Array(body.byteLength);
+      copy.set(body);
+      download.chunks.push(copy);
+      download.receivedBytes = nextReceived;
+      return;
+    }
+
+    // OPCODE_FILE_END
+    this.activeFileDownloads.delete(reqId);
+    const pending = this.pendingFileReads.get(reqId);
+    if (!pending) {
+      return;
+    }
+    clearTimeout(pending.timerId);
+    this.pendingFileReads.delete(reqId);
+    if (download.receivedBytes !== download.size) {
+      pending.reject(new Error(`文件下载不完整 (${download.receivedBytes}/${download.size})`));
+      return;
+    }
+    const merged = download.chunks.length === 1 ? download.chunks[0] : concatBytes(download.chunks);
+    pending.resolve({
+      bytes: merged,
+      mime: download.mime,
+      size: download.size,
+      revision: download.revision
+    });
+  }
+
+  private sendDaemonHello(): void {
+    const pwd = this.profile ? this.profile.password.trim() : '';
+    const clientInfoObj: Record<string, Object> = {
+      'name': 'Paseo HarmonyOS Native',
+      'platform': 'unknown',
+      'osName': 'HarmonyOS'
+    };
+    const capsObj: Record<string, Object> = {
+      'all_providers': true,
+      'timeline_notifications': true,
+      'timeline_provider_switches': true,
+      'projectless_workspaces': true
+    };
+    const helloObj: Record<string, Object> = {
+      'type': 'hello',
+      'clientId': this.clientId,
+      'clientType': 'mobile',
+      'protocolVersion': 1,
+      'capabilities': capsObj,
+      'appVersion': APP_VERSION,
+      'clientInfo': clientInfoObj
+    };
+    if (pwd.length > 0) {
+      const authObj: Record<string, Object> = {
+        'kind': 'password',
+        'password': pwd
+      };
+      helloObj['auth'] = authObj;
+    }
+    this.sendRawJson(JSON.stringify(helloObj));
+  }
+
+  private sendRawJson(jsonText: string): void {
+    if (!this.ws) {
+      throw new Error('WebSocket 未连接');
+    }
+    if (this.usingRelay) {
+      if (!this.noiseSession || !this.noiseSession.isReady()) {
+        throw new Error('E2EE 通道尚未就绪');
+      }
+      const record = this.noiseSession.encryptTextFrame(jsonText);
+      if (this.noiseSession.usesBinaryCiphertext()) {
+        const buf: ArrayBuffer = record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength);
+        this.ws.send(buf).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'send encrypted binary failed: %{public}s', err.message);
+        });
+      } else {
+        this.ws.send(encodeBase64(record)).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'send encrypted b64 failed: %{public}s', err.message);
+        });
+      }
+      return;
+    }
+    this.ws.send(jsonText).catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, 'send plain json failed: %{public}s', err.message);
+    });
+  }
+
+  private async sendBinaryFrame(frameBytes: Uint8Array): Promise<void> {
+    if (!this.ws) {
+      throw new Error('WebSocket 未连接');
+    }
+    if (this.usingRelay) {
+      if (!this.noiseSession || !this.noiseSession.isReady()) {
+        throw new Error('E2EE 通道尚未就绪');
+      }
+      const record = this.noiseSession.encryptBinaryFrame(frameBytes);
+      if (this.noiseSession.usesBinaryCiphertext()) {
+        const buf: ArrayBuffer = record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength);
+        await this.ws.send(buf);
+      } else {
+        await this.ws.send(encodeBase64(record));
+      }
+      return;
+    }
+    const plainBuf: ArrayBuffer = frameBytes.buffer.slice(
+      frameBytes.byteOffset,
+      frameBytes.byteOffset + frameBytes.byteLength
+    );
+    await this.ws.send(plainBuf);
+  }
+
+  private sendSessionPayload(messageObj: Record<string, Object>): void {
+    const envelope: Record<string, Object> = {
+      'type': 'session',
+      'message': messageObj
+    };
+    this.sendRawJson(JSON.stringify(envelope));
+  }
+
+  private nextRequestId(prefix: string): string {
+    const id = `${prefix}_${Date.now()}_${this.seqCounter}`;
+    this.seqCounter += 1;
+    return id;
+  }
+
+  private sendRpc(
+    requestId: string,
+    expectedType: string,
+    messageObj: Record<string, Object>,
+    timeoutMs: number = RPC_TIMEOUT_MS
+  ): Promise<Record<string, Object>> {
+    return new Promise<Record<string, Object>>((resolve, reject) => {
+      if (this.connState.status !== 'connected') {
+        reject(new Error('尚未连接到 Paseo 主机'));
+        return;
+      }
+      const timerId = setTimeout(() => {
+        if (this.pendingRpcs.has(requestId)) {
+          this.pendingRpcs.delete(requestId);
+          reject(new Error(`请求超时 (${expectedType})`));
+        }
+      }, timeoutMs);
+
+      this.pendingRpcs.set(requestId, {
+        requestId: requestId,
+        expectedType: expectedType,
+        resolve: resolve,
+        reject: reject,
+        timerId: timerId
+      });
+
+      try {
+        this.sendSessionPayload(messageObj);
+      } catch (e) {
+        clearTimeout(timerId);
+        this.pendingRpcs.delete(requestId);
+        reject(e instanceof Error ? e : new Error('发送失败'));
+      }
+    });
+  }
+
+  private handleDaemonJsonText(myGen: number, text: string): void {
+    if (this.generation !== myGen) {
+      return;
+    }
+    let root: Record<string, Object> | null = null;
+    try {
+      root = JsonHelper.asRecord(JSON.parse(text) as Object);
+    } catch (_e) {
+      return;
+    }
+    if (!root) {
+      return;
+    }
+    const envType = JsonHelper.str(root, 'type');
+    if (envType === 'pong') {
+      return;
+    }
+    if (envType === 'hello.rejected') {
+      this.authRejected = true;
+      const reason = JsonHelper.str(root, 'reason', 'connection_refused');
+      const detail = JsonHelper.str(root, 'message', reason === 'incorrect_password' ? '访问密码错误' : reason);
+      this.clearAllTimers();
+      this.closeCurrentSocket();
+      this.rejectAllPendingRpcs(detail);
+      this.updateState('error', this.connState.activeChannel, this.connState.endpointLabel, '', '', detail);
+      return;
+    }
+    if (envType !== 'session') {
+      return;
+    }
+
+    const msg = JsonHelper.asRecord(root['message']);
+    if (!msg) {
+      return;
+    }
+    const msgType = JsonHelper.str(msg, 'type');
+    const payload = JsonHelper.asRecord(msg['payload']);
+
+    if (msgType === 'status' && payload && JsonHelper.str(payload, 'status') === 'server_info') {
+      const serverId = JsonHelper.str(payload, 'serverId');
+      const version = JsonHelper.str(payload, 'version');
+      this.reconnectAttempt = 0;
+      this.startHeartbeat();
+      this.updateState(
+        'connected',
+        this.usingRelay ? 'relay' : 'direct',
+        this.connState.endpointLabel,
+        serverId,
+        version,
+        ''
+      );
+      this.bootstrapSubscriptions();
+      return;
+    }
+
+    if (payload) {
+      const reqId = JsonHelper.str(payload, 'requestId');
+      if (reqId.length > 0 && this.pendingFileReads.has(reqId)) {
+        const fileWaiter = this.pendingFileReads.get(reqId);
+        if (fileWaiter && (msgType === 'file_explorer_response' || msgType === 'rpc_error')) {
+          clearTimeout(fileWaiter.timerId);
+          this.pendingFileReads.delete(reqId);
+          this.activeFileDownloads.delete(reqId);
+          const errStr = JsonHelper.str(payload, 'error');
+          if (errStr.length > 0 || msgType === 'rpc_error') {
+            fileWaiter.reject(new Error(errStr.length > 0 ? errStr : '读取文件失败'));
+            return;
+          }
+          const fileRec = JsonHelper.asRecord(payload['file']);
+          if (!fileRec) {
+            fileWaiter.reject(new Error('服务端未返回文件内容'));
+            return;
+          }
+          const encoding = JsonHelper.str(fileRec, 'encoding');
+          const content = JsonHelper.str(fileRec, 'content');
+          const mime = JsonHelper.str(fileRec, 'mimeType', 'application/octet-stream');
+          const revision = JsonHelper.str(fileRec, 'revision');
+          if (encoding === 'base64' && content.length > 0) {
+            try {
+              const decodedBytes = decodeBase64(content);
+              fileWaiter.resolve({
+                bytes: decodedBytes,
+                mime: mime,
+                size: decodedBytes.byteLength,
+                revision: revision
+              });
+            } catch (_e) {
+              fileWaiter.reject(new Error('文件内容 Base64 解码失败'));
+            }
+          } else if (encoding === 'utf-8') {
+            const textBytes = utf8Encode(content);
+            fileWaiter.resolve({
+              bytes: textBytes,
+              mime: mime,
+              size: textBytes.byteLength,
+              revision: revision
+            });
+          } else {
+            fileWaiter.reject(new Error('文件编码不支持'));
+          }
+          return;
+        }
+      }
+
+      if (reqId.length > 0 && this.pendingRpcs.has(reqId)) {
+        const waiter = this.pendingRpcs.get(reqId);
+        if (waiter) {
+          if (msgType === 'rpc_error') {
+            clearTimeout(waiter.timerId);
+            this.pendingRpcs.delete(reqId);
+            waiter.reject(new Error(JsonHelper.str(payload, 'error', 'RPC 调用失败')));
+            return;
+          }
+          if (
+            waiter.expectedType === 'agent_created_status' &&
+            msgType === 'status'
+          ) {
+            const statusVal = JsonHelper.str(payload, 'status');
+            if (statusVal === 'agent_created' || statusVal === 'agent_create_failed') {
+              clearTimeout(waiter.timerId);
+              this.pendingRpcs.delete(reqId);
+              waiter.resolve(payload);
+              return;
+            }
+          }
+          if (msgType === waiter.expectedType) {
+            clearTimeout(waiter.timerId);
+            this.pendingRpcs.delete(reqId);
+            waiter.resolve(payload);
+            return;
+          }
+        }
+      }
+    }
+
+    if (msgType === 'workspace_update' && payload) {
+      this.handleWorkspaceUpdate(payload);
+      return;
+    }
+    if (msgType === 'agent_update' && payload) {
+      this.handleAgentUpdate(payload);
+      return;
+    }
+    if (msgType === 'agent_deleted' && payload) {
+      const agentId = JsonHelper.str(payload, 'agentId');
+      if (agentId.length > 0 && this.agentsMap.has(agentId)) {
+        this.agentsMap.delete(agentId);
+        this.emitAllDirectoryChanged();
+      }
+      return;
+    }
+    if (msgType === 'providers_snapshot_update' && payload) {
+      this.applyProvidersSnapshotPayload(payload);
+      return;
+    }
+    if (msgType === 'agent_permission_request' && payload) {
+      this.handlePermissionRequestPush(payload);
+      return;
+    }
+    if (msgType === 'agent_permission_resolved' && payload) {
+      this.handlePermissionResolvedPush(payload);
+      return;
+    }
+    if (msgType === 'agent_stream' && payload) {
+      this.handleAgentStreamPush(payload);
+      return;
+    }
+  }
+
+  private bootstrapSubscriptions(): void {
+    this.refreshWorkspacesAndAgents(true).catch((err: Error) => {
+      hilog.warn(DOMAIN, TAG, 'bootstrapSubscriptions warning: %{public}s', err.message);
+    });
+    this.fetchProvidersSnapshot().catch((err: Error) => {
+      hilog.warn(DOMAIN, TAG, 'fetchProvidersSnapshot warning: %{public}s', err.message);
+    });
+    if (this.activeSubscribedAgentId.length > 0) {
+      this.setTimelineSubscription([this.activeSubscribedAgentId]).catch(() => {});
+    }
+  }
+
+  public async refreshWorkspacesAndAgents(subscribe: boolean = true): Promise<void> {
+    await Promise.all([
+      this.fetchWorkspaces(subscribe),
+      this.fetchAgents(subscribe)
+    ]);
+    this.emitAllDirectoryChanged();
+  }
+
+  public async fetchWorkspaces(subscribe: boolean = true): Promise<Array<WorkspaceSummary>> {
+    const reqId = this.nextRequestId('ws');
+    const sortRule: Record<string, Object> = {
+      'key': 'activity_at',
+      'direction': 'desc'
+    };
+    const pageObj: Record<string, Object> = { 'limit': 150 };
+    const reqObj: Record<string, Object> = {
+      'type': 'fetch_workspaces_request',
+      'requestId': reqId,
+      'sort': [sortRule],
+      'page': pageObj
+    };
+    if (subscribe) {
+      reqObj['subscribe'] = new Object();
+    }
+    const payload = await this.sendRpc(reqId, 'fetch_workspaces_response', reqObj);
+    const entries = JsonHelper.asArray(payload['entries']);
+    this.workspacesMap.clear();
+    for (let i = 0; i < entries.length; i++) {
+      const rec = JsonHelper.asRecord(entries[i]);
+      if (rec) {
+        const ws = this.parseWorkspace(rec);
+        if (ws.id.length > 0) {
+          this.workspacesMap.set(ws.id, ws);
+        }
+      }
+    }
+    this.emptyProjectsMap.clear();
+    const emptyProjects = JsonHelper.asArray(payload['emptyProjects']);
+    for (let i = 0; i < emptyProjects.length; i++) {
+      const pRec = JsonHelper.asRecord(emptyProjects[i]);
+      if (pRec) {
+        const pid = JsonHelper.str(pRec, 'projectId');
+        const pName = JsonHelper.str(pRec, 'projectDisplayName', JsonHelper.str(pRec, 'projectCustomName'));
+        const pRoot = JsonHelper.str(pRec, 'projectRootPath');
+        const pKind = JsonHelper.str(pRec, 'projectKind');
+        if (pid.length > 0) {
+          this.emptyProjectsMap.set(pid, new ProjectWorkspaceGroup(pid, pName, pRoot, pKind));
+        }
+      }
+    }
+    const sorted = this.buildSortedWorkspaces();
+    this.emitWorkspacesChanged(sorted);
+    return sorted;
+  }
+
+  public async fetchAgents(subscribe: boolean = true): Promise<Array<AgentSummary>> {
+    const reqId = this.nextRequestId('ag');
+    const sortRule: Record<string, Object> = {
+      'key': 'updated_at',
+      'direction': 'desc'
+    };
+    const pageObj: Record<string, Object> = { 'limit': 200 };
+    const reqObj: Record<string, Object> = {
+      'type': 'fetch_agents_request',
+      'requestId': reqId,
+      'scope': 'active',
+      'sort': [sortRule],
+      'page': pageObj
+    };
+    if (subscribe) {
+      reqObj['subscribe'] = new Object();
+    }
+    const payload = await this.sendRpc(reqId, 'fetch_agents_response', reqObj);
+    const entries = JsonHelper.asArray(payload['entries']);
+    this.agentsMap.clear();
+    for (let i = 0; i < entries.length; i++) {
+      const entryRec = JsonHelper.asRecord(entries[i]);
+      if (!entryRec) {
+        continue;
+      }
+      const agentRec = JsonHelper.asRecord(entryRec['agent']);
+      const projectRec = JsonHelper.asRecord(entryRec['project']);
+      if (agentRec) {
+        const agent = this.parseAgent(agentRec, projectRec);
+        if (agent.id.length > 0) {
+          this.agentsMap.set(agent.id, agent);
+        }
+      }
+    }
+    const sorted = this.buildSortedAgents();
+    this.emitAgentsChanged(sorted);
+    return sorted;
+  }
+
+  public async fetchProvidersSnapshot(): Promise<Array<ProviderSnapshotItem>> {
+    const reqId = this.nextRequestId('prov');
+    const reqObj: Record<string, Object> = {
+      'type': 'get_providers_snapshot_request',
+      'requestId': reqId
+    };
+    const payload = await this.sendRpc(reqId, 'get_providers_snapshot_response', reqObj);
+    return this.applyProvidersSnapshotPayload(payload);
+  }
+
+  private applyProvidersSnapshotPayload(payload: Record<string, Object>): Array<ProviderSnapshotItem> {
+    const entries = JsonHelper.asArray(payload['entries']);
+    const list: Array<ProviderSnapshotItem> = [];
+    for (let i = 0; i < entries.length; i++) {
+      const rec = JsonHelper.asRecord(entries[i]);
+      if (!rec) {
+        continue;
+      }
+      const providerId = JsonHelper.str(rec, 'provider');
+      if (providerId.length === 0) {
+        continue;
+      }
+      const enabled = JsonHelper.bool(rec, 'enabled', true);
+      const status = JsonHelper.str(rec, 'status', 'ready');
+      if (!enabled || status === 'unavailable') {
+        continue;
+      }
+      const item = new ProviderSnapshotItem(
+        providerId,
+        JsonHelper.str(rec, 'label', providerId),
+        status,
+        enabled,
+        JsonHelper.str(rec, 'defaultModeId')
+      );
+
+      const rawModels = JsonHelper.asArray(rec['models']);
+      for (let m = 0; m < rawModels.length; m++) {
+        const mRec = JsonHelper.asRecord(rawModels[m]);
+        if (mRec) {
+          const mId = JsonHelper.str(mRec, 'id');
+          if (mId.length > 0 && JsonHelper.bool(mRec, 'isSelectable', true)) {
+            item.models.push(new ProviderModelInfo(
+              mId,
+              JsonHelper.str(mRec, 'label', mId),
+              JsonHelper.bool(mRec, 'isDefault', false)
+            ));
+          }
+        }
+      }
+
+      const rawModes = JsonHelper.asArray(rec['modes']);
+      for (let k = 0; k < rawModes.length; k++) {
+        const modeRec = JsonHelper.asRecord(rawModes[k]);
+        if (modeRec) {
+          const modeId = JsonHelper.str(modeRec, 'id');
+          if (modeId.length > 0) {
+            item.modes.push(new AgentModeItem(
+              modeId,
+              JsonHelper.str(modeRec, 'label', modeId),
+              JsonHelper.str(modeRec, 'description'),
+              JsonHelper.str(modeRec, 'colorTier')
+            ));
+          }
+        }
+      }
+      list.push(item);
+    }
+    this.providersCache = list;
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onProvidersChanged) {
+        l.onProvidersChanged(list);
+      }
+    });
+    return list;
+  }
+
+  public async setWorkspacePinned(workspaceId: string, pinned: boolean): Promise<string> {
+    const reqId = this.nextRequestId('pin');
+    const reqObj: Record<string, Object> = {
+      'type': 'workspace.pin.set.request',
+      'workspaceId': workspaceId,
+      'pinned': pinned,
+      'requestId': reqId
+    };
+    const payload = await this.sendRpc(reqId, 'workspace.pin.set.response', reqObj);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const pinnedAt = JsonHelper.str(payload, 'pinnedAt');
+    const ws = this.workspacesMap.get(workspaceId);
+    if (ws) {
+      ws.pinnedAt = pinned ? (pinnedAt.length > 0 ? pinnedAt : new Date().toISOString()) : '';
+      this.emitWorkspacesChanged();
+    }
+    return pinnedAt;
+  }
+
+  /**
+   * 重命名会话（Workspace）：走 Paseo 官方 workspace.title.set.request 协议
+   * 传空字符串会清除自定义标题并恢复自动派生名称。
+   */
+  public async renameWorkspace(workspaceId: string, newTitle: string): Promise<string> {
+    if (workspaceId.trim().length === 0) {
+      throw new Error('无效的会话 ID');
+    }
+    const reqId = this.nextRequestId('wsren');
+    const trimmed = newTitle.trim();
+    const reqObj: Record<string, Object> = {
+      'type': 'workspace.title.set.request',
+      'workspaceId': workspaceId,
+      'title': trimmed,
+      'requestId': reqId
+    };
+    const payload = await this.sendRpc(reqId, 'workspace.title.set.response', reqObj);
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '重命名会话失败'));
+    }
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const resolvedTitle = JsonHelper.str(payload, 'title', trimmed);
+    const ws = this.workspacesMap.get(workspaceId);
+    if (ws) {
+      ws.name = resolvedTitle;
+      this.emitAllDirectoryChanged();
+    }
+    return resolvedTitle;
+  }
+
+  /**
+   * 重命名标签/Agent 会话：走 Paseo 官方 update_agent_request 协议
+   */
+  public async renameAgent(agentId: string, newName: string): Promise<string> {
+    if (agentId.trim().length === 0) {
+      throw new Error('无效的标签 ID');
+    }
+    const trimmed = newName.trim();
+    if (trimmed.length === 0) {
+      throw new Error('名称不能为空');
+    }
+    const reqId = this.nextRequestId('agren');
+    const reqObj: Record<string, Object> = {
+      'type': 'update_agent_request',
+      'agentId': agentId,
+      'name': trimmed,
+      'requestId': reqId
+    };
+    const payload = await this.sendRpc(reqId, 'update_agent_response', reqObj);
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '重命名失败'));
+    }
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const ag = this.agentsMap.get(agentId);
+    if (ag) {
+      ag.title = trimmed;
+      this.emitAllDirectoryChanged();
+    }
+    return trimmed;
+  }
+
+  public async setAgentMode(agentId: string, modeId: string, expectedProvider: string = ''): Promise<void> {
+    const reqId = this.nextRequestId('mode');
+    const reqObj: Record<string, Object> = {
+      'type': 'set_agent_mode_request',
+      'agentId': agentId,
+      'modeId': modeId,
+      'requestId': reqId
+    };
+    if (expectedProvider.length > 0) {
+      reqObj['expectedProvider'] = expectedProvider;
+    }
+    const payload = await this.sendRpc(reqId, 'set_agent_mode_response', reqObj);
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '切换权限模式失败'));
+    }
+    const ag = this.agentsMap.get(agentId);
+    if (ag) {
+      ag.currentModeId = modeId;
+      this.emitAgentsChanged();
+    }
+  }
+
+  public async setAgentModel(agentId: string, modelId: string, expectedProvider: string = ''): Promise<void> {
+    const reqId = this.nextRequestId('model');
+    const reqObj: Record<string, Object> = {
+      'type': 'set_agent_model_request',
+      'agentId': agentId,
+      'modelId': modelId,
+      'requestId': reqId
+    };
+    if (expectedProvider.length > 0) {
+      reqObj['expectedProvider'] = expectedProvider;
+    }
+    const payload = await this.sendRpc(reqId, 'set_agent_model_response', reqObj);
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '切换模型失败'));
+    }
+    const ag = this.agentsMap.get(agentId);
+    if (ag) {
+      ag.model = modelId;
+      this.emitAgentsChanged();
+    }
+  }
+
+  public async switchAgentProvider(
+    agentId: string,
+    provider: string,
+    modelId: string = '',
+    modeId: string = ''
+  ): Promise<AgentSummary | null> {
+    const reqId = this.nextRequestId('swp');
+    const reqObj: Record<string, Object> = {
+      'type': 'agent.provider.switch.request',
+      'requestId': reqId,
+      'agentId': agentId,
+      'provider': provider,
+      'activeTurnBehavior': 'reject'
+    };
+    if (modelId.length > 0) {
+      reqObj['model'] = modelId;
+    }
+    if (modeId.length > 0) {
+      reqObj['modeId'] = modeId;
+    }
+    const payload = await this.sendRpc(reqId, 'agent.provider.switch.response', reqObj, 30000);
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '切换 Agent 供应商失败'));
+    }
+    const agRec = JsonHelper.asRecord(payload['agent']);
+    if (agRec) {
+      const parsed = this.parseAgent(agRec, null);
+      const prev = this.agentsMap.get(parsed.id);
+      if (prev && parsed.projectName.length === 0) {
+        parsed.projectName = prev.projectName;
+      }
+      this.agentsMap.set(parsed.id, parsed);
+      this.emitAllDirectoryChanged();
+      return parsed;
+    }
+    return null;
+  }
+
+  /**
+   * 通过 Paseo 官方二进制分片协议上传任意文档/图片到 Daemon，返回 UploadedFileRecord
+   */
+  public async uploadFile(
+    fileName: string,
+    mimeType: string,
+    bytes: Uint8Array,
+    isImage: boolean
+  ): Promise<UploadedFileRecord> {
+    const reqId = this.nextRequestId('upl');
+    const modifiedAt = new Date().toISOString();
+    const reqObj: Record<string, Object> = {
+      'type': 'file.upload.request',
+      'requestId': reqId,
+      'fileName': fileName,
+      'mimeType': mimeType,
+      'size': bytes.byteLength,
+      'modifiedAt': modifiedAt
+    };
+
+    const responsePromise = this.sendRpc(reqId, 'file.upload.response', reqObj, 60000);
+
+    // 1. FileBegin (0x10)
+    const metaObj: Record<string, Object> = {
+      'mime': mimeType,
+      'size': bytes.byteLength,
+      'encoding': 'binary',
+      'modifiedAt': modifiedAt,
+      'fileName': fileName
+    };
+    const metaBytes = utf8Encode(JSON.stringify(metaObj));
+    const reqIdBytes = utf8Encode(reqId);
+    const beginFrame = new Uint8Array(4 + reqIdBytes.byteLength + metaBytes.byteLength);
+    beginFrame[0] = OPCODE_FILE_BEGIN;
+    beginFrame[1] = reqIdBytes.byteLength;
+    beginFrame.set(reqIdBytes, 2);
+    beginFrame[2 + reqIdBytes.byteLength] = (metaBytes.byteLength >>> 8) & 0xff;
+    beginFrame[3 + reqIdBytes.byteLength] = metaBytes.byteLength & 0xff;
+    beginFrame.set(metaBytes, 4 + reqIdBytes.byteLength);
+    await this.sendBinaryFrame(beginFrame);
+
+    // 2. FileChunk (0x11)
+    for (let offset = 0; offset < bytes.byteLength; offset += FILE_UPLOAD_CHUNK_BYTES) {
+      const end = Math.min(bytes.byteLength, offset + FILE_UPLOAD_CHUNK_BYTES);
+      const slice = bytes.subarray(offset, end);
+      const chunkFrame = new Uint8Array(2 + reqIdBytes.byteLength + slice.byteLength);
+      chunkFrame[0] = OPCODE_FILE_CHUNK;
+      chunkFrame[1] = reqIdBytes.byteLength;
+      chunkFrame.set(reqIdBytes, 2);
+      chunkFrame.set(slice, 2 + reqIdBytes.byteLength);
+      await this.sendBinaryFrame(chunkFrame);
+    }
+
+    // 3. FileEnd (0x12)
+    const endFrame = new Uint8Array(2 + reqIdBytes.byteLength);
+    endFrame[0] = OPCODE_FILE_END;
+    endFrame[1] = reqIdBytes.byteLength;
+    endFrame.set(reqIdBytes, 2);
+    await this.sendBinaryFrame(endFrame);
+
+    const payload = await responsePromise;
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const fileRec = JsonHelper.asRecord(payload['file']);
+    if (!fileRec) {
+      throw new Error('服务端未返回上传文件元数据');
+    }
+    return new UploadedFileRecord(
+      JsonHelper.str(fileRec, 'id'),
+      JsonHelper.str(fileRec, 'fileName', fileName),
+      JsonHelper.str(fileRec, 'mimeType', mimeType),
+      JsonHelper.num(fileRec, 'size', bytes.byteLength),
+      JsonHelper.str(fileRec, 'path'),
+      isImage
+    );
+  }
+
+  /**
+   * 获取指定 Agent 可用的 /commands 与 /skills（走 Paseo 官方 list_commands_request 协议）
+   */
+  public async fetchAgentCommands(
+    agentId: string,
+    provider: string = '',
+    cwd: string = '',
+    model: string = '',
+    modeId: string = ''
+  ): Promise<Array<AgentSlashCommandItem>> {
+    const reqId = this.nextRequestId('cmd');
+    const reqObj: Record<string, Object> = {
+      'type': 'list_commands_request',
+      'requestId': reqId,
+      'agentId': agentId
+    };
+    if (provider.length > 0 && cwd.length > 0) {
+      const draftObj: Record<string, Object> = {
+        'provider': provider,
+        'cwd': cwd
+      };
+      if (model.length > 0) {
+        draftObj['model'] = model;
+      }
+      if (modeId.length > 0) {
+        draftObj['modeId'] = modeId;
+      }
+      reqObj['draftConfig'] = draftObj;
+    }
+    const payload = await this.sendRpc(reqId, 'list_commands_response', reqObj, 20000);
+    const rawList = JsonHelper.asArray(payload['commands']);
+    const out: Array<AgentSlashCommandItem> = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < rawList.length; i++) {
+      const rec = JsonHelper.asRecord(rawList[i]);
+      if (!rec) {
+        continue;
+      }
+      const name = JsonHelper.str(rec, 'name').trim();
+      if (name.length === 0) {
+        continue;
+      }
+      const kind = JsonHelper.str(rec, 'kind', 'command') === 'skill' ? 'skill' : 'command';
+      const dedupeKey = `${kind}:${name.toLowerCase()}`;
+      if (seen.has(dedupeKey)) {
+        continue;
+      }
+      seen.add(dedupeKey);
+      out.push(new AgentSlashCommandItem(
+        name,
+        JsonHelper.str(rec, 'description'),
+        JsonHelper.str(rec, 'argumentHint'),
+        kind
+      ));
+    }
+    return out;
+  }
+
+  /**
+   * 模糊搜索当前工作区文件与目录（走 Paseo 官方 directory_suggestions_request 协议，供 @files 自动补全）
+   */
+  public async searchWorkspaceFiles(
+    cwd: string,
+    query: string,
+    limit: number = 30
+  ): Promise<Array<WorkspaceFileSuggestion>> {
+    if (cwd.trim().length === 0) {
+      return [];
+    }
+    const reqId = this.nextRequestId('fsug');
+    const reqObj: Record<string, Object> = {
+      'type': 'directory_suggestions_request',
+      'requestId': reqId,
+      'cwd': cwd,
+      'query': query,
+      'includeFiles': true,
+      'includeDirectories': true,
+      'matchMode': 'fuzzy',
+      'limit': limit
+    };
+    const payload = await this.sendRpc(reqId, 'directory_suggestions_response', reqObj, 15000);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const rawEntries = JsonHelper.asArray(payload['entries']);
+    const out: Array<WorkspaceFileSuggestion> = [];
+    for (let i = 0; i < rawEntries.length; i++) {
+      const rec = JsonHelper.asRecord(rawEntries[i]);
+      if (!rec) {
+        continue;
+      }
+      const p = JsonHelper.str(rec, 'path').trim();
+      if (p.length === 0) {
+        continue;
+      }
+      const k = JsonHelper.str(rec, 'kind', 'file') === 'directory' ? 'directory' : 'file';
+      out.push(new WorkspaceFileSuggestion(p, k));
+    }
+    if (out.length === 0) {
+      const dirs = JsonHelper.asArray(payload['directories']);
+      for (let i = 0; i < dirs.length; i++) {
+        const d = typeof dirs[i] === 'string' ? (dirs[i] as string).trim() : '';
+        if (d.length > 0) {
+          out.push(new WorkspaceFileSuggestion(d, 'directory'));
+        }
+      }
+    }
+    return out;
+  }
+
+  public async fetchAgentTimeline(
+    agentId: string,
+    limit: number = 40,
+    beforeEpoch: string = '',
+    beforeSeq: number = -1
+  ): Promise<TimelineFetchResult> {
+    const reqId = this.nextRequestId('tl');
+    const reqObj: Record<string, Object> = {
+      'type': 'fetch_agent_timeline_request',
+      'requestId': reqId,
+      'agentId': agentId,
+      'direction': beforeSeq >= 0 && beforeEpoch.length > 0 ? 'before' : 'tail',
+      'projection': 'projected',
+      'limit': limit
+    };
+    if (beforeSeq >= 0 && beforeEpoch.length > 0) {
+      const cursorObj: Record<string, Object> = {
+        'epoch': beforeEpoch,
+        'seq': beforeSeq
+      };
+      reqObj['cursor'] = cursorObj;
+    }
+    const payload = await this.sendRpc(reqId, 'fetch_agent_timeline_response', reqObj);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+
+    const agentRec = JsonHelper.asRecord(payload['agent']);
+    const parsedAgent = agentRec ? this.parseAgent(agentRec, null) : null;
+    if (parsedAgent) {
+      const existing = this.agentsMap.get(parsedAgent.id);
+      if (existing && parsedAgent.projectName.length === 0) {
+        parsedAgent.projectName = existing.projectName;
+      }
+      this.agentsMap.set(parsedAgent.id, parsedAgent);
+      this.emitAgentsChanged();
+    }
+
+    const rawEntries = JsonHelper.asArray(payload['entries']);
+    const items: Array<TimelineMessageItem> = [];
+    for (let i = 0; i < rawEntries.length; i++) {
+      const entryRec = JsonHelper.asRecord(rawEntries[i]);
+      if (!entryRec) {
+        continue;
+      }
+      const seqStart = JsonHelper.num(entryRec, 'seqStart', i);
+      const seqEnd = JsonHelper.num(entryRec, 'seqEnd', seqStart);
+      const ts = JsonHelper.str(entryRec, 'timestamp');
+      const itemRec = JsonHelper.asRecord(entryRec['item']);
+      if (itemRec) {
+        const parsedItem = this.parseTimelineItem(itemRec, seqStart, seqEnd, ts);
+        if (parsedItem) {
+          items.push(parsedItem);
+        }
+      }
+    }
+
+    const startCursor = JsonHelper.asRecord(payload['startCursor']);
+    return {
+      agent: parsedAgent,
+      entries: items,
+      hasOlder: JsonHelper.bool(payload, 'hasOlder', false),
+      startCursorEpoch: JsonHelper.str(startCursor, 'epoch', JsonHelper.str(payload, 'epoch')),
+      startCursorSeq: JsonHelper.num(startCursor, 'seq', -1),
+      epoch: JsonHelper.str(payload, 'epoch')
+    };
+  }
+
+  public async setTimelineSubscription(agentIds: Array<string>): Promise<void> {
+    this.activeSubscribedAgentId = agentIds.length > 0 ? agentIds[0] : '';
+    if (this.connState.status !== 'connected') {
+      return;
+    }
+    const reqId = this.nextRequestId('sub');
+    const reqObj: Record<string, Object> = {
+      'type': 'agent.timeline.set_subscription.request',
+      'requestId': reqId,
+      'agentIds': agentIds
+    };
+    await this.sendRpc(reqId, 'agent.timeline.set_subscription.response', reqObj);
+  }
+
+  public async sendAgentMessage(
+    agentId: string,
+    text: string,
+    attachments: Array<PendingComposerAttachment> = []
+  ): Promise<void> {
+    const uploadedAttachments: Array<Record<string, Object>> = [];
+    const inlineImages: Array<Record<string, Object>> = [];
+
+    for (let i = 0; i < attachments.length; i++) {
+      const att = attachments[i];
+      if (att.isImage && att.base64Data.length > 0 && att.bytes.byteLength <= 4 * 1024 * 1024) {
+        const imgObj: Record<string, Object> = {
+          'data': att.base64Data,
+          'mimeType': att.mimeType
+        };
+        inlineImages.push(imgObj);
+      } else if (att.bytes.byteLength > 0) {
+        const uploaded = await this.uploadFile(att.fileName, att.mimeType, att.bytes, att.isImage);
+        const attObj: Record<string, Object> = {
+          'type': 'uploaded_file',
+          'id': uploaded.id,
+          'fileName': uploaded.fileName,
+          'mimeType': uploaded.mimeType,
+          'size': uploaded.size,
+          'path': uploaded.path
+        };
+        if (uploaded.isImage) {
+          attObj['role'] = 'image';
+        }
+        uploadedAttachments.push(attObj);
+      }
+    }
+
+    const reqId = this.nextRequestId('msg');
+    const clientMsgId = `ohos_msg_${Date.now()}_${this.seqCounter++}`;
+    const reqObj: Record<string, Object> = {
+      'type': 'send_agent_message_request',
+      'requestId': reqId,
+      'agentId': agentId,
+      'text': text,
+      'messageId': clientMsgId
+    };
+    if (inlineImages.length > 0) {
+      reqObj['images'] = inlineImages;
+    }
+    if (uploadedAttachments.length > 0) {
+      reqObj['attachments'] = uploadedAttachments;
+    }
+    const payload = await this.sendRpc(reqId, 'send_agent_message_response', reqObj, 35000);
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '发送消息被拒绝'));
+    }
+  }
+
+  public async cancelAgent(agentId: string): Promise<void> {
+    const reqId = this.nextRequestId('cancel');
+    const reqObj: Record<string, Object> = {
+      'type': 'cancel_agent_request',
+      'requestId': reqId,
+      'agentId': agentId
+    };
+    await this.sendRpc(reqId, 'cancel_agent_response', reqObj);
+  }
+
+  public respondToPermission(
+    agentId: string,
+    permissionRequestId: string,
+    behavior: 'allow' | 'deny',
+    selectedActionId: string = ''
+  ): void {
+    const respObj: Record<string, Object> = {
+      'behavior': behavior
+    };
+    if (selectedActionId.length > 0) {
+      respObj['selectedActionId'] = selectedActionId;
+    }
+    const reqObj: Record<string, Object> = {
+      'type': 'agent_permission_response',
+      'agentId': agentId,
+      'requestId': permissionRequestId,
+      'response': respObj
+    };
+    this.sendSessionPayload(reqObj);
+  }
+
+  /**
+   * 通过 Paseo 官方 file_explorer_request 协议从 Daemon 读取文件字节
+   * 优先走二进制分片通道（0x10/0x11/0x12），兼容旧版 JSON base64 回退
+   */
+  public readFile(
+    cwd: string,
+    filePath: string,
+    maxBytes: number = 16 * 1024 * 1024,
+    timeoutMs: number = 30000
+  ): Promise<DaemonReadFileResult> {
+    return new Promise<DaemonReadFileResult>((resolve, reject) => {
+      if (this.connState.status !== 'connected') {
+        reject(new Error('尚未连接到 Paseo 主机'));
+        return;
+      }
+      const reqId = this.nextRequestId('fr');
+      const timerId = setTimeout(() => {
+        if (this.pendingFileReads.has(reqId)) {
+          this.pendingFileReads.delete(reqId);
+          this.activeFileDownloads.delete(reqId);
+          reject(new Error('拉取图片超时'));
+        }
+      }, timeoutMs);
+
+      this.pendingFileReads.set(reqId, {
+        requestId: reqId,
+        cwd: cwd,
+        path: filePath,
+        maxBytes: maxBytes,
+        resolve: resolve,
+        reject: reject,
+        timerId: timerId
+      });
+
+      const reqObj: Record<string, Object> = {
+        'type': 'file_explorer_request',
+        'requestId': reqId,
+        'cwd': cwd,
+        'path': filePath,
+        'mode': 'file',
+        'acceptBinary': true,
+        'maxBytes': maxBytes
+      };
+
+      try {
+        this.sendSessionPayload(reqObj);
+      } catch (e) {
+        clearTimeout(timerId);
+        this.pendingFileReads.delete(reqId);
+        this.activeFileDownloads.delete(reqId);
+        reject(e instanceof Error ? e : new Error('发送读取文件请求失败'));
+      }
+    });
+  }
+
+  /**
+   * 新建独立会话（创建全新 Workspace + 初始 Agent 标签）：
+   * 走 Paseo 官方 workspace.create.request 协议，不会复用原会话工作区。
+   */
+  public async createWorkspaceSession(
+    projectId: string,
+    projectRootPath: string,
+    isolation: SessionIsolationMode,
+    sessionTitle: string,
+    provider: string,
+    modelId: string,
+    modeId: string,
+    initialPrompt: string
+  ): Promise<CreateSessionResult> {
+    const reqId = this.nextRequestId('wsc');
+    const idempotencyKey = `ohos_ws_${Date.now()}_${this.seqCounter++}`;
+    const trimmedPrompt = initialPrompt.trim();
+    const trimmedTitle = sessionTitle.trim();
+    const hasRealProject = projectId.length > 0 &&
+      !projectId.startsWith('name:') &&
+      projectId !== 'ungrouped';
+
+    const effectiveIsolation: SessionIsolationMode =
+      projectRootPath.trim().length === 0 ? 'managed_directory' : isolation;
+
+    const sourceObj: Record<string, Object> = {};
+    if (effectiveIsolation === 'managed_directory') {
+      sourceObj['kind'] = 'managed_directory';
+    } else if (effectiveIsolation === 'worktree') {
+      sourceObj['kind'] = 'worktree';
+      sourceObj['cwd'] = projectRootPath;
+      if (hasRealProject) {
+        sourceObj['projectId'] = projectId;
+      }
+    } else {
+      sourceObj['kind'] = 'directory';
+      sourceObj['path'] = projectRootPath;
+      if (hasRealProject) {
+        sourceObj['projectId'] = projectId;
+      }
+    }
+
+    const agentConfig: Record<string, Object> = {
+      'provider': provider,
+      'cwd': effectiveIsolation === 'managed_directory' ? '' : projectRootPath
+    };
+    if (modelId.length > 0) {
+      agentConfig['model'] = modelId;
+    }
+    if (modeId.length > 0) {
+      agentConfig['modeId'] = modeId;
+    }
+
+    const agentObj: Record<string, Object> = {
+      'config': agentConfig,
+      'labels': new Object()
+    };
+    if (trimmedPrompt.length > 0) {
+      agentObj['initialPrompt'] = trimmedPrompt;
+    }
+
+    const reqObj: Record<string, Object> = {
+      'type': 'workspace.create.request',
+      'requestId': reqId,
+      'idempotencyKey': idempotencyKey,
+      'source': sourceObj,
+      'agent': agentObj
+    };
+    if (trimmedTitle.length > 0) {
+      reqObj['title'] = trimmedTitle;
+    }
+    if (trimmedPrompt.length > 0) {
+      const ctxObj: Record<string, Object> = {
+        'prompt': trimmedPrompt
+      };
+      reqObj['firstAgentContext'] = ctxObj;
+    }
+
+    const payload = await this.sendRpc(reqId, 'workspace.create.response', reqObj, 60000);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+
+    const wsRec = JsonHelper.asRecord(payload['workspace']);
+    let createdWs: WorkspaceSummary | null = null;
+    if (wsRec) {
+      createdWs = this.parseWorkspace(wsRec);
+      if (createdWs.id.length > 0) {
+        this.workspacesMap.set(createdWs.id, createdWs);
+      }
+    }
+
+    let createdAgentId = '';
+    const agRec = JsonHelper.asRecord(payload['agent']);
+    if (agRec) {
+      const parsedAgent = this.parseAgent(agRec, null);
+      if (parsedAgent.id.length > 0) {
+        if (createdWs && parsedAgent.projectName.length === 0) {
+          parsedAgent.projectName = createdWs.projectDisplayName.length > 0
+            ? createdWs.projectDisplayName
+            : createdWs.name;
+        }
+        this.agentsMap.set(parsedAgent.id, parsedAgent);
+        createdAgentId = parsedAgent.id;
+      }
+    }
+
+    // 兼容旧版 Daemon：若 workspace.create.response 未同时返回初始 Agent，则紧接着在该新会话工作区创建首标签
+    if (createdAgentId.length === 0 && createdWs && createdWs.id.length > 0) {
+      createdAgentId = await this.createAgentInWorkspace(
+        createdWs,
+        provider,
+        modelId,
+        modeId,
+        trimmedPrompt
+      );
+    }
+
+    this.emitAllDirectoryChanged();
+    return {
+      workspaceId: createdWs ? createdWs.id : '',
+      workspaceName: createdWs ? createdWs.getDisplayName() : (trimmedTitle.length > 0 ? trimmedTitle : '新会话'),
+      agentId: createdAgentId
+    };
+  }
+
+  /**
+   * 在已有会话（Workspace）中新建标签（Agent Tab）
+   */
+  public async createAgentInWorkspace(
+    workspace: WorkspaceSummary,
+    provider: string,
+    modelId: string,
+    modeId: string,
+    initialPrompt: string,
+    tabTitle: string = ''
+  ): Promise<string> {
+    const reqId = this.nextRequestId('create');
+    const configObj: Record<string, Object> = {
+      'provider': provider,
+      'cwd': workspace.workspaceDirectory
+    };
+    if (modelId.length > 0) {
+      configObj['model'] = modelId;
+    }
+    if (modeId.length > 0) {
+      configObj['modeId'] = modeId;
+    }
+    const trimmedTitle = tabTitle.trim();
+    if (trimmedTitle.length > 0) {
+      configObj['title'] = trimmedTitle;
+    }
+    const reqObj: Record<string, Object> = {
+      'type': 'create_agent_request',
+      'requestId': reqId,
+      'config': configObj,
+      'labels': new Object()
+    };
+    const trimmedPrompt = initialPrompt.trim();
+    if (trimmedPrompt.length > 0) {
+      reqObj['initialPrompt'] = trimmedPrompt;
+    }
+    if (workspace.id.length > 0) {
+      reqObj['workspaceId'] = workspace.id;
+    }
+    const payload = await this.sendRpc(reqId, 'agent_created_status', reqObj, 60000);
+    const statusVal = JsonHelper.str(payload, 'status');
+    const errText = JsonHelper.str(payload, 'error');
+    if (statusVal === 'agent_create_failed' || errText.length > 0) {
+      throw new Error(errText.length > 0 ? errText : '新建标签失败');
+    }
+    const agentRec = JsonHelper.asRecord(payload['agent']);
+    if (agentRec) {
+      const parsed = this.parseAgent(agentRec, null);
+      if (parsed.id.length > 0) {
+        if (parsed.projectName.length === 0) {
+          parsed.projectName = workspace.projectDisplayName.length > 0
+            ? workspace.projectDisplayName
+            : workspace.name;
+        }
+        this.agentsMap.set(parsed.id, parsed);
+        this.emitAllDirectoryChanged();
+        return parsed.id;
+      }
+    }
+    return JsonHelper.str(payload, 'agentId');
+  }
+
+  private handleWorkspaceUpdate(payload: Record<string, Object>): void {
+    const kind = JsonHelper.str(payload, 'kind');
+    if (kind === 'upsert') {
+      const wsRec = JsonHelper.asRecord(payload['workspace']);
+      if (wsRec) {
+        const ws = this.parseWorkspace(wsRec);
+        if (ws.id.length > 0) {
+          this.workspacesMap.set(ws.id, ws);
+          this.emitWorkspacesChanged();
+        }
+      }
+    } else if (kind === 'remove') {
+      const id = JsonHelper.str(payload, 'id');
+      if (id.length > 0 && this.workspacesMap.has(id)) {
+        this.workspacesMap.delete(id);
+        this.emitWorkspacesChanged();
+      }
+    }
+  }
+
+  private handleAgentUpdate(payload: Record<string, Object>): void {
+    const kind = JsonHelper.str(payload, 'kind');
+    if (kind === 'upsert') {
+      const agentRec = JsonHelper.asRecord(payload['agent']);
+      const projectRec = JsonHelper.asRecord(payload['project']);
+      if (agentRec) {
+        const agent = this.parseAgent(agentRec, projectRec);
+        if (agent.id.length > 0) {
+          const prev = this.agentsMap.get(agent.id);
+          if (prev && agent.projectName.length === 0) {
+            agent.projectName = prev.projectName;
+          }
+          this.agentsMap.set(agent.id, agent);
+          this.emitAllDirectoryChanged();
+          const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
+          const isViewingThisAgent = inForeground && this.activeSubscribedAgentId === agent.id;
+          const finishedFromRun = prev !== undefined && prev.status === 'running' &&
+            (agent.status === 'idle' || agent.status === 'error');
+          const newlyNeedsAttention = agent.requiresAttention && (!prev || !prev.requiresAttention);
+
+          if (!isViewingThisAgent && this.context && (finishedFromRun || newlyNeedsAttention)) {
+            let alertKind: NotificationAlertKind = 'completed';
+            let bodyText = '任务已完成，点击直达会话查看结果';
+            let tagText = '任务完成';
+
+            if (agent.attentionReason === 'permission' || agent.pendingPermissions.length > 0) {
+              alertKind = 'permission';
+              bodyText = '等待权限审批授权，点击直达审批页面';
+              tagText = '审批授权';
+              const latestPermId = agent.pendingPermissions.length > 0
+                ? agent.pendingPermissions[agent.pendingPermissions.length - 1].id
+                : '';
+              if (latestPermId.length > 0 && this.notifiedPermissionIds.has(latestPermId)) {
+                return;
+              }
+            } else if (agent.status === 'error' || agent.attentionReason === 'error') {
+              alertKind = 'error';
+              bodyText = agent.lastError.length > 0 ? agent.lastError : '任务执行出错，点击直达会话查看';
+              tagText = '执行出错';
+            }
+
+            const displayTitle = agent.getDisplayTitle();
+            NotificationService.publishAgentAlert(
+              this.context,
+              alertKind === 'permission'
+                ? `${displayTitle} · 需要审批授权`
+                : (alertKind === 'error' ? `${displayTitle} · 执行出错` : `${displayTitle} · 任务已完成`),
+              bodyText,
+              tagText,
+              {
+                agentId: agent.id,
+                title: displayTitle,
+                alertKind: alertKind
+              }
+            );
+          }
+        }
+      }
+    } else if (kind === 'remove') {
+      const agentId = JsonHelper.str(payload, 'agentId');
+      if (agentId.length > 0 && this.agentsMap.has(agentId)) {
+        this.agentsMap.delete(agentId);
+        this.emitAllDirectoryChanged();
+      }
+    }
+  }
+
+  private handlePermissionRequestPush(payload: Record<string, Object>): void {
+    const agentId = JsonHelper.str(payload, 'agentId');
+    const reqRec = JsonHelper.asRecord(payload['request']);
+    if (agentId.length === 0 || !reqRec) {
+      return;
+    }
+    const perm = this.parsePermission(agentId, reqRec);
+    const existingAgent = this.agentsMap.get(agentId);
+    if (existingAgent) {
+      let exists = false;
+      for (let i = 0; i < existingAgent.pendingPermissions.length; i++) {
+        if (existingAgent.pendingPermissions[i].id === perm.id) {
+          existingAgent.pendingPermissions[i] = perm;
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        existingAgent.pendingPermissions.push(perm);
+      }
+      existingAgent.requiresAttention = true;
+      existingAgent.attentionReason = 'permission';
+      this.emitAllDirectoryChanged();
+    }
+    if (this.context) {
+      const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
+      const isViewingThisAgent = inForeground && this.activeSubscribedAgentId === agentId;
+      if (!isViewingThisAgent && !this.notifiedPermissionIds.has(perm.id)) {
+        this.notifiedPermissionIds.add(perm.id);
+        const title = existingAgent ? existingAgent.getDisplayTitle() : 'Paseo 会话';
+        const permSummary = perm.title.length > 0 ? perm.title : perm.name;
+        NotificationService.publishAgentAlert(
+          this.context,
+          `${title} · 需要审批授权`,
+          `请求执行：${permSummary}（点击直达审批）`,
+          '审批授权',
+          {
+            agentId: agentId,
+            title: title,
+            alertKind: 'permission',
+            permissionId: perm.id
+          }
+        );
+      }
+    }
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onPermissionRequested) {
+        l.onPermissionRequested(agentId, perm);
+      }
+    });
+  }
+
+  private handlePermissionResolvedPush(payload: Record<string, Object>): void {
+    const agentId = JsonHelper.str(payload, 'agentId');
+    const requestId = JsonHelper.str(payload, 'requestId');
+    if (agentId.length === 0 || requestId.length === 0) {
+      return;
+    }
+    this.notifiedPermissionIds.delete(requestId);
+    const existingAgent = this.agentsMap.get(agentId);
+    if (existingAgent) {
+      const kept: Array<PermissionRequestItem> = [];
+      for (let i = 0; i < existingAgent.pendingPermissions.length; i++) {
+        if (existingAgent.pendingPermissions[i].id !== requestId) {
+          kept.push(existingAgent.pendingPermissions[i]);
+        }
+      }
+      existingAgent.pendingPermissions = kept;
+      this.emitAllDirectoryChanged();
+    }
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onPermissionResolved) {
+        l.onPermissionResolved(agentId, requestId);
+      }
+    });
+  }
+
+  private handleAgentStreamPush(payload: Record<string, Object>): void {
+    const agentId = JsonHelper.str(payload, 'agentId');
+    const eventRec = JsonHelper.asRecord(payload['event']);
+    if (agentId.length === 0 || !eventRec) {
+      return;
+    }
+    const eventType = JsonHelper.str(eventRec, 'type');
+    const seq = JsonHelper.num(payload, 'seq', 0);
+    const seqStart = JsonHelper.num(payload, 'seqStart', seq);
+    const ts = JsonHelper.str(payload, 'timestamp');
+
+    let item: TimelineMessageItem | null = null;
+    let permReq: PermissionRequestItem | null = null;
+    let resolvedPermId = '';
+    let errorMessage = '';
+    let newModeId = '';
+    const newModes: Array<AgentModeItem> = [];
+    let newModelId = '';
+    let usage: AgentUsageSnapshot | null = null;
+    let metrics: Array<AgentMetricItem> = [];
+
+    if (eventType === 'timeline') {
+      const itemRec = JsonHelper.asRecord(eventRec['item']);
+      if (itemRec) {
+        item = this.parseTimelineItem(itemRec, seqStart, seq, ts);
+      }
+      metrics = this.parseMetrics(eventRec['turnMetrics']);
+    } else if (eventType === 'usage_updated') {
+      usage = this.parseUsage(eventRec['usage']);
+      const ag = this.agentsMap.get(agentId);
+      if (ag && usage) {
+        ag.lastUsage = usage.clone();
+      }
+    } else if (eventType === 'turn_completed') {
+      usage = this.parseUsage(eventRec['usage']);
+      metrics = this.parseMetrics(eventRec['metrics']);
+      const ag = this.agentsMap.get(agentId);
+      if (ag) {
+        if (usage) {
+          ag.lastUsage = usage.clone();
+        }
+        if (metrics.length > 0) {
+          ag.sessionMetrics = metrics;
+        }
+      }
+    } else if (eventType === 'permission_requested') {
+      const reqRec = JsonHelper.asRecord(eventRec['request']);
+      if (reqRec) {
+        permReq = this.parsePermission(agentId, reqRec);
+      }
+    } else if (eventType === 'permission_resolved') {
+      resolvedPermId = JsonHelper.str(eventRec, 'requestId');
+    } else if (eventType === 'turn_failed') {
+      errorMessage = JsonHelper.str(eventRec, 'error', '执行失败');
+    } else if (eventType === 'mode_changed') {
+      newModeId = JsonHelper.str(eventRec, 'currentModeId');
+      const rawModes = JsonHelper.asArray(eventRec['availableModes']);
+      for (let i = 0; i < rawModes.length; i++) {
+        const mRec = JsonHelper.asRecord(rawModes[i]);
+        if (mRec) {
+          const mId = JsonHelper.str(mRec, 'id');
+          if (mId.length > 0) {
+            newModes.push(new AgentModeItem(
+              mId,
+              JsonHelper.str(mRec, 'label', mId),
+              JsonHelper.str(mRec, 'description'),
+              JsonHelper.str(mRec, 'colorTier')
+            ));
+          }
+        }
+      }
+      const ag = this.agentsMap.get(agentId);
+      if (ag) {
+        if (newModeId.length > 0) {
+          ag.currentModeId = newModeId;
+        }
+        if (newModes.length > 0) {
+          ag.availableModes = newModes;
+        }
+        this.emitAgentsChanged();
+      }
+    } else if (eventType === 'model_changed') {
+      const rt = JsonHelper.asRecord(eventRec['runtimeInfo']);
+      newModelId = JsonHelper.str(rt, 'model');
+      const ag = this.agentsMap.get(agentId);
+      if (ag && newModelId.length > 0) {
+        ag.model = newModelId;
+        this.emitAgentsChanged();
+      }
+    }
+
+    const update: TimelineStreamUpdate = {
+      agentId: agentId,
+      eventType: eventType,
+      item: item,
+      permissionRequest: permReq,
+      resolvedPermissionId: resolvedPermId,
+      errorMessage: errorMessage,
+      newModeId: newModeId,
+      newModes: newModes,
+      newModelId: newModelId,
+      usage: usage,
+      metrics: metrics,
+      seq: seq,
+      seqStart: seqStart,
+      timestamp: ts
+    };
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onTimelineStream) {
+        l.onTimelineStream(update);
+      }
+    });
+  }
+
+  private parseWorkspace(rec: Record<string, Object>): WorkspaceSummary {
+    const ws = new WorkspaceSummary();
+    ws.id = JsonHelper.str(rec, 'id');
+    ws.projectId = JsonHelper.str(rec, 'projectId');
+    ws.name = JsonHelper.str(rec, 'name');
+    ws.projectDisplayName = JsonHelper.str(rec, 'projectDisplayName');
+    ws.projectRootPath = JsonHelper.str(rec, 'projectRootPath');
+    ws.projectKind = JsonHelper.str(rec, 'projectKind');
+    ws.workspaceKind = JsonHelper.str(rec, 'workspaceKind');
+    ws.branch = JsonHelper.str(rec, 'branch');
+    ws.status = JsonHelper.str(rec, 'status', 'done');
+    ws.workspaceDirectory = JsonHelper.str(rec, 'workspaceDirectory', ws.projectRootPath);
+    if (ws.projectRootPath.length === 0) {
+      ws.projectRootPath = ws.workspaceDirectory;
+    }
+    ws.activityAt = JsonHelper.str(rec, 'activityAt', JsonHelper.str(rec, 'updatedAt'));
+    ws.updatedAt = JsonHelper.str(rec, 'updatedAt', ws.activityAt);
+    ws.pinnedAt = JsonHelper.str(rec, 'pinnedAt');
+    ws.waitingOn = JsonHelper.num(rec, 'waitingOn', 0);
+    return ws;
+  }
+
+  private parseAgent(rec: Record<string, Object>, projectRec: Record<string, Object> | null): AgentSummary {
+    const ag = new AgentSummary();
+    ag.id = JsonHelper.str(rec, 'id');
+    ag.title = JsonHelper.str(rec, 'title');
+    ag.provider = JsonHelper.str(rec, 'provider');
+    ag.model = JsonHelper.str(rec, 'model');
+    ag.status = JsonHelper.str(rec, 'status', 'idle');
+    ag.workspaceId = JsonHelper.str(rec, 'workspaceId');
+    ag.cwd = JsonHelper.str(rec, 'cwd');
+    ag.createdAt = JsonHelper.str(rec, 'createdAt');
+    ag.updatedAt = JsonHelper.str(rec, 'updatedAt', ag.createdAt);
+    ag.requiresAttention = JsonHelper.bool(rec, 'requiresAttention', false);
+    ag.attentionReason = JsonHelper.str(rec, 'attentionReason');
+    ag.lastError = JsonHelper.str(rec, 'lastError');
+    ag.currentModeId = JsonHelper.str(rec, 'currentModeId');
+    ag.archivedAt = JsonHelper.str(rec, 'archivedAt');
+    ag.background = JsonHelper.bool(rec, 'background', false);
+    ag.providerUnavailable = JsonHelper.bool(rec, 'providerUnavailable', false);
+
+    if (projectRec) {
+      ag.projectName = JsonHelper.str(projectRec, 'projectDisplayName', JsonHelper.str(projectRec, 'projectName'));
+    }
+    if (ag.projectName.length === 0 && ag.workspaceId.length > 0) {
+      const ws = this.workspacesMap.get(ag.workspaceId);
+      if (ws) {
+        ag.projectName = ws.projectDisplayName.length > 0 ? ws.projectDisplayName : ws.name;
+      }
+    }
+
+    const modesArr = JsonHelper.asArray(rec['availableModes']);
+    for (let i = 0; i < modesArr.length; i++) {
+      const mRec = JsonHelper.asRecord(modesArr[i]);
+      if (mRec) {
+        const mId = JsonHelper.str(mRec, 'id');
+        if (mId.length > 0) {
+          ag.availableModes.push(new AgentModeItem(
+            mId,
+            JsonHelper.str(mRec, 'label', mId),
+            JsonHelper.str(mRec, 'description'),
+            JsonHelper.str(mRec, 'colorTier')
+          ));
+        }
+      }
+    }
+
+    const permsArr = JsonHelper.asArray(rec['pendingPermissions']);
+    for (let i = 0; i < permsArr.length; i++) {
+      const pRec = JsonHelper.asRecord(permsArr[i]);
+      if (pRec) {
+        ag.pendingPermissions.push(this.parsePermission(ag.id, pRec));
+      }
+    }
+    ag.lastUsage = this.parseUsage(rec['lastUsage']);
+    ag.sessionMetrics = this.parseMetrics(rec['sessionMetrics']);
+    return ag;
+  }
+
+  private parseUsage(raw: Object | undefined | null): AgentUsageSnapshot | null {
+    const rec = JsonHelper.asRecord(raw);
+    if (!rec) {
+      return null;
+    }
+    const u = new AgentUsageSnapshot();
+    u.inputTokens = JsonHelper.num(rec, 'inputTokens', 0);
+    u.cachedInputTokens = JsonHelper.num(rec, 'cachedInputTokens', 0);
+    u.outputTokens = JsonHelper.num(rec, 'outputTokens', 0);
+    u.contextWindowUsedTokens = JsonHelper.num(rec, 'contextWindowUsedTokens', 0);
+    u.contextWindowMaxTokens = JsonHelper.num(rec, 'contextWindowMaxTokens', 0);
+    u.totalCostUsd = JsonHelper.num(rec, 'totalCostUsd', 0);
+    return u.hasData() ? u : null;
+  }
+
+  private parseMetrics(raw: Object | undefined | null): Array<AgentMetricItem> {
+    const arr = JsonHelper.asArray(raw);
+    const out: Array<AgentMetricItem> = [];
+    for (let i = 0; i < arr.length; i++) {
+      const mRec = JsonHelper.asRecord(arr[i]);
+      if (!mRec) {
+        continue;
+      }
+      const label = JsonHelper.str(mRec, 'label').trim();
+      const val = JsonHelper.str(mRec, 'value').trim();
+      if (label.length > 0 && val.length > 0) {
+        out.push(new AgentMetricItem(label, val, JsonHelper.str(mRec, 'tone', 'default')));
+      }
+    }
+    return out;
+  }
+
+  private extractPlanStepsFromToolCall(toolName: string, rec: Record<string, Object>): Array<PlanStepItem> {
+    const norm = toolName.trim().replace(/[.\s-]+/g, '_').toLowerCase();
+    if (norm === 'exitplanmode' || norm === 'exit_plan_mode') {
+      return [];
+    }
+    const detailRec = JsonHelper.asRecord(rec['detail']);
+    const candidates: Array<Record<string, Object>> = [];
+    if (detailRec) {
+      const dInput = JsonHelper.asRecord(detailRec['input']);
+      if (dInput) {
+        candidates.push(dInput);
+      }
+      candidates.push(detailRec);
+    }
+    const topInput = JsonHelper.asRecord(rec['input']);
+    if (topInput) {
+      candidates.push(topInput);
+    }
+
+    const keys: Array<string> = ['steps', 'todos', 'plan', 'entries'];
+    for (let c = 0; c < candidates.length; c++) {
+      const src = candidates[c];
+      for (let k = 0; k < keys.length; k++) {
+        const rawArr = JsonHelper.asArray(src[keys[k]]);
+        if (rawArr.length === 0) {
+          continue;
+        }
+        const out: Array<PlanStepItem> = [];
+        let hasStatusField = false;
+        for (let i = 0; i < rawArr.length; i++) {
+          const entry = JsonHelper.asRecord(rawArr[i]);
+          if (!entry) {
+            continue;
+          }
+          const rawStatus = JsonHelper.str(entry, 'status').toLowerCase();
+          const hasCompletedBool = typeof entry['completed'] === 'boolean';
+          if (rawStatus.length > 0 || hasCompletedBool) {
+            hasStatusField = true;
+          }
+          const isDone = JsonHelper.bool(entry, 'completed', false) ||
+            rawStatus === 'completed' ||
+            rawStatus === 'done';
+          const isProg = !isDone && (rawStatus === 'in_progress' || rawStatus === 'running');
+          const status = isDone ? 'completed' : (isProg ? 'in_progress' : 'pending');
+          const text = JsonHelper.str(entry, 'title') ||
+            JsonHelper.str(entry, 'content') ||
+            JsonHelper.str(entry, 'step') ||
+            JsonHelper.str(entry, 'text');
+          const activeForm = JsonHelper.str(entry, 'activeForm');
+          const trimmed = text.trim();
+          if (trimmed.length > 0) {
+            out.push(new PlanStepItem(
+              JsonHelper.str(entry, 'id', `step_${i}`),
+              trimmed,
+              status,
+              activeForm
+            ));
+          }
+        }
+        if (out.length > 0 && hasStatusField) {
+          return out;
+        }
+      }
+    }
+    return [];
+  }
+
+  private parsePermission(agentId: string, rec: Record<string, Object>): PermissionRequestItem {
+    const id = JsonHelper.str(rec, 'id');
+    const provider = JsonHelper.str(rec, 'provider');
+    const name = JsonHelper.str(rec, 'name');
+    const kind = JsonHelper.str(rec, 'kind', 'tool');
+    const title = JsonHelper.str(rec, 'title', name);
+    const description = JsonHelper.str(rec, 'description');
+
+    let preview = '';
+    const detailRec = JsonHelper.asRecord(rec['detail']);
+    if (detailRec) {
+      const dType = JsonHelper.str(detailRec, 'type');
+      if (dType === 'shell') {
+        preview = JsonHelper.str(detailRec, 'command');
+      } else if (dType === 'read' || dType === 'edit' || dType === 'write') {
+        preview = JsonHelper.str(detailRec, 'filePath');
+      } else if (dType === 'plan') {
+        preview = JsonHelper.str(detailRec, 'text');
+      } else if (dType === 'plain_text') {
+        preview = JsonHelper.str(detailRec, 'text');
+      }
+    }
+    if (preview.length === 0) {
+      const inputRec = JsonHelper.asRecord(rec['input']);
+      if (inputRec) {
+        try {
+          preview = JSON.stringify(inputRec);
+        } catch (_e) {
+          preview = '';
+        }
+      }
+    }
+    if (preview.length > 360) {
+      preview = `${preview.substring(0, 360)}...`;
+    }
+
+    const actions: Array<PermissionActionOption> = [];
+    const rawActions = JsonHelper.asArray(rec['actions']);
+    for (let i = 0; i < rawActions.length; i++) {
+      const aRec = JsonHelper.asRecord(rawActions[i]);
+      if (aRec) {
+        const aId = JsonHelper.str(aRec, 'id');
+        const label = JsonHelper.str(aRec, 'label', aId);
+        const behavior = JsonHelper.str(aRec, 'behavior', 'allow');
+        const variant = JsonHelper.str(aRec, 'variant', behavior === 'deny' ? 'danger' : 'primary');
+        actions.push(new PermissionActionOption(aId, label, behavior, variant));
+      }
+    }
+    return new PermissionRequestItem(id, agentId, provider, name, kind, title, description, preview, actions);
+  }
+
+  private parseTimelineItem(
+    rec: Record<string, Object>,
+    seqStart: number,
+    seqEnd: number,
+    timestamp: string
+  ): TimelineMessageItem | null {
+    const t = JsonHelper.str(rec, 'type');
+    if (t === 'user_message') {
+      const text = JsonHelper.str(rec, 'text');
+      const rawImgs = JsonHelper.asArray(rec['images']);
+      const parsedImages: Array<TimelineImageItem> = [];
+      const seenKeys: Set<string> = new Set<string>();
+      for (let i = 0; i < rawImgs.length; i++) {
+        const imgRec = JsonHelper.asRecord(rawImgs[i]);
+        if (!imgRec) {
+          continue;
+        }
+        const imgId = JsonHelper.str(imgRec, 'id', `img_${seqStart}_${i}`);
+        const fileName = JsonHelper.str(imgRec, 'fileName', `image_${i + 1}.png`);
+        const mimeType = JsonHelper.str(imgRec, 'mimeType', 'image/png');
+        const size = JsonHelper.num(imgRec, 'size', 0);
+        const imgPath = JsonHelper.str(imgRec, 'path');
+        if (imgPath.length > 0) {
+          const dedupeKey = `${imgId}|${imgPath}`;
+          if (!seenKeys.has(dedupeKey)) {
+            seenKeys.add(dedupeKey);
+            parsedImages.push(new TimelineImageItem(imgId, fileName, mimeType, size, imgPath, ''));
+          }
+        }
+      }
+      const rawAtts = JsonHelper.asArray(rec['attachments']);
+      for (let i = 0; i < rawAtts.length; i++) {
+        const attRec = JsonHelper.asRecord(rawAtts[i]);
+        if (!attRec || JsonHelper.str(attRec, 'type') !== 'uploaded_file') {
+          continue;
+        }
+        const mimeType = JsonHelper.str(attRec, 'mimeType');
+        const role = JsonHelper.str(attRec, 'role');
+        if (role !== 'image' && !mimeType.startsWith('image/')) {
+          continue;
+        }
+        const imgId = JsonHelper.str(attRec, 'id', `att_${seqStart}_${i}`);
+        const fileName = JsonHelper.str(attRec, 'fileName', `image_${i + 1}.png`);
+        const size = JsonHelper.num(attRec, 'size', 0);
+        const imgPath = JsonHelper.str(attRec, 'path');
+        if (imgPath.length > 0) {
+          const dedupeKey = `${imgId}|${imgPath}`;
+          if (!seenKeys.has(dedupeKey)) {
+            seenKeys.add(dedupeKey);
+            parsedImages.push(new TimelineImageItem(imgId, fileName, mimeType, size, imgPath, ''));
+          }
+        }
+      }
+      const subtitle = parsedImages.length > 0
+        ? `附带 ${parsedImages.length} 张图片`
+        : (rawImgs.length > 0 ? `附带 ${rawImgs.length} 张图片` : '');
+      return new TimelineMessageItem(
+        `u_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'user',
+        text,
+        '你',
+        subtitle,
+        '',
+        '',
+        '',
+        timestamp,
+        parsedImages
+      );
+    }
+    if (t === 'assistant_message') {
+      return new TimelineMessageItem(
+        `a_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'assistant',
+        JsonHelper.str(rec, 'text'),
+        'Agent',
+        '',
+        '',
+        '',
+        '',
+        timestamp
+      );
+    }
+    if (t === 'reasoning') {
+      const text = JsonHelper.str(rec, 'text');
+      if (text.trim().length === 0) {
+        return null;
+      }
+      return new TimelineMessageItem(
+        `r_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'reasoning',
+        text,
+        '思考过程',
+        `${text.length} 字`,
+        text,
+        '',
+        '',
+        timestamp
+      );
+    }
+    if (t === 'tool_call') {
+      const name = JsonHelper.str(rec, 'name', 'tool');
+      const callId = JsonHelper.str(rec, 'callId', `c_${seqStart}`);
+      const status = JsonHelper.str(rec, 'status', 'completed');
+      const extractedPlanSteps = this.extractPlanStepsFromToolCall(name, rec);
+      if (extractedPlanSteps.length > 0) {
+        const planLines: Array<string> = [];
+        let doneCount = 0;
+        for (let i = 0; i < extractedPlanSteps.length; i++) {
+          const st = extractedPlanSteps[i];
+          if (st.isCompleted()) {
+            doneCount += 1;
+          }
+          const prefix = st.isCompleted() ? '✓ ' : (st.isInProgress() ? '◐ ' : '○ ');
+          planLines.push(`${prefix}${st.getDisplayText()}`);
+        }
+        return new TimelineMessageItem(
+          `todo_${seqStart}`,
+          seqStart,
+          seqEnd,
+          'todo',
+          planLines.join('\n'),
+          '计划',
+          `${doneCount}/${extractedPlanSteps.length}`,
+          '',
+          status,
+          callId,
+          timestamp,
+          [],
+          extractedPlanSteps
+        );
+      }
+      const detailRec = JsonHelper.asRecord(rec['detail']);
+      let summary = '';
+      let fullDetail = '';
+      if (detailRec) {
+        const dType = JsonHelper.str(detailRec, 'type');
+        if (dType === 'shell') {
+          summary = JsonHelper.str(detailRec, 'command');
+          const out = JsonHelper.str(detailRec, 'output');
+          fullDetail = out.length > 0 ? `$ ${summary}\n\n${out}` : `$ ${summary}`;
+        } else if (dType === 'read' || dType === 'edit' || dType === 'write') {
+          summary = JsonHelper.str(detailRec, 'filePath');
+          const diff = JsonHelper.str(detailRec, 'unifiedDiff');
+          const content = JsonHelper.str(detailRec, 'content');
+          fullDetail = diff.length > 0 ? diff : (content.length > 0 ? content : summary);
+        } else if (dType === 'search') {
+          summary = JsonHelper.str(detailRec, 'query');
+          fullDetail = JsonHelper.str(detailRec, 'content', summary);
+        } else if (dType === 'fetch') {
+          summary = JsonHelper.str(detailRec, 'url');
+          fullDetail = JsonHelper.str(detailRec, 'result', summary);
+        } else if (dType === 'plain_text') {
+          summary = JsonHelper.str(detailRec, 'label', name);
+          fullDetail = JsonHelper.str(detailRec, 'text');
+        } else if (dType === 'plan') {
+          summary = '执行计划';
+          fullDetail = JsonHelper.str(detailRec, 'text');
+        } else {
+          try {
+            fullDetail = JSON.stringify(detailRec);
+            summary = fullDetail.length > 80 ? `${fullDetail.substring(0, 80)}...` : fullDetail;
+          } catch (_e) {
+            summary = name;
+          }
+        }
+      }
+      if (fullDetail.length > 4000) {
+        fullDetail = `${fullDetail.substring(0, 4000)}\n...(已截断，完整内容请切至 Web 查看)`;
+      }
+      return new TimelineMessageItem(
+        `t_${callId}_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'tool',
+        summary,
+        name,
+        status,
+        fullDetail,
+        status,
+        callId,
+        timestamp
+      );
+    }
+    if (t === 'todo') {
+      const todoArr = JsonHelper.asArray(rec['items']);
+      const lines: Array<string> = [];
+      const steps: Array<PlanStepItem> = [];
+      let doneCount = 0;
+      for (let i = 0; i < todoArr.length; i++) {
+        const item = JsonHelper.asRecord(todoArr[i]);
+        if (item) {
+          const rawStatus = JsonHelper.str(item, 'status').toLowerCase();
+          const done = JsonHelper.bool(item, 'completed', false) || rawStatus === 'completed' || rawStatus === 'done';
+          const inProg = !done && rawStatus === 'in_progress';
+          const status = done ? 'completed' : (inProg ? 'in_progress' : 'pending');
+          const text = JsonHelper.str(item, 'text').trim();
+          const activeForm = JsonHelper.str(item, 'activeForm');
+          if (text.length > 0) {
+            if (done) {
+              doneCount += 1;
+            }
+            const step = new PlanStepItem(JsonHelper.str(item, 'id', `todo_${i}`), text, status, activeForm);
+            steps.push(step);
+            const prefix = done ? '✓ ' : (inProg ? '◐ ' : '○ ');
+            lines.push(`${prefix}${step.getDisplayText()}`);
+          }
+        }
+      }
+      if (steps.length === 0) {
+        return null;
+      }
+      return new TimelineMessageItem(
+        `todo_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'todo',
+        lines.join('\n'),
+        '计划',
+        `${doneCount}/${steps.length}`,
+        '',
+        '',
+        '',
+        timestamp,
+        [],
+        steps
+      );
+    }
+    if (t === 'error') {
+      return new TimelineMessageItem(
+        `e_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'error',
+        JsonHelper.str(rec, 'message', '发生错误'),
+        '错误',
+        '',
+        '',
+        'failed',
+        '',
+        timestamp
+      );
+    }
+    if (t === 'notification') {
+      return new TimelineMessageItem(
+        `n_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'notification',
+        JsonHelper.str(rec, 'message'),
+        JsonHelper.str(rec, 'level', 'info'),
+        '',
+        '',
+        '',
+        '',
+        timestamp
+      );
+    }
+    if (t === 'provider_switch') {
+      const fromP = JsonHelper.str(rec, 'fromProvider');
+      const toP = JsonHelper.str(rec, 'toProvider');
+      return new TimelineMessageItem(
+        `sw_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'system',
+        `已切换模型供应商：${fromP} → ${toP}`,
+        '切换供应商',
+        '',
+        '',
+        '',
+        '',
+        timestamp
+      );
+    }
+    if (t === 'compaction') {
+      return new TimelineMessageItem(
+        `cp_${seqStart}`,
+        seqStart,
+        seqEnd,
+        'system',
+        '上下文已自动压缩',
+        '上下文压缩',
+        '',
+        '',
+        '',
+        '',
+        timestamp
+      );
+    }
+    return null;
+  }
+
+  private buildSortedWorkspaces(): Array<WorkspaceSummary> {
+    const wsAgentsMap = new Map<string, Array<AgentSummary>>();
+    this.agentsMap.forEach((ag: AgentSummary) => {
+      if (ag.workspaceId.length > 0 && ag.archivedAt.length === 0 && !ag.background) {
+        let arr = wsAgentsMap.get(ag.workspaceId);
+        if (!arr) {
+          arr = [];
+          wsAgentsMap.set(ag.workspaceId, arr);
+        }
+        arr.push(ag);
+      }
+    });
+
+    const list: Array<WorkspaceSummary> = [];
+    this.workspacesMap.forEach((ws: WorkspaceSummary) => {
+      const ags = wsAgentsMap.get(ws.id) ?? [];
+      ags.sort((a: AgentSummary, b: AgentSummary) => {
+        if (a.providerUnavailable !== b.providerUnavailable) {
+          return a.providerUnavailable ? 1 : -1;
+        }
+        const pa = a.pendingPermissions.length > 0 ? 3 : (a.status === 'running' ? 2 : (a.status === 'closed' ? 0 : 1));
+        const pb = b.pendingPermissions.length > 0 ? 3 : (b.status === 'running' ? 2 : (b.status === 'closed' ? 0 : 1));
+        if (pa !== pb) {
+          return pb - pa;
+        }
+        return (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
+      });
+      let running = 0;
+      let perms = 0;
+      for (let i = 0; i < ags.length; i++) {
+        if (ags[i].status === 'running') {
+          running += 1;
+        }
+        perms += ags[i].pendingPermissions.length;
+      }
+      ws.agentCount = ags.length;
+      ws.runningCount = running;
+      ws.pendingPermissionCount = perms;
+      ws.primaryAgentId = ags.length > 0 ? ags[0].id : '';
+      ws.primaryAgentTitle = ags.length > 0 ? ags[0].getDisplayTitle() : '';
+      ws.primaryProvider = ags.length > 0 ? ags[0].provider : '';
+      list.push(ws);
+    });
+
+    list.sort((a: WorkspaceSummary, b: WorkspaceSummary) => {
+      // 1. 置顶工作区最优先（与 Paseo 桌面端同步）
+      const pinA = a.isPinned() ? 1 : 0;
+      const pinB = b.isPinned() ? 1 : 0;
+      if (pinA !== pinB) {
+        return pinB - pinA;
+      }
+      // 2. 待审批优先
+      if (a.pendingPermissionCount !== b.pendingPermissionCount) {
+        return b.pendingPermissionCount - a.pendingPermissionCount;
+      }
+      // 3. 运行中优先
+      if (a.runningCount !== b.runningCount) {
+        return b.runningCount - a.runningCount;
+      }
+      // 4. 按最新活跃时间倒序
+      const ta = Date.parse(a.activityAt || a.updatedAt) || 0;
+      const tb = Date.parse(b.activityAt || b.updatedAt) || 0;
+      return tb - ta;
+    });
+    return list;
+  }
+
+  private buildProjectGroups(): Array<ProjectWorkspaceGroup> {
+    const sortedWorkspaces = this.buildSortedWorkspaces();
+    const groupMap = new Map<string, ProjectWorkspaceGroup>();
+
+    // 先把所有空项目放进来，确保和 PC 端工作区列表完全一致
+    this.emptyProjectsMap.forEach((emptyProj: ProjectWorkspaceGroup, pid: string) => {
+      groupMap.set(
+        pid,
+        new ProjectWorkspaceGroup(emptyProj.projectId, emptyProj.projectName, emptyProj.rootPath, emptyProj.projectKind)
+      );
+    });
+
+    for (let i = 0; i < sortedWorkspaces.length; i++) {
+      const ws = sortedWorkspaces[i];
+      const key = ws.projectId.length > 0
+        ? ws.projectId
+        : (ws.projectDisplayName.length > 0 ? `name:${ws.projectDisplayName}` : 'ungrouped');
+      let group = groupMap.get(key);
+      const preferredRoot = ws.projectRootPath.length > 0 ? ws.projectRootPath : ws.workspaceDirectory;
+      if (!group) {
+        const label = ws.projectDisplayName.length > 0 ? ws.projectDisplayName : '未分组';
+        group = new ProjectWorkspaceGroup(key, label, preferredRoot, ws.projectKind);
+        groupMap.set(key, group);
+      } else {
+        if (group.rootPath.length === 0 && preferredRoot.length > 0) {
+          group.rootPath = preferredRoot;
+        }
+        if (group.projectKind.length === 0 && ws.projectKind.length > 0) {
+          group.projectKind = ws.projectKind;
+        }
+      }
+      group.workspaces.push(ws);
+      group.runningCount += ws.runningCount;
+      group.pendingPermissionCount += ws.pendingPermissionCount;
+      if (ws.isPinned()) {
+        group.pinnedCount += 1;
+      }
+      const ts = Date.parse(ws.activityAt || ws.updatedAt) || 0;
+      if (ts > group.latestActivityTs) {
+        group.latestActivityTs = ts;
+      }
+    }
+
+    const groups: Array<ProjectWorkspaceGroup> = [];
+    groupMap.forEach((g: ProjectWorkspaceGroup) => {
+      // 组内工作区按：置顶 > 待审批 > 运行中 > 活跃时间倒序
+      g.workspaces.sort((a: WorkspaceSummary, b: WorkspaceSummary) => {
+        const pa = a.isPinned() ? 1 : 0;
+        const pb = b.isPinned() ? 1 : 0;
+        if (pa !== pb) {
+          return pb - pa;
+        }
+        if (a.pendingPermissionCount !== b.pendingPermissionCount) {
+          return b.pendingPermissionCount - a.pendingPermissionCount;
+        }
+        if (a.runningCount !== b.runningCount) {
+          return b.runningCount - a.runningCount;
+        }
+        return (Date.parse(b.activityAt || b.updatedAt) || 0) - (Date.parse(a.activityAt || a.updatedAt) || 0);
+      });
+      groups.push(g);
+    });
+
+    // 项目排序：有待审批 > 有运行中 > 最近活跃项目在前
+    groups.sort((a: ProjectWorkspaceGroup, b: ProjectWorkspaceGroup) => {
+      if (a.pendingPermissionCount !== b.pendingPermissionCount) {
+        return b.pendingPermissionCount - a.pendingPermissionCount;
+      }
+      if (a.runningCount !== b.runningCount) {
+        return b.runningCount - a.runningCount;
+      }
+      if (a.latestActivityTs !== b.latestActivityTs) {
+        return b.latestActivityTs - a.latestActivityTs;
+      }
+      return a.projectName.localeCompare(b.projectName);
+    });
+    return groups;
+  }
+
+  private buildSortedAgents(): Array<AgentSummary> {
+    const list: Array<AgentSummary> = [];
+    this.agentsMap.forEach((ag: AgentSummary) => {
+      if (ag.archivedAt.length === 0 && !ag.background) {
+        list.push(ag);
+      }
+    });
+    // 按真实活跃优先级排序：待审批 > 运行中 > 最新活跃时间（不再被陈旧 closed 任务霸占顶部）
+    list.sort((a: AgentSummary, b: AgentSummary) => {
+      const pa = a.pendingPermissions.length > 0 ? 3 : (a.status === 'running' ? 2 : (a.status === 'closed' ? 0 : 1));
+      const pb = b.pendingPermissions.length > 0 ? 3 : (b.status === 'running' ? 2 : (b.status === 'closed' ? 0 : 1));
+      if (pa !== pb) {
+        return pb - pa;
+      }
+      const ta = Date.parse(a.updatedAt || a.createdAt) || 0;
+      const tb = Date.parse(b.updatedAt || b.createdAt) || 0;
+      return tb - ta;
+    });
+    return list;
+  }
+
+  private handleSocketFailure(myGen: number, canFallbackToRelay: boolean, errorMsg: string): void {
+    if (this.generation !== myGen) {
+      return;
+    }
+    this.clearAllTimers();
+    this.closeCurrentSocket();
+    this.rejectAllPendingRpcs(errorMsg);
+
+    if (this.manualDisconnect || this.authRejected) {
+      return;
+    }
+    if (canFallbackToRelay && this.profile && this.hasRelayConfig(this.profile)) {
+      this.openSocket(true, false);
+      return;
+    }
+    this.updateState('error', this.usingRelay ? 'relay' : 'direct', this.connState.endpointLabel, '', '', errorMsg);
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.manualDisconnect || this.authRejected || !this.profile) {
+      return;
+    }
+    this.clearReconnectTimer();
+    const delayMs = Math.min(15000, 1200 * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = -1;
+      if (this.manualDisconnect || !this.profile) {
+        return;
+      }
+      const useRelayFirst = this.shouldUseRelayFirst(this.profile);
+      this.openSocket(useRelayFirst, this.profile.preferChannel === 'auto' && !useRelayFirst);
+    }, delayMs);
+  }
+
+  private startHeartbeat(): void {
+    this.clearHeartbeatTimer();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.connState.status === 'connected') {
+        try {
+          this.sendRawJson('{"type":"ping"}');
+        } catch (_e) {
+          // ignore
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private closeCurrentSocket(): void {
+    if (this.noiseSession) {
+      this.noiseSession.close();
+      this.noiseSession = null;
+    }
+    if (this.ws) {
+      const target = this.ws;
+      this.ws = null;
+      try {
+        target.off('open');
+        target.off('message');
+        target.off('close');
+        target.off('error');
+        target.close().catch(() => {});
+      } catch (_e) {
+        // ignore
+      }
+    }
+  }
+
+  private rejectAllPendingRpcs(reason: string): void {
+    const err = new Error(reason);
+    this.pendingRpcs.forEach((waiter: PendingRpc) => {
+      clearTimeout(waiter.timerId);
+      waiter.reject(err);
+    });
+    this.pendingRpcs.clear();
+    this.pendingFileReads.forEach((waiter: PendingFileRead) => {
+      clearTimeout(waiter.timerId);
+      waiter.reject(err);
+    });
+    this.pendingFileReads.clear();
+    this.activeFileDownloads.clear();
+  }
+
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer >= 0) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = -1;
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer >= 0) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = -1;
+    }
+  }
+
+  private clearLanFallbackTimer(): void {
+    if (this.lanFallbackTimer >= 0) {
+      clearTimeout(this.lanFallbackTimer);
+      this.lanFallbackTimer = -1;
+    }
+  }
+
+  private clearRelayHelloRetryTimer(): void {
+    if (this.relayHelloRetryTimer >= 0) {
+      clearInterval(this.relayHelloRetryTimer);
+      this.relayHelloRetryTimer = -1;
+    }
+  }
+
+  private clearAllTimers(): void {
+    this.clearHeartbeatTimer();
+    this.clearReconnectTimer();
+    this.clearLanFallbackTimer();
+    this.clearRelayHelloRetryTimer();
+  }
+
+  private updateState(
+    status: NativeConnectionStatus,
+    activeChannel: string,
+    endpointLabel: string,
+    serverId: string,
+    serverVersion: string,
+    errorMessage: string
+  ): void {
+    this.connState = {
+      status: status,
+      activeChannel: activeChannel,
+      endpointLabel: endpointLabel,
+      serverId: serverId,
+      serverVersion: serverVersion,
+      errorMessage: errorMessage
+    };
+    const snapshot = this.getConnectionState();
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onConnectionStateChanged) {
+        l.onConnectionStateChanged(snapshot);
+      }
+    });
+  }
+
+  private emitAllDirectoryChanged(): void {
+    this.emitWorkspacesChanged();
+    this.emitAgentsChanged();
+  }
+
+  private emitWorkspacesChanged(list?: Array<WorkspaceSummary>): void {
+    const data = list ? list : this.buildSortedWorkspaces();
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onWorkspacesChanged) {
+        l.onWorkspacesChanged(data);
+      }
+    });
+  }
+
+  private emitAgentsChanged(list?: Array<AgentSummary>): void {
+    const data = list ? list : this.buildSortedAgents();
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onAgentsChanged) {
+        l.onAgentsChanged(data);
+      }
+    });
+  }
+}

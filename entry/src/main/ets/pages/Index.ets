@@ -2,102 +2,479 @@ import { common } from '@kit.AbilityKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { HostConfig, HostStore } from '../model/HostConfig';
+import { HostConfig } from '../model/HostConfig';
+import {
+  AgentModeItem,
+  AgentSummary,
+  APP_STORAGE_ALWAYS_EXPAND_REASONING,
+  formatRelativeTime,
+  formatShortDate,
+  NativeHostProfile,
+  NativeProfileStore,
+  ProjectWorkspaceGroup,
+  ProviderModelInfo,
+  ProviderSnapshotItem,
+  SessionIsolationMode,
+  TransportChannel,
+  WorkspaceSummary
+} from '../model/PaseoModels';
 import { OFFLINE_VIRTUAL_ORIGIN } from '../service/OfflineAssetService';
+import {
+  CreateSessionResult,
+  NativeConnectionState,
+  PaseoClientListener,
+  PaseoNativeClient
+} from '../service/PaseoNativeClient';
+import {
+  APP_STORAGE_KEEP_ALIVE_ENABLED,
+  BackgroundKeepAliveService
+} from '../service/BackgroundKeepAliveService';
+import { NotificationService } from '../service/NotificationService';
+import { PaseoColors, PaseoRadius, PaseoSpace, PaseoType } from '../theme/DesignTokens';
+import { NativeChatNavParam, NativeChatPage } from './NativeChatPage';
 import { PaseoWebPage } from './PaseoWebPage';
 
 const DOMAIN = 0x0000;
-const TAG = 'PaseoHome';
+const TAG = 'PaseoNativeHome';
+
+type HomeTab = 'workspaces' | 'pinned' | 'attention' | 'running' | 'recent';
 
 @Entry
 @Component
 struct Index {
   private pathStack: NavPathStack = new NavPathStack();
+  private client: PaseoNativeClient = PaseoNativeClient.getInstance();
+  private listener: PaseoClientListener | null = null;
+
   @StorageProp('paseo_safe_top') safeTop: number = 36;
   @StorageProp('paseo_safe_bottom') safeBottom: number = 28;
   @StorageProp('paseo_breakpoint') breakpoint: string = 'sm';
+  @StorageProp('paseo_foreground_seq') @Watch('onForegroundResumed') foregroundSeq: number = 0;
+  @StorageProp('paseo_last_bg_duration_ms') lastBgDurationMs: number = 0;
+  @StorageProp('paseo_network_change_seq') @Watch('onNetworkChanged') networkChangeSeq: number = 0;
+  @StorageProp('paseo_nav_target_seq') @Watch('onNotificationDeepLink') navTargetSeq: number = 0;
+  @StorageProp(APP_STORAGE_KEEP_ALIVE_ENABLED) keepAliveEnabled: boolean = true;
+  @StorageProp(APP_STORAGE_ALWAYS_EXPAND_REASONING) alwaysExpandReasoning: boolean = false;
 
-  @State hosts: Array<HostConfig> = [];
-  @State showAddSheet: boolean = false;
+  @State notificationEnabled: boolean = true;
+  @State showChannelBar: boolean = false;
+  @State showSearchBar: boolean = false;
 
-  // 新建/编辑主机表单状态
+  @State profiles: Array<NativeHostProfile> = [];
+  @State activeProfileId: string = 'builtin-default';
+  @State preferChannel: TransportChannel = 'auto';
+  @State connStatus: string = 'connecting';
+  @State activeChannel: string = '';
+  @State endpointLabel: string = '';
+  @State connError: string = '';
+  @State serverVersion: string = '';
+
+  @State agents: Array<AgentSummary> = [];
+  @State workspaces: Array<WorkspaceSummary> = [];
+  @State projectGroups: Array<ProjectWorkspaceGroup> = [];
+  @State expandedProjectIds: Array<string> = [];
+  @State providers: Array<ProviderSnapshotItem> = [];
+  @State pinnedAgentIds: Array<string> = [];
+
+  @State activeTab: HomeTab = 'workspaces';
+  @State searchQuery: string = '';
+  @State showClosedAgents: boolean = false;
+  @State isRefreshing: boolean = false;
+
+  // 统一单 bindSheet 控制器：'host' | 'new_session' | 'new_tab' | 'session_actions'
+  @State showActiveSheet: boolean = false;
+  @State activeSheetType: string = '';
+
+  // 会话操作（重命名 / 新建标签 / 置顶）弹窗状态
+  @State actionWorkspace: WorkspaceSummary | null = null;
+  @State actionAgent: AgentSummary | null = null;
+  @State renameDraftText: string = '';
+  @State isRenamingSession: boolean = false;
+  @State pairInputText: string = '';
   @State draftName: string = '';
-  @State draftUrl: string = '';
-  @State draftAllowMixed: boolean = true;
-  @State draftIgnoreSsl: boolean = true;
-  @State draftNativeSpacer: boolean = true;
+  @State draftLanEndpoint: string = '';
+  @State draftPassword: string = '';
+  @State showManualAddForm: boolean = false;
+
+  // 新建会话（创建全新 Workspace）与新建标签（原会话中创建 Agent Tab）共享供应商/模型/模式状态
+  @State targetProjectId: string = '';
+  @State targetProjectName: string = '';
+  @State targetProjectRootPath: string = '';
+  @State targetProjectIsGit: boolean = false;
+  @State sessionIsolation: SessionIsolationMode = 'directory';
+  @State newSessionTitle: string = '';
+
+  @State targetWorkspace: WorkspaceSummary | null = null;
+  @State newTabTitle: string = '';
+
+  @State selectedProvider: string = 'claude';
+  @State selectedModel: string = '';
+  @State selectedMode: string = '';
+  @State initialPromptText: string = '';
+  @State isSubmittingCreate: boolean = false;
 
   private abilityContext: common.UIAbilityContext | null = null;
-  private hasAutoLaunched: boolean = false;
+  private hasAutoExpandedFirst: boolean = false;
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.abilityContext = ctx;
-    this.hosts = HostStore.loadHosts(ctx);
+    this.client.attachContext(ctx);
 
-    // 启动直进内置离线 Paseo 前端（与安卓端一致），点击悬浮球“切换主机”可随时回到本页
-    if (!this.hasAutoLaunched && this.hosts.length > 0) {
-      this.hasAutoLaunched = true;
-      let targetHost: HostConfig = this.hosts[0];
-      for (let i = 0; i < this.hosts.length; i++) {
-        if (this.hosts[i].id === 'builtin-offline') {
-          targetHost = this.hosts[i];
-          break;
+    this.profiles = NativeProfileStore.loadProfiles(ctx);
+    this.activeProfileId = NativeProfileStore.loadActiveProfileId(ctx);
+    this.pinnedAgentIds = NativeProfileStore.loadPinnedAgentIds(ctx);
+    NativeProfileStore.loadAlwaysExpandReasoning(ctx);
+
+    const active = this.getActiveProfile();
+    if (active) {
+      this.preferChannel = active.preferChannel;
+    }
+
+    this.listener = {
+      onConnectionStateChanged: (state: NativeConnectionState) => {
+        this.connStatus = state.status;
+        this.activeChannel = state.activeChannel;
+        this.endpointLabel = state.endpointLabel;
+        this.connError = state.errorMessage;
+        this.serverVersion = state.serverVersion;
+        if (state.status === 'connected' || state.status === 'error') {
+          this.isRefreshing = false;
         }
+      },
+      onAgentsChanged: (list: Array<AgentSummary>) => {
+        this.agents = list;
+        this.syncProjectGroups();
+        this.isRefreshing = false;
+      },
+      onWorkspacesChanged: (list: Array<WorkspaceSummary>) => {
+        this.workspaces = list;
+        this.syncProjectGroups();
+        this.isRefreshing = false;
+      },
+      onProvidersChanged: (list: Array<ProviderSnapshotItem>) => {
+        this.providers = list;
+        this.syncDefaultProviderSelection();
       }
-      this.pathStack.pushPathByName('PaseoWebPage', targetHost, false);
+    };
+    this.client.addListener(this.listener);
+
+    if (active) {
+      this.client.connect(active);
+    }
+    this.refreshNotificationStatus();
+    this.consumePendingDeepLinkIfNeeded();
+  }
+
+  aboutToDisappear(): void {
+    if (this.listener) {
+      this.client.removeListener(this.listener);
+      this.listener = null;
     }
   }
 
-  private openHost(host: HostConfig): void {
-    this.pathStack.pushPathByName('PaseoWebPage', host);
+  private syncProjectGroups(): void {
+    const groups = this.client.getCachedProjectGroups();
+    this.projectGroups = groups;
+    if (!this.hasAutoExpandedFirst && groups.length > 0 && this.expandedProjectIds.length === 0) {
+      this.hasAutoExpandedFirst = true;
+      this.expandedProjectIds = [groups[0].projectId];
+    }
   }
 
-  private addHostFromForm(): void {
+  private onForegroundResumed(): void {
+    if (this.foregroundSeq > 0) {
+      this.client.handleForegroundResume(this.lastBgDurationMs);
+      this.refreshNotificationStatus();
+    }
+  }
+
+  private onNotificationDeepLink(): void {
+    this.consumePendingDeepLinkIfNeeded();
+  }
+
+  private consumePendingDeepLinkIfNeeded(): void {
+    // 若当前顶部已在 NativeChatPage，由 NativeChatPage 直接切换目标会话，避免重复入栈
+    if (this.pathStack.size() > 0) {
+      return;
+    }
+    const targetAgentId = AppStorage.get<string>('paseo_nav_target_agent_id') ?? '';
+    if (targetAgentId.length === 0) {
+      return;
+    }
+    const targetTitle = AppStorage.get<string>('paseo_nav_target_title') ?? '';
+    const targetKind = AppStorage.get<string>('paseo_nav_target_kind') ?? '';
+    AppStorage.setOrCreate<string>('paseo_nav_target_agent_id', '');
+    AppStorage.setOrCreate<string>('paseo_nav_target_title', '');
+    AppStorage.setOrCreate<string>('paseo_nav_target_kind', '');
+    this.closeHomeSheet();
+    this.openChatById(targetAgentId, targetTitle, targetKind === 'permission');
+  }
+
+  private refreshNotificationStatus(): void {
+    NotificationService.isPermissionEnabled()
+      .then((enabled: boolean) => {
+        this.notificationEnabled = enabled;
+      })
+      .catch(() => {});
+  }
+
+  private requestNotificationAuth(): void {
     if (!this.abilityContext) {
       return;
     }
-    const cleanUrl = this.draftUrl.trim();
-    if (cleanUrl.length === 0) {
-      this.showToast('请输入 Paseo Web UI 地址');
+    NotificationService.ensurePermission(this.abilityContext)
+      .then((enabled: boolean) => {
+        this.notificationEnabled = enabled;
+        this.showToast(enabled ? '系统通知权限已开启' : '请在系统设置中允许 Paseo 发送通知');
+      })
+      .catch(() => {});
+  }
+
+  private sendTestDeepLinkNotification(): void {
+    if (!this.abilityContext) {
       return;
     }
-    const finalUrl = HostStore.normalizeUrl(cleanUrl);
-    const finalName = this.draftName.trim().length > 0 ? this.draftName.trim() : finalUrl;
-    const newItem = new HostConfig(
-      `host_${Date.now()}`,
-      finalName,
-      finalUrl,
-      this.draftAllowMixed,
-      this.draftIgnoreSsl,
-      this.draftNativeSpacer
+    let sampleAgent: AgentSummary | null = null;
+    if (this.agents.length > 0) {
+      sampleAgent = this.agents[0];
+    }
+    const agentId = sampleAgent ? sampleAgent.id : '';
+    const title = sampleAgent ? sampleAgent.getDisplayTitle() : '测试会话';
+    if (agentId.length === 0) {
+      this.showToast('当前暂无会话可供直达测试');
+      return;
+    }
+    NotificationService.publishAgentAlert(
+      this.abilityContext,
+      `${title} · 任务已完成`,
+      '点击此通知将直接打开该会话页面',
+      '通知测试',
+      {
+        agentId: agentId,
+        title: title,
+        alertKind: 'completed'
+      }
+    ).then((id: number) => {
+      this.showToast(id >= 0 ? '测试通知已发送，下拉通知栏点击即可验证直达' : '通知权限未开启');
+      this.refreshNotificationStatus();
+    });
+  }
+
+  private onNetworkChanged(): void {
+    if (this.networkChangeSeq > 0) {
+      this.client.handleNetworkChanged();
+    }
+  }
+
+  private reloadPinnedAgents(): void {
+    if (this.abilityContext) {
+      this.pinnedAgentIds = NativeProfileStore.loadPinnedAgentIds(this.abilityContext);
+    }
+  }
+
+  private isAgentPinned(agentId: string): boolean {
+    return this.pinnedAgentIds.indexOf(agentId) >= 0;
+  }
+
+  private togglePinAgent(agentId: string): void {
+    if (!this.abilityContext) {
+      return;
+    }
+    const idx = this.pinnedAgentIds.indexOf(agentId);
+    const next: Array<string> = [];
+    for (let i = 0; i < this.pinnedAgentIds.length; i++) {
+      if (i !== idx) {
+        next.push(this.pinnedAgentIds[i]);
+      }
+    }
+    if (idx < 0) {
+      next.unshift(agentId);
+      this.showToast('已置顶标签');
+    } else {
+      this.showToast('已取消置顶');
+    }
+    this.pinnedAgentIds = next;
+    NativeProfileStore.savePinnedAgentIds(this.abilityContext, next);
+  }
+
+  private togglePinWorkspace(ws: WorkspaceSummary): void {
+    const nextPinned = !ws.isPinned();
+    this.client.setWorkspacePinned(ws.id, nextPinned)
+      .then(() => {
+        this.showToast(nextPinned ? '会话已置顶（已同步 Paseo）' : '已取消会话置顶');
+      })
+      .catch((err: Error) => {
+        this.showToast(`置顶操作失败：${err.message}`);
+      });
+  }
+
+  private getActiveProfile(): NativeHostProfile | null {
+    for (let i = 0; i < this.profiles.length; i++) {
+      if (this.profiles[i].id === this.activeProfileId) {
+        return this.profiles[i];
+      }
+    }
+    return this.profiles.length > 0 ? this.profiles[0] : null;
+  }
+
+  private openWorkspaceActions(ws: WorkspaceSummary): void {
+    this.actionWorkspace = ws;
+    this.actionAgent = null;
+    this.renameDraftText = ws.getDisplayName();
+    this.isRenamingSession = false;
+    this.openHomeSheet('session_actions');
+  }
+
+  private openAgentActions(ag: AgentSummary): void {
+    this.actionAgent = ag;
+    this.actionWorkspace = ag.workspaceId.length > 0 ? this.client.getCachedWorkspaceById(ag.workspaceId) : null;
+    this.renameDraftText = ag.getDisplayTitle();
+    this.isRenamingSession = false;
+    this.openHomeSheet('session_actions');
+  }
+
+  private submitRenameAction(clearWorkspaceTitle: boolean = false): void {
+    if (this.isRenamingSession) {
+      return;
+    }
+    if (this.actionWorkspace && !this.actionAgent) {
+      const wsId = this.actionWorkspace.id;
+      const nextTitle = clearWorkspaceTitle ? '' : this.renameDraftText.trim();
+      if (!clearWorkspaceTitle && nextTitle.length === 0) {
+        this.showToast('请输入会话名称，或点击恢复默认');
+        return;
+      }
+      this.isRenamingSession = true;
+      this.client.renameWorkspace(wsId, nextTitle)
+        .then(() => {
+          this.isRenamingSession = false;
+          this.closeHomeSheet();
+          this.showToast(clearWorkspaceTitle ? '已恢复自动命名' : '会话已重命名');
+        })
+        .catch((err: Error) => {
+          this.isRenamingSession = false;
+          this.showToast(`重命名失败：${err.message}`);
+        });
+      return;
+    }
+    if (this.actionAgent) {
+      const agId = this.actionAgent.id;
+      const nextName = this.renameDraftText.trim();
+      if (nextName.length === 0) {
+        this.showToast('请输入会话名称');
+        return;
+      }
+      this.isRenamingSession = true;
+      this.client.renameAgent(agId, nextName)
+        .then(() => {
+          this.isRenamingSession = false;
+          this.closeHomeSheet();
+          this.showToast('会话标签已重命名');
+        })
+        .catch((err: Error) => {
+          this.isRenamingSession = false;
+          this.showToast(`重命名失败：${err.message}`);
+        });
+    }
+  }
+
+  private openHomeSheet(sheetType: string): void {
+    this.activeSheetType = sheetType;
+    this.showActiveSheet = true;
+  }
+
+  private closeHomeSheet(): void {
+    this.showActiveSheet = false;
+  }
+
+  private selectProfile(profile: NativeHostProfile): void {
+    this.activeProfileId = profile.id;
+    this.preferChannel = profile.preferChannel;
+    if (this.abilityContext) {
+      NativeProfileStore.saveActiveProfileId(this.abilityContext, profile.id);
+    }
+    this.agents = [];
+    this.workspaces = [];
+    this.projectGroups = [];
+    this.hasAutoExpandedFirst = false;
+    this.expandedProjectIds = [];
+    this.client.connect(profile);
+    this.closeHomeSheet();
+    this.showToast(`正在连接 ${profile.name}...`);
+  }
+
+  private switchPreferChannel(channel: TransportChannel): void {
+    const active = this.getActiveProfile();
+    if (!active || !this.abilityContext) {
+      return;
+    }
+    active.preferChannel = channel;
+    this.preferChannel = channel;
+    NativeProfileStore.saveProfiles(this.abilityContext, this.profiles);
+    this.client.switchChannel(channel);
+    const label = channel === 'relay'
+      ? '自建 E2EE 中继'
+      : (channel === 'direct' ? '局域网直连' : '自动（局域网优先）');
+    this.showToast(`已切换通道：${label}`);
+  }
+
+  private openChatById(agentId: string, title: string, focusPermission: boolean = false): void {
+    this.pathStack.pushPathByName('NativeChatPage', new NativeChatNavParam(agentId, title, focusPermission));
+  }
+
+  private openWorkspacePrimary(ws: WorkspaceSummary): void {
+    if (ws.primaryAgentId.length > 0) {
+      this.openChatById(
+        ws.primaryAgentId,
+        ws.primaryAgentTitle.length > 0 ? ws.primaryAgentTitle : ws.getDisplayName()
+      );
+      return;
+    }
+    this.openNewTabModal(ws);
+  }
+
+  private openWebFallback(agentId: string = ''): void {
+    const active = this.getActiveProfile();
+    const isRelay = this.activeChannel === 'relay' || (active !== null && active.preferChannel === 'relay');
+    const hostId = isRelay ? 'selfhosted-relay' : 'builtin-offline';
+    const preferParam = isRelay ? 'relay' : 'direct';
+    const targetUrl = agentId.length > 0
+      ? `${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${preferParam}&agentId=${encodeURIComponent(agentId)}`
+      : `${OFFLINE_VIRTUAL_ORIGIN}/?prefer=${preferParam}`;
+    const webHost = new HostConfig(
+      hostId,
+      isRelay ? '公网 · 自建中继（Web 完整版）' : '局域网直连（Web 完整版）',
+      targetUrl,
+      true,
+      true,
+      true
     );
-
-    const updated: Array<HostConfig> = [newItem];
-    for (let i = 0; i < this.hosts.length; i++) {
-      updated.push(this.hosts[i]);
-    }
-    this.hosts = updated;
-    HostStore.saveHosts(this.abilityContext, updated);
-    this.resetDraft();
-    this.showAddSheet = false;
+    this.pathStack.pushPathByName('PaseoWebPage', webHost);
   }
 
-  private deleteHost(id: string): void {
-    if (!this.abilityContext) {
+  private triggerRefresh(): void {
+    this.isRefreshing = true;
+    if (this.connStatus !== 'connected') {
+      const active = this.getActiveProfile();
+      if (active) {
+        this.client.connect(active);
+      } else {
+        this.isRefreshing = false;
+      }
       return;
     }
-    const updated: Array<HostConfig> = [];
-    for (let i = 0; i < this.hosts.length; i++) {
-      if (this.hosts[i].id !== id) {
-        updated.push(this.hosts[i]);
-      }
-    }
-    this.hosts = updated;
-    HostStore.saveHosts(this.abilityContext, updated);
+    this.client.refreshWorkspacesAndAgents(true)
+      .then(() => {
+        this.isRefreshing = false;
+      })
+      .catch((err: Error) => {
+        this.isRefreshing = false;
+        this.showToast(`刷新失败：${err.message}`);
+      });
   }
 
-  private async quickScanToConnect(): Promise<void> {
+  private async scanPairingQR(): Promise<void> {
     if (!this.abilityContext) {
       return;
     }
@@ -109,65 +486,508 @@ struct Index {
     try {
       const res: scanBarcode.ScanResult = await scanBarcode.startScanForResult(this.abilityContext, options);
       const scanned = res.originalValue ? res.originalValue.trim() : '';
-      const lower = scanned.toLowerCase();
-      const offerIdx = lower.indexOf('#offer=');
-      const connectIdx = lower.indexOf('#connect=');
-      if (offerIdx >= 0 || connectIdx >= 0 || lower.startsWith('relay://')) {
-        const fragment = offerIdx >= 0
-          ? scanned.substring(offerIdx)
-          : (connectIdx >= 0 ? scanned.substring(connectIdx) : `#connect=${encodeURIComponent(scanned)}`);
-        const offlineHost = new HostConfig(
-          'builtin-offline',
-          'Paseo 内置离线前端 (直连局域网 Daemon)',
-          `${OFFLINE_VIRTUAL_ORIGIN}/?pair_ts=${Date.now()}${fragment}`,
-          true,
-          true,
-          true
-        );
-        this.openHost(offlineHost);
-      } else if (scanned.startsWith('http://') || scanned.startsWith('https://')) {
-        const tempHost = new HostConfig(
-          `scan_${Date.now()}`,
-          '扫码直连会话',
-          scanned,
-          scanned.startsWith('http://'),
-          true,
-          true
-        );
-        this.openHost(tempHost);
-      } else if (scanned.length > 0) {
-        this.draftUrl = scanned;
-        this.showAddSheet = true;
-        this.showToast('已识别扫码内容，请补全连接地址');
+      if (scanned.length > 0) {
+        this.applyPairingText(scanned);
       }
     } catch (e) {
       const err = e as BusinessError;
       if (err.code !== 1000500002) {
-        hilog.error(DOMAIN, TAG, 'quickScanToConnect failed: %{public}s', err.message);
+        hilog.error(DOMAIN, TAG, 'scanPairingQR failed: %{public}s', err.message);
         this.showToast('扫码失败，请重试');
       }
     }
   }
 
-  private resetDraft(): void {
-    this.draftName = '';
-    this.draftUrl = '';
-    this.draftAllowMixed = true;
-    this.draftIgnoreSsl = true;
-    this.draftNativeSpacer = true;
+  private applyPairingText(raw: string): boolean {
+    if (!this.abilityContext) {
+      return false;
+    }
+    const parsed = NativeProfileStore.parsePairingInput(raw);
+    if (!parsed.ok) {
+      this.showToast(parsed.error);
+      return false;
+    }
+
+    let matched: NativeHostProfile | null = null;
+    if (parsed.serverId.length > 0) {
+      for (let i = 0; i < this.profiles.length; i++) {
+        if (this.profiles[i].serverId === parsed.serverId) {
+          matched = this.profiles[i];
+          break;
+        }
+      }
+    }
+
+    if (matched) {
+      if (parsed.lanEndpoint.length > 0) {
+        matched.lanEndpoint = parsed.lanEndpoint;
+        matched.lanUseTls = parsed.lanUseTls;
+      }
+      if (parsed.relayEndpoint.length > 0) {
+        matched.relayEndpoint = parsed.relayEndpoint;
+        matched.relayUseTls = parsed.relayUseTls;
+      }
+      if (parsed.daemonPublicKeyB64.length > 0) {
+        matched.daemonPublicKeyB64 = parsed.daemonPublicKeyB64;
+      }
+      if (parsed.password.length > 0) {
+        matched.password = parsed.password;
+      }
+      NativeProfileStore.saveProfiles(this.abilityContext, this.profiles);
+      this.selectProfile(matched);
+      return true;
+    }
+
+    const newProfile = new NativeHostProfile(
+      `host_${Date.now()}`,
+      parsed.label.length > 0 ? parsed.label : '新配对主机',
+      parsed.serverId,
+      parsed.lanEndpoint,
+      parsed.lanUseTls,
+      parsed.relayEndpoint,
+      parsed.relayUseTls,
+      parsed.daemonPublicKeyB64,
+      parsed.password,
+      parsed.relayEndpoint.length > 0 && parsed.lanEndpoint.length === 0 ? 'relay' : 'auto'
+    );
+    const updated: Array<NativeHostProfile> = [newProfile];
+    for (let i = 0; i < this.profiles.length; i++) {
+      updated.push(this.profiles[i]);
+    }
+    this.profiles = updated;
+    NativeProfileStore.saveProfiles(this.abilityContext, updated);
+    this.selectProfile(newProfile);
+    return true;
   }
 
-  private getHostSubtitle(item: HostConfig): string {
-    if (item.id === 'builtin-offline') {
-      return '内网 192.168.3.14:6767 · 离线前端';
+  private addManualLanHost(): void {
+    if (!this.abilityContext) {
+      return;
     }
-    if (item.id === 'official-relay') {
-      return 'relay.paseo.sh:443 · 官方 E2EE 中继';
+    let endpoint = this.draftLanEndpoint.trim();
+    if (endpoint.length === 0) {
+      this.showToast('请输入局域网地址，例如 192.168.3.14:6767');
+      return;
     }
-    if (item.id === 'cloudflare-tunnel') {
-      return 'wss://paseo.msimgimg.xyz:443 · 自有域名';
+    endpoint = endpoint.replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').replace(/^tcp:\/\//i, '');
+    const slashIdx = endpoint.indexOf('/');
+    if (slashIdx >= 0) {
+      endpoint = endpoint.substring(0, slashIdx);
     }
-    return item.url;
+    if (endpoint.indexOf(':') < 0) {
+      endpoint = `${endpoint}:6767`;
+    }
+    const name = this.draftName.trim().length > 0 ? this.draftName.trim() : endpoint;
+    const newProfile = new NativeHostProfile(
+      `host_${Date.now()}`,
+      name,
+      '',
+      endpoint,
+      false,
+      '',
+      true,
+      '',
+      this.draftPassword.trim(),
+      'direct'
+    );
+    const updated: Array<NativeHostProfile> = [newProfile];
+    for (let i = 0; i < this.profiles.length; i++) {
+      updated.push(this.profiles[i]);
+    }
+    this.profiles = updated;
+    NativeProfileStore.saveProfiles(this.abilityContext, updated);
+    this.draftName = '';
+    this.draftLanEndpoint = '';
+    this.draftPassword = '';
+    this.showManualAddForm = false;
+    this.selectProfile(newProfile);
+  }
+
+  private deleteProfile(profileId: string): void {
+    if (!this.abilityContext || profileId === 'builtin-default') {
+      return;
+    }
+    const kept: Array<NativeHostProfile> = [];
+    for (let i = 0; i < this.profiles.length; i++) {
+      if (this.profiles[i].id !== profileId) {
+        kept.push(this.profiles[i]);
+      }
+    }
+    this.profiles = kept;
+    NativeProfileStore.saveProfiles(this.abilityContext, kept);
+    if (this.activeProfileId === profileId && kept.length > 0) {
+      this.selectProfile(kept[0]);
+    }
+  }
+
+  private syncDefaultProviderSelection(): void {
+    if (this.providers.length === 0) {
+      return;
+    }
+    let matched: ProviderSnapshotItem | null = null;
+    for (let i = 0; i < this.providers.length; i++) {
+      if (this.providers[i].provider === this.selectedProvider) {
+        matched = this.providers[i];
+        break;
+      }
+    }
+    if (!matched) {
+      matched = this.providers[0];
+      this.selectedProvider = matched.provider;
+    }
+    this.pickDefaultModelAndModeFor(matched);
+  }
+
+  private pickDefaultModelAndModeFor(prov: ProviderSnapshotItem): void {
+    let defaultModel = '';
+    for (let i = 0; i < prov.models.length; i++) {
+      if (prov.models[i].isDefault) {
+        defaultModel = prov.models[i].id;
+        break;
+      }
+    }
+    if (defaultModel.length === 0 && prov.models.length > 0) {
+      defaultModel = prov.models[0].id;
+    }
+    this.selectedModel = defaultModel;
+
+    if (prov.defaultModeId.length > 0) {
+      this.selectedMode = prov.defaultModeId;
+    } else if (prov.modes.length > 0) {
+      this.selectedMode = prov.modes[0].id;
+    } else {
+      this.selectedMode = '';
+    }
+  }
+
+  private getSelectedProviderObj(): ProviderSnapshotItem | null {
+    for (let i = 0; i < this.providers.length; i++) {
+      if (this.providers[i].provider === this.selectedProvider) {
+        return this.providers[i];
+      }
+    }
+    return null;
+  }
+
+  private ensureProvidersLoaded(): void {
+    if (this.providers.length === 0 && this.connStatus === 'connected') {
+      this.client.fetchProvidersSnapshot().catch(() => {});
+    } else {
+      this.syncDefaultProviderSelection();
+    }
+  }
+
+  private selectTargetProjectForNewSession(grp: ProjectWorkspaceGroup | null): void {
+    if (grp) {
+      this.targetProjectId = grp.projectId;
+      this.targetProjectName = grp.projectName;
+      this.targetProjectRootPath = grp.rootPath;
+      this.targetProjectIsGit = grp.isGitProject();
+      this.sessionIsolation = grp.rootPath.length > 0 ? 'directory' : 'managed_directory';
+    } else {
+      this.targetProjectId = '';
+      this.targetProjectName = '独立会话（无项目）';
+      this.targetProjectRootPath = '';
+      this.targetProjectIsGit = false;
+      this.sessionIsolation = 'managed_directory';
+    }
+  }
+
+  /**
+   * 打开「新建独立会话」弹窗（将创建全新 Workspace + 首标签，不复用原会话）
+   */
+  private openNewSessionModal(grp: ProjectWorkspaceGroup | null): void {
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    this.targetWorkspace = null;
+    this.newSessionTitle = '';
+    this.initialPromptText = '';
+    if (grp) {
+      this.selectTargetProjectForNewSession(grp);
+    } else if (this.projectGroups.length > 0) {
+      this.selectTargetProjectForNewSession(this.projectGroups[0]);
+    } else {
+      this.selectTargetProjectForNewSession(null);
+    }
+    this.ensureProvidersLoaded();
+    this.openHomeSheet('new_session');
+  }
+
+  /**
+   * 打开「在原会话中新建标签」弹窗（在指定 Workspace 中追加一个新 Agent Tab）
+   */
+  private openNewTabModal(ws: WorkspaceSummary): void {
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    this.targetWorkspace = ws;
+    this.newTabTitle = '';
+    this.initialPromptText = '';
+    this.ensureProvidersLoaded();
+    this.openHomeSheet('new_tab');
+  }
+
+  private submitCreateSession(): void {
+    if (this.isSubmittingCreate) {
+      return;
+    }
+    const providerId = this.selectedProvider.length > 0 ? this.selectedProvider : 'claude';
+    this.isSubmittingCreate = true;
+    this.client.createWorkspaceSession(
+      this.targetProjectId,
+      this.targetProjectRootPath,
+      this.sessionIsolation,
+      this.newSessionTitle,
+      providerId,
+      this.selectedModel,
+      this.selectedMode,
+      this.initialPromptText
+    )
+      .then((res: CreateSessionResult) => {
+        this.isSubmittingCreate = false;
+        this.closeHomeSheet();
+        if (this.targetProjectId.length > 0 && this.expandedProjectIds.indexOf(this.targetProjectId) < 0) {
+          const next = this.expandedProjectIds.slice();
+          next.push(this.targetProjectId);
+          this.expandedProjectIds = next;
+        }
+        if (res.agentId.length > 0) {
+          this.showToast('新会话已创建');
+          this.openChatById(res.agentId, res.workspaceName);
+        } else {
+          this.showToast('新会话已创建');
+          this.triggerRefresh();
+        }
+      })
+      .catch((err: Error) => {
+        this.isSubmittingCreate = false;
+        this.showToast(`新建会话失败：${err.message}`);
+      });
+  }
+
+  private submitCreateTab(): void {
+    const ws = this.targetWorkspace;
+    if (!ws || this.isSubmittingCreate) {
+      return;
+    }
+    const providerId = this.selectedProvider.length > 0 ? this.selectedProvider : 'claude';
+    this.isSubmittingCreate = true;
+    this.client.createAgentInWorkspace(
+      ws,
+      providerId,
+      this.selectedModel,
+      this.selectedMode,
+      this.initialPromptText,
+      this.newTabTitle
+    )
+      .then((agentId: string) => {
+        this.isSubmittingCreate = false;
+        this.closeHomeSheet();
+        if (agentId.length > 0) {
+          this.showToast(`已在「${ws.getDisplayName()}」新建标签`);
+          this.openChatById(agentId, this.newTabTitle.trim().length > 0 ? this.newTabTitle.trim() : ws.getDisplayName());
+        } else {
+          this.showToast('标签已创建');
+          this.triggerRefresh();
+        }
+      })
+      .catch((err: Error) => {
+        this.isSubmittingCreate = false;
+        this.showToast(`新建标签失败：${err.message}`);
+      });
+  }
+
+  private getAttentionAgents(): Array<AgentSummary> {
+    const q = this.searchQuery.trim().toLowerCase();
+    const out: Array<AgentSummary> = [];
+    for (let i = 0; i < this.agents.length; i++) {
+      const ag = this.agents[i];
+      const needsAction =
+        ag.pendingPermissions.length > 0 ||
+        ag.status === 'error' ||
+        (ag.requiresAttention && ag.status !== 'closed');
+      if (!needsAction) {
+        continue;
+      }
+      if (q.length > 0 && !this.matchesAgentQuery(ag, q)) {
+        continue;
+      }
+      out.push(ag);
+    }
+    return out;
+  }
+
+  private getRunningAgents(): Array<AgentSummary> {
+    const q = this.searchQuery.trim().toLowerCase();
+    const out: Array<AgentSummary> = [];
+    for (let i = 0; i < this.agents.length; i++) {
+      const ag = this.agents[i];
+      if (ag.status !== 'running') {
+        continue;
+      }
+      if (q.length > 0 && !this.matchesAgentQuery(ag, q)) {
+        continue;
+      }
+      out.push(ag);
+    }
+    return out;
+  }
+
+  private getRecentAgents(): Array<AgentSummary> {
+    const q = this.searchQuery.trim().toLowerCase();
+    const pinned: Array<AgentSummary> = [];
+    const rest: Array<AgentSummary> = [];
+    for (let i = 0; i < this.agents.length; i++) {
+      const ag = this.agents[i];
+      if (!this.showClosedAgents && ag.status === 'closed' && !this.isAgentPinned(ag.id)) {
+        continue;
+      }
+      if (q.length > 0 && !this.matchesAgentQuery(ag, q)) {
+        continue;
+      }
+      if (this.isAgentPinned(ag.id)) {
+        pinned.push(ag);
+      } else {
+        rest.push(ag);
+      }
+    }
+    const out: Array<AgentSummary> = [];
+    for (let i = 0; i < pinned.length; i++) {
+      out.push(pinned[i]);
+    }
+    for (let i = 0; i < rest.length; i++) {
+      out.push(rest[i]);
+    }
+    return out;
+  }
+
+  private getPinnedWorkspaces(): Array<WorkspaceSummary> {
+    const q = this.searchQuery.trim().toLowerCase();
+    const out: Array<WorkspaceSummary> = [];
+    for (let i = 0; i < this.workspaces.length; i++) {
+      const ws = this.workspaces[i];
+      if (!ws.isPinned()) {
+        continue;
+      }
+      if (q.length > 0 && !this.matchesWorkspaceQuery(ws, q)) {
+        continue;
+      }
+      out.push(ws);
+    }
+    return out;
+  }
+
+  private getPinnedAgents(): Array<AgentSummary> {
+    const q = this.searchQuery.trim().toLowerCase();
+    const out: Array<AgentSummary> = [];
+    for (let i = 0; i < this.agents.length; i++) {
+      const ag = this.agents[i];
+      if (!this.isAgentPinned(ag.id)) {
+        continue;
+      }
+      if (q.length > 0 && !this.matchesAgentQuery(ag, q)) {
+        continue;
+      }
+      out.push(ag);
+    }
+    return out;
+  }
+
+  private getPinnedTotalCount(): number {
+    let wsCount = 0;
+    for (let i = 0; i < this.workspaces.length; i++) {
+      if (this.workspaces[i].isPinned()) {
+        wsCount += 1;
+      }
+    }
+    let agCount = 0;
+    for (let i = 0; i < this.agents.length; i++) {
+      if (this.isAgentPinned(this.agents[i].id)) {
+        agCount += 1;
+      }
+    }
+    return wsCount + agCount;
+  }
+
+  private isProjectExpanded(projectId: string): boolean {
+    if (this.searchQuery.trim().length > 0) {
+      return true;
+    }
+    return this.expandedProjectIds.indexOf(projectId) >= 0;
+  }
+
+  private toggleProjectExpanded(projectId: string): void {
+    const idx = this.expandedProjectIds.indexOf(projectId);
+    const next: Array<string> = [];
+    for (let i = 0; i < this.expandedProjectIds.length; i++) {
+      if (i !== idx) {
+        next.push(this.expandedProjectIds[i]);
+      }
+    }
+    if (idx < 0) {
+      next.push(projectId);
+    }
+    this.expandedProjectIds = next;
+  }
+
+  private getFilteredProjectGroups(): Array<ProjectWorkspaceGroup> {
+    const q = this.searchQuery.trim().toLowerCase();
+    if (q.length === 0) {
+      return this.projectGroups;
+    }
+    const out: Array<ProjectWorkspaceGroup> = [];
+    for (let i = 0; i < this.projectGroups.length; i++) {
+      const grp = this.projectGroups[i];
+      const nameMatch = grp.projectName.toLowerCase().indexOf(q) >= 0 || grp.rootPath.toLowerCase().indexOf(q) >= 0;
+      if (nameMatch) {
+        out.push(grp);
+        continue;
+      }
+      const matchedWs: Array<WorkspaceSummary> = [];
+      for (let j = 0; j < grp.workspaces.length; j++) {
+        if (this.matchesWorkspaceQuery(grp.workspaces[j], q)) {
+          matchedWs.push(grp.workspaces[j]);
+        }
+      }
+      if (matchedWs.length > 0) {
+        const filtered = new ProjectWorkspaceGroup(grp.projectId, grp.projectName, grp.rootPath, grp.projectKind);
+        filtered.workspaces = matchedWs;
+        filtered.runningCount = grp.runningCount;
+        filtered.pendingPermissionCount = grp.pendingPermissionCount;
+        filtered.latestActivityTs = grp.latestActivityTs;
+        out.push(filtered);
+      }
+    }
+    return out;
+  }
+
+  private getWorkspaceStatusDotColor(ws: WorkspaceSummary): string {
+    if (ws.pendingPermissionCount > 0) {
+      return PaseoColors.WARNING;
+    }
+    if (ws.runningCount > 0) {
+      return PaseoColors.ACCENT;
+    }
+    if (ws.status === 'failed') {
+      return PaseoColors.DANGER;
+    }
+    if (ws.status === 'needs_input' || ws.status === 'attention') {
+      return PaseoColors.WARNING;
+    }
+    return PaseoColors.SUCCESS;
+  }
+
+  private matchesAgentQuery(ag: AgentSummary, q: string): boolean {
+    const hay = `${ag.getDisplayTitle()} ${ag.projectName} ${ag.cwd} ${ag.provider} ${ag.model}`.toLowerCase();
+    return hay.indexOf(q) >= 0;
+  }
+
+  private matchesWorkspaceQuery(ws: WorkspaceSummary, q: string): boolean {
+    const hay = `${ws.getDisplayName()} ${ws.projectDisplayName} ${ws.branch} ${ws.workspaceDirectory} ${ws.primaryAgentTitle}`.toLowerCase();
+    return hay.indexOf(q) >= 0;
   }
 
   private getGridColumns(): number {
@@ -182,25 +1002,62 @@ struct Index {
 
   private getHorizontalPadding(): number {
     if (this.breakpoint === 'lg') {
-      return 32;
+      return 28;
     }
     if (this.breakpoint === 'md') {
-      return 24;
+      return 20;
     }
     return 16;
   }
 
+  private getConnectionDotColor(): string {
+    if (this.connStatus === 'connected') {
+      return PaseoColors.SUCCESS;
+    }
+    if (this.connStatus === 'connecting' || this.connStatus === 'handshaking') {
+      return PaseoColors.WARNING;
+    }
+    return PaseoColors.DANGER;
+  }
+
+  private getConnectionStatusText(): string {
+    if (this.connStatus === 'connected') {
+      const chan = this.activeChannel === 'relay' ? '中继在线' : '局域网在线';
+      return this.serverVersion.length > 0
+        ? `${chan} · v${this.serverVersion}`
+        : `${chan} · ${this.endpointLabel}`;
+    }
+    if (this.connStatus === 'handshaking') {
+      return this.activeChannel === 'relay' ? '中继握手中...' : '局域网认证中...';
+    }
+    if (this.connStatus === 'connecting') {
+      return this.activeChannel === 'relay' ? '连接中继中...' : '连接局域网中...';
+    }
+    return '未连接 · 点击重试';
+  }
+
   private showToast(msg: string): void {
     try {
-      this.getUIContext().getPromptAction().showToast({ message: msg, duration: 2000 });
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'showToast failed');
+      this.getUIContext().getPromptAction().showToast({ message: msg, duration: 1800 });
+    } catch (_e) {
+      // ignore
     }
   }
 
   @Builder
-  pageMap(name: string, param: Object) {
-    if (name === 'PaseoWebPage') {
+  private pageMap(name: string, param: Object) {
+    if (name === 'NativeChatPage') {
+      NativeChatPage({
+        navParam: param as NativeChatNavParam,
+        pathStack: this.pathStack,
+        onOpenWebFallback: (agentId: string) => {
+          this.openWebFallback(agentId);
+        },
+        onPinnedAgentsChanged: () => {
+          this.reloadPinnedAgents();
+        }
+      })
+    } else if (name === 'PaseoWebPage') {
       PaseoWebPage({
         host: param as HostConfig,
         pathStack: this.pathStack
@@ -209,187 +1066,2211 @@ struct Index {
   }
 
   @Builder
-  addHostSheetBuilder() {
-    Column({ space: 16 }) {
-      Text('添加 Paseo 主机')
-        .fontSize(20)
-        .fontWeight(FontWeight.Bold)
-        .fontColor('#F8FAFC')
+  private providerModelModePickerSection() {
+    Column({ space: 12 }) {
+      // 1. Agent 供应商
+      Column({ space: 8 }) {
+        Text('Agent 供应商')
+          .fontSize(PaseoType.CAPTION)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PaseoColors.TEXT_MUTED)
+          .width('100%')
+
+        Scroll() {
+          Row({ space: 8 }) {
+            ForEach(this.providers, (p: ProviderSnapshotItem) => {
+              Row({ space: 6 }) {
+                Text(p.label)
+                  .fontSize(13)
+                  .fontWeight(this.selectedProvider === p.provider ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.selectedProvider === p.provider ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+              }
+              .height(36)
+              .padding({ left: 14, right: 14 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(this.selectedProvider === p.provider ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: this.selectedProvider === p.provider ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
+              })
+              .onClick(() => {
+                this.selectedProvider = p.provider;
+                this.pickDefaultModelAndModeFor(p);
+              })
+            }, (p: ProviderSnapshotItem) => p.provider)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
         .width('100%')
+      }
+      .width('100%')
 
-      TextInput({ placeholder: '名称（如：家里 MacBook / 办公服务器）', text: this.draftName })
-        .placeholderColor('#64748B')
-        .fontColor('#F8FAFC')
-        .backgroundColor('#1E293B')
-        .borderRadius(10)
-        .height(44)
-        .onChange((v: string) => {
-          this.draftName = v;
-        })
+      // 2. 模型
+      if (this.getSelectedProviderObj() && this.getSelectedProviderObj()!.models.length > 0) {
+        Column({ space: 8 }) {
+          Text('模型')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
 
-      TextInput({ placeholder: '地址（如：http://192.168.1.10:6767 或 https://app.paseo.sh）', text: this.draftUrl })
-        .placeholderColor('#64748B')
-        .fontColor('#F8FAFC')
-        .backgroundColor('#1E293B')
-        .borderRadius(10)
-        .height(44)
-        .onChange((v: string) => {
-          this.draftUrl = v;
-        })
-
-      Row() {
-        Text('允许局域网 HTTP / 混合内容')
-          .fontSize(14)
-          .fontColor('#CBD5E1')
-        Blank()
-        Toggle({ type: ToggleType.Switch, isOn: this.draftAllowMixed })
-          .onChange((isOn: boolean) => {
-            this.draftAllowMixed = isOn;
-          })
-      }.width('100%')
-
-      Row() {
-        Text('信任自签名 HTTPS 证书')
-          .fontSize(14)
-          .fontColor('#CBD5E1')
-        Blank()
-        Toggle({ type: ToggleType.Switch, isOn: this.draftIgnoreSsl })
-          .onChange((isOn: boolean) => {
-            this.draftIgnoreSsl = isOn;
-          })
-      }.width('100%')
-
-      Row() {
-        Text('原生安全区留白（防状态栏遮挡）')
-          .fontSize(14)
-          .fontColor('#CBD5E1')
-        Blank()
-        Toggle({ type: ToggleType.Switch, isOn: this.draftNativeSpacer })
-          .onChange((isOn: boolean) => {
-            this.draftNativeSpacer = isOn;
-          })
-      }.width('100%')
-
-      Button('保存主机')
+          Scroll() {
+            Row({ space: 8 }) {
+              ForEach(this.getSelectedProviderObj()!.models, (m: ProviderModelInfo) => {
+                Row() {
+                  Text(m.label)
+                    .fontSize(12)
+                    .fontWeight(this.selectedModel === m.id ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.selectedModel === m.id ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SECONDARY)
+                }
+                .height(34)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(this.selectedModel === m.id ? PaseoColors.TEAL_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.selectedModel === m.id ? PaseoColors.TEAL : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.selectedModel = m.id;
+                })
+              }, (m: ProviderModelInfo) => `${this.selectedProvider}_${m.id}`)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+        }
         .width('100%')
-        .height(44)
-        .fontSize(16)
-        .fontWeight(FontWeight.Medium)
-        .backgroundColor('#2563EB')
-        .onClick(() => {
-          this.addHostFromForm();
-        })
+      }
+
+      // 3. 权限模式
+      if (this.getSelectedProviderObj() && this.getSelectedProviderObj()!.modes.length > 0) {
+        Column({ space: 8 }) {
+          Text('权限模式')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Scroll() {
+            Row({ space: 8 }) {
+              ForEach(this.getSelectedProviderObj()!.modes, (md: AgentModeItem) => {
+                Row() {
+                  Text(md.getFriendlyLabel())
+                    .fontSize(12)
+                    .fontWeight(this.selectedMode === md.id ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.selectedMode === md.id ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
+                }
+                .height(34)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(this.selectedMode === md.id ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.selectedMode === md.id ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.selectedMode = md.id;
+                })
+              }, (md: AgentModeItem) => `${this.selectedProvider}_${md.id}`)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+        }
+        .width('100%')
+      }
     }
     .width('100%')
-    .padding({ left: 20, right: 20, top: 20, bottom: this.safeBottom + 24 })
-    .backgroundColor('#0F172A')
   }
 
-  build() {
-    Navigation(this.pathStack) {
-      Column() {
-        // 顶部标题栏
+  @Builder
+  private agentCard(item: AgentSummary) {
+    Column({ space: 10 }) {
+      Row({ space: 10 }) {
+        Row()
+          .width(8)
+          .height(8)
+          .borderRadius(4)
+          .backgroundColor(
+            item.pendingPermissions.length > 0
+              ? PaseoColors.WARNING
+              : (item.status === 'running'
+                ? PaseoColors.ACCENT
+                : (item.status === 'error'
+                  ? PaseoColors.DANGER
+                  : (item.status === 'closed' ? PaseoColors.NEUTRAL_DOT : PaseoColors.SUCCESS)))
+          )
+
+        Text(item.getDisplayTitle())
+          .fontSize(PaseoType.BODY)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PaseoColors.TEXT_PRIMARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        if (item.pendingPermissions.length > 0) {
+          Text(`待审批 ${item.pendingPermissions.length}`)
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+            .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        } else if (item.status === 'running') {
+          Text('运行中')
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.ACCENT_TEXT)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        } else if (item.status === 'error') {
+          Text('出错')
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.DANGER_TEXT)
+            .backgroundColor(PaseoColors.DANGER_BG)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        }
+
         Row() {
-          Column({ space: 4 }) {
-            Text('Paseo')
-              .fontSize(26)
+          SymbolGlyph($r('sys.symbol.more'))
+            .fontSize(16)
+            .fontColor([PaseoColors.TEXT_MUTED])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.SM)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.openAgentActions(item);
+        })
+      }
+      .width('100%')
+
+      Row({ space: 8 }) {
+        Text(item.projectName.length > 0 ? item.projectName : item.getShortPath())
+          .fontSize(PaseoType.CAPTION)
+          .fontColor(PaseoColors.TEXT_MUTED)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        if (item.provider.length > 0) {
+          Text(item.provider)
+            .fontSize(PaseoType.MICRO)
+            .fontColor(PaseoColors.TEXT_SECONDARY)
+            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+        }
+
+        Text(formatRelativeTime(item.updatedAt))
+          .fontSize(PaseoType.MICRO)
+          .fontColor(PaseoColors.TEXT_SUBTLE)
+      }
+      .width('100%')
+
+      if (item.lastError.length > 0) {
+        Text(item.lastError)
+          .fontSize(PaseoType.CAPTION)
+          .fontColor(PaseoColors.DANGER_TEXT)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PaseoRadius.LG)
+    .backgroundColor(item.pendingPermissions.length > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+    .border({
+      width: 1,
+      color: item.pendingPermissions.length > 0
+        ? PaseoColors.WARNING_BORDER
+        : (this.isAgentPinned(item.id) ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE)
+    })
+    .onClick(() => {
+      this.openChatById(item.id, item.getDisplayTitle());
+    })
+  }
+
+  @Builder
+  private projectGroupSection(grp: ProjectWorkspaceGroup) {
+    Column({ space: 0 }) {
+      // 项目折叠头部：彩色字母徽章 + 项目名 + 状态胶囊 + 新建独立会话按钮 + 展开箭头
+      Row({ space: 10 }) {
+        Row() {
+          Text(grp.badgeLetter)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+        }
+        .width(32)
+        .height(32)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(9)
+        .backgroundColor(grp.badgeColor)
+
+        Column({ space: 2 }) {
+          Text(grp.projectName)
+            .fontSize(PaseoType.BODY)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(`${grp.workspaces.length} 个会话`)
+            .fontSize(PaseoType.MICRO)
+            .fontColor(PaseoColors.TEXT_SUBTLE)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        if (grp.pendingPermissionCount > 0) {
+          Text(`待审批 ${grp.pendingPermissionCount}`)
+            .fontSize(10)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+            .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        } else if (grp.runningCount > 0) {
+          Row({ space: 4 }) {
+            Row()
+              .width(6)
+              .height(6)
+              .borderRadius(3)
+              .backgroundColor(PaseoColors.SUCCESS)
+            Text(`${grp.runningCount} 运行`)
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.SUCCESS_TEXT)
+          }
+          .backgroundColor(PaseoColors.SUCCESS_BG)
+          .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+          .borderRadius(6)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        }
+
+        // 在该项目下直接新建独立会话（紧凑图标按钮，释放项目标题空间）
+        Row() {
+          SymbolGlyph($r('sys.symbol.plus'))
+            .fontSize(15)
+            .fontColor([PaseoColors.ACCENT_TEXT])
+        }
+        .width(32)
+        .height(32)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.SM)
+        .backgroundColor(PaseoColors.ACCENT_SOFT)
+        .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+        .onClick(() => {
+          this.openNewSessionModal(grp);
+        })
+
+        Row() {
+          SymbolGlyph(this.isProjectExpanded(grp.projectId) ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_MUTED])
+        }
+        .width(28)
+        .height(32)
+        .justifyContent(FlexAlign.Center)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+      .onClick(() => {
+        this.toggleProjectExpanded(grp.projectId);
+      })
+
+      // 展开后展示该项目内的全部独立会话（Workspaces），每条会话支持进入 & 新建标签
+      if (this.isProjectExpanded(grp.projectId)) {
+        Divider()
+          .color(PaseoColors.BORDER_SUBTLE)
+          .strokeWidth(1)
+          .margin({ left: 14, right: 14 })
+
+        Column({ space: 4 }) {
+          if (grp.workspaces.length === 0) {
+            Row({ space: 8 }) {
+              Text('该项目暂无会话，点击下方创建首个独立会话')
+                .fontSize(PaseoType.CAPTION)
+                .fontColor(PaseoColors.TEXT_SUBTLE)
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 12, bottom: 10 })
+          } else {
+            ForEach(grp.workspaces, (ws: WorkspaceSummary) => {
+              Row({ space: 10 }) {
+                Row()
+                  .width(8)
+                  .height(8)
+                  .borderRadius(4)
+                  .backgroundColor(this.getWorkspaceStatusDotColor(ws))
+
+                Column({ space: 3 }) {
+                  Row({ space: 5 }) {
+                    if (ws.isPinned()) {
+                      SymbolGlyph($r('sys.symbol.pin_fill'))
+                        .fontSize(11)
+                        .fontColor([PaseoColors.WARNING])
+                    }
+                    Text(ws.getDisplayName())
+                      .fontSize(PaseoType.BODY_SM)
+                      .fontWeight(ws.runningCount > 0 || ws.pendingPermissionCount > 0 ? FontWeight.Medium : FontWeight.Normal)
+                      .fontColor(PaseoColors.TEXT_PRIMARY)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                  }
+                  .width('100%')
+
+                  Row({ space: 6 }) {
+                    if (ws.branch.length > 0) {
+                      Text(ws.branch)
+                        .fontSize(10)
+                        .fontColor(PaseoColors.TEAL_TEXT)
+                        .backgroundColor(PaseoColors.TEAL_BG)
+                        .borderRadius(4)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .maxLines(1)
+                        .constraintSize({ maxWidth: 110 })
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+
+                    Row({ space: 3 }) {
+                      SymbolGlyph($r('sys.symbol.rectangle_stack'))
+                        .fontSize(10)
+                        .fontColor([PaseoColors.TEXT_MUTED])
+                      Text(`${Math.max(1, ws.agentCount)}`)
+                        .fontSize(10)
+                        .fontColor(PaseoColors.TEXT_MUTED)
+                    }
+
+                    Text(formatShortDate(ws.activityAt))
+                      .fontSize(10)
+                      .fontColor(PaseoColors.TEXT_SUBTLE)
+                  }
+                  .width('100%')
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                // 统一收纳更多操作（重命名会话 / 新建标签 / 置顶），为手机端标题释放更多可读宽度
+                Row() {
+                  SymbolGlyph($r('sys.symbol.more'))
+                    .fontSize(16)
+                    .fontColor([PaseoColors.TEXT_MUTED])
+                }
+                .width(36)
+                .height(36)
+                .justifyContent(FlexAlign.Center)
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                .onClick(() => {
+                  this.openWorkspaceActions(ws);
+                })
+              }
+              .width('100%')
+              .padding({ left: 12, right: 8, top: 9, bottom: 9 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(ws.pendingPermissionCount > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD_SUBTLE)
+              .border({
+                width: 1,
+                color: ws.pendingPermissionCount > 0 ? PaseoColors.WARNING_BORDER : 'transparent'
+              })
+              .onClick(() => {
+                this.openWorkspacePrimary(ws);
+              })
+            }, (ws: WorkspaceSummary) => `${ws.id}_${ws.name}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.agentCount}_${ws.activityAt}`)
+          }
+
+          // 底部明确的新建独立会话入口
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.plus_square_fill'))
+              .fontSize(14)
+              .fontColor([PaseoColors.ACCENT])
+            Text(`在「${grp.projectName}」中新建会话`)
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+          }
+          .width('100%')
+          .height(38)
+          .padding({ left: 14, right: 14 })
+          .borderRadius(PaseoRadius.MD)
+          .onClick(() => {
+            this.openNewSessionModal(grp);
+          })
+        }
+        .width('100%')
+        .padding({ left: 8, right: 8, top: 6, bottom: 8 })
+      }
+    }
+    .width('100%')
+    .borderRadius(PaseoRadius.LG)
+    .backgroundColor(PaseoColors.BG_CARD)
+    .border({
+      width: 1,
+      color: this.isProjectExpanded(grp.projectId) ? PaseoColors.BORDER_DEFAULT : PaseoColors.BORDER_SUBTLE
+    })
+  }
+
+  @Builder
+  private workspaceCard(ws: WorkspaceSummary) {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Row()
+          .width(8)
+          .height(8)
+          .borderRadius(4)
+          .backgroundColor(this.getWorkspaceStatusDotColor(ws))
+
+        if (ws.isPinned()) {
+          Text('置顶')
+            .fontSize(10)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.WARNING_TEXT)
+            .backgroundColor(PaseoColors.WARNING_BG)
+            .border({ width: 1, color: PaseoColors.WARNING_BORDER })
+            .borderRadius(5)
+            .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+        }
+
+        Text(ws.getDisplayName())
+          .fontSize(PaseoType.BODY)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PaseoColors.TEXT_PRIMARY)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        if (ws.pendingPermissionCount > 0) {
+          Text(`待审批 ${ws.pendingPermissionCount}`)
+            .fontSize(10)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+            .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        } else if (ws.runningCount > 0) {
+          Text(`${ws.runningCount} 运行中`)
+            .fontSize(10)
+            .fontColor(PaseoColors.ACCENT_TEXT)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        }
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.more'))
+            .fontSize(16)
+            .fontColor([PaseoColors.TEXT_MUTED])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.SM)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.openWorkspaceActions(ws);
+        })
+      }
+      .width('100%')
+
+      Row({ space: 6 }) {
+        Text(ws.projectDisplayName.length > 0 ? ws.projectDisplayName : ws.workspaceDirectory)
+          .fontSize(PaseoType.CAPTION)
+          .fontColor(PaseoColors.TEXT_MUTED)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        if (ws.branch.length > 0) {
+          Text(ws.branch)
+            .fontSize(10)
+            .fontColor(PaseoColors.TEAL_TEXT)
+            .backgroundColor(PaseoColors.TEAL_BG)
+            .borderRadius(5)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .maxLines(1)
+        }
+
+        Text(formatRelativeTime(ws.activityAt))
+          .fontSize(PaseoType.MICRO)
+          .fontColor(PaseoColors.TEXT_SUBTLE)
+      }
+      .width('100%')
+
+      Row({ space: 8 }) {
+        Row({ space: 5 }) {
+          SymbolGlyph($r('sys.symbol.rectangle_stack'))
+            .fontSize(12)
+            .fontColor([PaseoColors.TEXT_SUBTLE])
+          Text(
+            ws.primaryAgentTitle.length > 0
+              ? (ws.agentCount > 1 ? `${ws.primaryAgentTitle}（共 ${ws.agentCount} 个标签）` : ws.primaryAgentTitle)
+              : '暂无活跃标签'
+          )
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_SECONDARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .layoutWeight(1)
+
+        Row({ space: 4 }) {
+          SymbolGlyph($r('sys.symbol.plus_square_on_square'))
+            .fontSize(12)
+            .fontColor([PaseoColors.TEXT_PRIMARY])
+          Text('新标签')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+        }
+        .height(30)
+        .padding({ left: 9, right: 9 })
+        .borderRadius(PaseoRadius.SM)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+        .onClick(() => {
+          this.openNewTabModal(ws);
+        })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PaseoRadius.LG)
+    .backgroundColor(ws.pendingPermissionCount > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+    .border({
+      width: 1,
+      color: ws.pendingPermissionCount > 0
+        ? PaseoColors.WARNING_BORDER
+        : (ws.isPinned() ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE)
+    })
+    .onClick(() => {
+      this.openWorkspacePrimary(ws);
+    })
+  }
+
+  @Builder
+  private hostManageSheetBuilder() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Row() {
+          Column({ space: 2 }) {
+            Text('设置与主机连接')
+              .fontSize(PaseoType.TITLE_MD)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#F8FAFC')
-            Text('HarmonyOS NEXT 原生混合壳')
-              .fontSize(12)
-              .fontColor('#94A3B8')
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('显示偏好、通知提醒与 Daemon 节点管理')
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.TEXT_MUTED)
           }
           .alignItems(HorizontalAlign.Start)
 
           Blank()
 
-          Button('扫码连接')
-            .height(36)
-            .fontSize(13)
-            .backgroundColor('#1E293B')
-            .fontColor('#E2E8F0')
-            .border({ width: 1, color: '#334155' })
-            .margin({ right: 8 })
-            .onClick(() => {
-              this.quickScanToConnect();
-            })
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeHomeSheet();
+          })
+        }
+        .width('100%')
 
-          Button('+ 添加')
-            .height(36)
-            .fontSize(13)
-            .backgroundColor('#2563EB')
-            .fontColor('#FFFFFF')
-            .onClick(() => {
-              this.resetDraft();
-              this.showAddSheet = true;
+        // 快捷操作行：扫码配对 & Web 完整版（折叠收纳不常用入口，解放首页顶栏空间）
+        Row({ space: 10 }) {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.qrcode'))
+              .fontSize(16)
+              .fontColor([PaseoColors.TEAL_TEXT])
+            Text('扫码配对主机')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+          }
+          .layoutWeight(1)
+          .height(42)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+          .onClick(() => {
+            this.closeHomeSheet();
+            this.scanPairingQR();
+          })
+
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.discover'))
+              .fontSize(16)
+              .fontColor([PaseoColors.ACCENT_TEXT])
+            Text('打开 Web 版')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+          }
+          .layoutWeight(1)
+          .height(42)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.ACCENT_SOFT)
+          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+          .onClick(() => {
+            this.closeHomeSheet();
+            this.openWebFallback();
+          })
+        }
+        .width('100%')
+
+        // 详细程度：始终展开推理过程开关（与 Paseo 桌面端设置保持一致）
+        Column({ space: 8 }) {
+          Text('详细程度')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Row({ space: 12 }) {
+            Column({ space: 3 }) {
+              Text('始终展开推理过程')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+              Text('默认情况下完全展开 AI 的思考和推理过程')
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_MUTED)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Toggle({ type: ToggleType.Switch, isOn: this.alwaysExpandReasoning })
+              .selectedColor(PaseoColors.SUCCESS)
+              .onChange((isOn: boolean) => {
+                if (this.abilityContext) {
+                  NativeProfileStore.saveAlwaysExpandReasoning(this.abilityContext, isOn);
+                } else {
+                  AppStorage.setOrCreate<boolean>(APP_STORAGE_ALWAYS_EXPAND_REASONING, isOn);
+                }
+              })
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+        }
+        .width('100%')
+
+        Row({ space: 10 }) {
+          Column({ space: 3 }) {
+            Text('系统通知权限')
+              .fontSize(PaseoType.BODY_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('任务完成与审批授权提醒，点击通知直达对应会话')
+              .fontSize(PaseoType.MICRO)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          if (this.notificationEnabled) {
+            Row({ space: 6 }) {
+              Text('已开启')
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.SUCCESS_TEXT)
+                .backgroundColor(PaseoColors.SUCCESS_BG)
+                .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+                .borderRadius(6)
+                .padding({ left: 7, right: 7, top: 4, bottom: 4 })
+
+              Button('测直达')
+                .height(30)
+                .fontSize(11)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+                .backgroundColor(PaseoColors.ACCENT_SOFT)
+                .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+                .borderRadius(PaseoRadius.SM)
+                .padding({ left: 8, right: 8 })
+                .onClick(() => {
+                  this.sendTestDeepLinkNotification();
+                })
+            }
+          } else {
+            Button('去授权')
+              .height(32)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+              .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+              .borderRadius(PaseoRadius.SM)
+              .onClick(() => {
+                this.requestNotificationAuth();
+              })
+          }
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.BG_CARD)
+        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+
+        Row() {
+          Column({ space: 3 }) {
+            Text('后台长连接保活')
+              .fontSize(PaseoType.BODY_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('切后台持续接收审批提醒和任务完成通知')
+              .fontSize(PaseoType.MICRO)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.keepAliveEnabled })
+            .selectedColor(PaseoColors.SUCCESS)
+            .onChange((isOn: boolean) => {
+              if (this.abilityContext) {
+                BackgroundKeepAliveService.setEnabled(this.abilityContext, isOn);
+              }
             })
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: this.safeTop + 16, bottom: 16 })
+        .padding(14)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.BG_CARD)
+        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
 
-        // 主机卡片列表（按 sm/md/lg 断点自适应 1/2/3 列栅格）
-        List({ space: 12 }) {
-          ForEach(this.hosts, (item: HostConfig) => {
-            ListItem() {
-              Row() {
-                Column({ space: 6 }) {
-                  Text(item.name)
-                    .fontSize(16)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor('#F8FAFC')
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(this.getHostSubtitle(item))
+        Column({ space: 8 }) {
+          Text('已配置主机')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          ForEach(this.profiles, (item: NativeHostProfile) => {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text(item.name)
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                Text(
+                  item.lanEndpoint.length > 0 && item.relayEndpoint.length > 0
+                    ? `LAN ${item.lanEndpoint} · 中继 ${item.relayEndpoint}`
+                    : (item.lanEndpoint.length > 0 ? `LAN ${item.lanEndpoint}` : `中继 ${item.relayEndpoint}`)
+                )
+                  .fontSize(PaseoType.MICRO)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              if (item.id === this.activeProfileId) {
+                Text('当前连接')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.SUCCESS_TEXT)
+                  .backgroundColor(PaseoColors.SUCCESS_BG)
+                  .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+                  .borderRadius(6)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              } else {
+                Button('切换')
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor(PaseoColors.ACCENT_BG)
+                  .borderRadius(PaseoRadius.SM)
+                  .onClick(() => {
+                    this.selectProfile(item);
+                  })
+              }
+
+              if (item.id !== 'builtin-default') {
+                Row() {
+                  SymbolGlyph($r('sys.symbol.trash'))
+                    .fontSize(15)
+                    .fontColor([PaseoColors.DANGER_TEXT])
+                }
+                .width(34)
+                .height(34)
+                .justifyContent(FlexAlign.Center)
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(PaseoColors.DANGER_BG)
+                .onClick(() => {
+                  this.deleteProfile(item.id);
+                })
+              }
+            }
+            .width('100%')
+            .padding(12)
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({
+              width: 1,
+              color: item.id === this.activeProfileId ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE
+            })
+          }, (item: NativeHostProfile) => item.id)
+        }
+        .width('100%')
+
+        Column({ space: 8 }) {
+          Text('导入配对链接（#offer / relay:// / tcp://）')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '粘贴 #offer=... 或 relay:// 或 IP:6767', text: this.pairInputText })
+              .layoutWeight(1)
+              .height(42)
+              .fontSize(13)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(PaseoColors.BG_INPUT)
+              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+              .borderRadius(PaseoRadius.MD)
+              .onChange((val: string) => {
+                this.pairInputText = val;
+              })
+
+            Button('导入')
+              .height(42)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+              .backgroundColor(PaseoColors.ACCENT_BG)
+              .borderRadius(PaseoRadius.MD)
+              .onClick(() => {
+                if (this.applyPairingText(this.pairInputText)) {
+                  this.pairInputText = '';
+                }
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+
+        if (!this.showManualAddForm) {
+          Button('+ 手动添加局域网主机')
+            .width('100%')
+            .height(42)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+            .borderRadius(PaseoRadius.MD)
+            .onClick(() => {
+              this.showManualAddForm = true;
+            })
+        } else {
+          Column({ space: 10 }) {
+            TextInput({ placeholder: '主机名称（如：工作站）', text: this.draftName })
+              .height(42)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(PaseoColors.BG_INPUT)
+              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+              .borderRadius(PaseoRadius.MD)
+              .onChange((v: string) => {
+                this.draftName = v;
+              })
+            TextInput({ placeholder: 'IP:端口（如：192.168.3.14:6767）', text: this.draftLanEndpoint })
+              .height(42)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(PaseoColors.BG_INPUT)
+              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+              .borderRadius(PaseoRadius.MD)
+              .onChange((v: string) => {
+                this.draftLanEndpoint = v;
+              })
+            TextInput({ placeholder: 'Daemon 密码（无则留空）', text: this.draftPassword })
+              .height(42)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(PaseoColors.BG_INPUT)
+              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+              .borderRadius(PaseoRadius.MD)
+              .onChange((v: string) => {
+                this.draftPassword = v;
+              })
+            Row({ space: 10 }) {
+              Button('取消')
+                .layoutWeight(1)
+                .height(42)
+                .fontColor(PaseoColors.TEXT_SECONDARY)
+                .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                .borderRadius(PaseoRadius.MD)
+                .onClick(() => {
+                  this.showManualAddForm = false;
+                })
+              Button('保存并连接')
+                .layoutWeight(1)
+                .height(42)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+                .backgroundColor(PaseoColors.ACCENT_BG)
+                .borderRadius(PaseoRadius.MD)
+                .onClick(() => {
+                  this.addManualLanHost();
+                })
+            }
+            .width('100%')
+          }
+          .width('100%')
+        }
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+    }
+    .backgroundColor(PaseoColors.BG_SURFACE)
+  }
+
+  /**
+   * 新建独立会话弹窗（创建全新 Workspace + 首标签）
+   */
+  @Builder
+  private newSessionSheetBuilder() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Row({ space: 10 }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.plus_square_fill'))
+              .fontSize(20)
+              .fontColor([PaseoColors.ACCENT_TEXT])
+          }
+          .width(40)
+          .height(40)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.ACCENT_SOFT)
+          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+
+          Column({ space: 2 }) {
+            Text('新建独立会话')
+              .fontSize(PaseoType.TITLE_MD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('创建全新会话工作区，与原有会话完全独立')
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeHomeSheet();
+          })
+        }
+        .width('100%')
+
+        // 1. 选择所属项目
+        Column({ space: 8 }) {
+          Text('所属项目')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Scroll() {
+            Row({ space: 8 }) {
+              ForEach(this.projectGroups, (grp: ProjectWorkspaceGroup) => {
+                Row({ space: 6 }) {
+                  Row() {
+                    Text(grp.badgeLetter)
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#FFFFFF')
+                  }
+                  .width(18)
+                  .height(18)
+                  .justifyContent(FlexAlign.Center)
+                  .borderRadius(5)
+                  .backgroundColor(grp.badgeColor)
+
+                  Text(grp.projectName)
                     .fontSize(12)
-                    .fontColor('#94A3B8')
+                    .fontWeight(this.targetProjectId === grp.projectId ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.targetProjectId === grp.projectId ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
                     .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .height(36)
+                .padding({ left: 10, right: 12 })
+                .borderRadius(PaseoRadius.MD)
+                .backgroundColor(this.targetProjectId === grp.projectId ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.targetProjectId === grp.projectId ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.selectTargetProjectForNewSession(grp);
+                })
+              }, (grp: ProjectWorkspaceGroup) => grp.projectId)
+
+              Row({ space: 5 }) {
+                SymbolGlyph($r('sys.symbol.folder_fill'))
+                  .fontSize(13)
+                  .fontColor([this.targetProjectId.length === 0 ? '#FFFFFF' : PaseoColors.TEXT_MUTED])
+                Text('独立目录（无项目）')
+                  .fontSize(12)
+                  .fontColor(this.targetProjectId.length === 0 ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+              }
+              .height(36)
+              .padding({ left: 10, right: 12 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(this.targetProjectId.length === 0 ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: this.targetProjectId.length === 0 ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
+              })
+              .onClick(() => {
+                this.selectTargetProjectForNewSession(null);
+              })
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+        }
+        .width('100%')
+
+        // 2. 工作区模式（仅当选择了带本地目录的项目时显示）
+        if (this.targetProjectRootPath.length > 0) {
+          Column({ space: 8 }) {
+            Text('工作区隔离方式')
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .width('100%')
+
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text('本地目录')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.sessionIsolation === 'directory' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                Text('直接在项目目录新建会话')
+                  .fontSize(10)
+                  .fontColor(this.sessionIsolation === 'directory' ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SUBTLE)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+              .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(this.sessionIsolation === 'directory' ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: this.sessionIsolation === 'directory' ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
+              })
+              .onClick(() => {
+                this.sessionIsolation = 'directory';
+              })
+
+              if (this.targetProjectIsGit) {
+                Column({ space: 2 }) {
+                  Text('Git Worktree')
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.sessionIsolation === 'worktree' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SECONDARY)
+                  Text('独立分支隔离并行开发')
+                    .fontSize(10)
+                    .fontColor(this.sessionIsolation === 'worktree' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE)
                 }
                 .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
-
-                Button('删除')
-                  .height(30)
-                  .fontSize(12)
-                  .fontColor('#F87171')
-                  .backgroundColor('#331C22')
-                  .margin({ left: 10 })
-                  .onClick(() => {
-                    this.deleteHost(item.id);
-                  })
+                .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+                .borderRadius(PaseoRadius.MD)
+                .backgroundColor(this.sessionIsolation === 'worktree' ? PaseoColors.TEAL_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.sessionIsolation === 'worktree' ? PaseoColors.TEAL : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.sessionIsolation = 'worktree';
+                })
               }
-              .width('100%')
-              .padding(16)
-              .borderRadius(14)
-              .backgroundColor('#161E2E')
-              .border({ width: 1, color: '#243047' })
+            }
+            .width('100%')
+          }
+          .width('100%')
+        }
+
+        // 3. 会话名称（可选）
+        Column({ space: 6 }) {
+          Text('会话名称（可选）')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          TextInput({ placeholder: '留空将根据首条指令自动命名', text: this.newSessionTitle })
+            .height(42)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .placeholderColor(PaseoColors.TEXT_SUBTLE)
+            .backgroundColor(PaseoColors.BG_INPUT)
+            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+            .borderRadius(PaseoRadius.MD)
+            .onChange((v: string) => {
+              this.newSessionTitle = v;
+            })
+        }
+        .width('100%')
+
+        // 4. 供应商 / 模型 / 权限
+        this.providerModelModePickerSection()
+
+        // 5. 首条指令（可选）
+        Column({ space: 6 }) {
+          Text('首条任务指令（可选）')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          TextArea({ placeholder: '输入要交给 Agent 的任务指令，留空可直接进入空白会话...', text: this.initialPromptText })
+            .height(96)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .placeholderColor(PaseoColors.TEXT_SUBTLE)
+            .backgroundColor(PaseoColors.BG_INPUT)
+            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+            .borderRadius(PaseoRadius.MD)
+            .width('100%')
+            .onChange((val: string) => {
+              this.initialPromptText = val;
+            })
+        }
+        .width('100%')
+
+        Row({ space: 10 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_SECONDARY)
+            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+            .borderRadius(PaseoRadius.MD)
+            .onClick(() => {
+              this.closeHomeSheet();
+            })
+
+          Button(
+            this.isSubmittingCreate
+              ? '创建会话中...'
+              : (this.initialPromptText.trim().length > 0 ? '创建会话并发送' : '立即新建会话')
+          )
+            .layoutWeight(2)
+            .height(44)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .backgroundColor(PaseoColors.ACCENT_BG)
+            .borderRadius(PaseoRadius.MD)
+            .enabled(!this.isSubmittingCreate)
+            .onClick(() => {
+              this.submitCreateSession();
+            })
+        }
+        .width('100%')
+        .padding({ top: 4 })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+    }
+    .backgroundColor(PaseoColors.BG_SURFACE)
+  }
+
+  /**
+   * 在原会话（已有 Workspace）中新建标签（Agent Tab）弹窗
+   */
+  @Builder
+  private newTabSheetBuilder() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Row({ space: 10 }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.plus_square_on_square'))
+              .fontSize(20)
+              .fontColor([PaseoColors.TEAL_TEXT])
+          }
+          .width(40)
+          .height(40)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.TEAL_BG)
+          .border({ width: 1, color: PaseoColors.TEAL_BORDER })
+
+          Column({ space: 2 }) {
+            Text('在原会话中新建标签')
+              .fontSize(PaseoType.TITLE_MD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('在当前会话内开启并行 Agent 标签页，共享同一工作目录')
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeHomeSheet();
+          })
+        }
+        .width('100%')
+
+        // 所属会话上下文卡
+        if (this.targetWorkspace) {
+          Row({ space: 10 }) {
+            Row()
+              .width(8)
+              .height(8)
+              .borderRadius(4)
+              .backgroundColor(this.getWorkspaceStatusDotColor(this.targetWorkspace))
+
+            Column({ space: 2 }) {
+              Text(`所属会话：${this.targetWorkspace.getDisplayName()}`)
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(
+                this.targetWorkspace.branch.length > 0
+                  ? `${this.targetWorkspace.branch} · ${this.targetWorkspace.workspaceDirectory}`
+                  : this.targetWorkspace.workspaceDirectory
+              )
+                .fontSize(11)
+                .fontColor(PaseoColors.TEXT_MUTED)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding(12)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+        }
+
+        // 标签名称（可选）
+        Column({ space: 6 }) {
+          Text('标签名称（可选）')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          TextInput({ placeholder: '例如：代码审查 / 联调排查（留空自动命名）', text: this.newTabTitle })
+            .height(42)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .placeholderColor(PaseoColors.TEXT_SUBTLE)
+            .backgroundColor(PaseoColors.BG_INPUT)
+            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+            .borderRadius(PaseoRadius.MD)
+            .onChange((v: string) => {
+              this.newTabTitle = v;
+            })
+        }
+        .width('100%')
+
+        // 供应商 / 模型 / 权限
+        this.providerModelModePickerSection()
+
+        // 首条指令（可选）
+        Column({ space: 6 }) {
+          Text('首条任务指令（可选）')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          TextArea({ placeholder: '输入交给该标签的任务指令，留空将打开空白标签...', text: this.initialPromptText })
+            .height(96)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .placeholderColor(PaseoColors.TEXT_SUBTLE)
+            .backgroundColor(PaseoColors.BG_INPUT)
+            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+            .borderRadius(PaseoRadius.MD)
+            .width('100%')
+            .onChange((val: string) => {
+              this.initialPromptText = val;
+            })
+        }
+        .width('100%')
+
+        Row({ space: 10 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_SECONDARY)
+            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+            .borderRadius(PaseoRadius.MD)
+            .onClick(() => {
+              this.closeHomeSheet();
+            })
+
+          Button(
+            this.isSubmittingCreate
+              ? '创建标签中...'
+              : (this.initialPromptText.trim().length > 0 ? '新建标签并发送' : '立即新建标签')
+          )
+            .layoutWeight(2)
+            .height(44)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .backgroundColor(PaseoColors.TEAL_BORDER)
+            .borderRadius(PaseoRadius.MD)
+            .enabled(!this.isSubmittingCreate)
+            .onClick(() => {
+              this.submitCreateTab();
+            })
+        }
+        .width('100%')
+        .padding({ top: 4 })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+    }
+    .backgroundColor(PaseoColors.BG_SURFACE)
+  }
+
+  /**
+   * 会话操作与重命名弹窗（支持所有工作区会话与独立标签重命名、新建标签、置顶）
+   */
+  @Builder
+  private sessionActionsSheetBuilder() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Row({ space: 10 }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.square_and_pencil'))
+              .fontSize(20)
+              .fontColor([PaseoColors.ACCENT_TEXT])
+          }
+          .width(40)
+          .height(40)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.ACCENT_SOFT)
+          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+
+          Column({ space: 2 }) {
+            Text(this.actionAgent ? '管理会话标签' : '管理会话')
+              .fontSize(PaseoType.TITLE_MD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text(
+              this.actionWorkspace
+                ? (this.actionWorkspace.branch.length > 0
+                  ? `${this.actionWorkspace.projectDisplayName} · ${this.actionWorkspace.branch}`
+                  : this.actionWorkspace.projectDisplayName)
+                : (this.actionAgent ? this.actionAgent.getShortPath() : '')
+            )
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeHomeSheet();
+          })
+        }
+        .width('100%')
+
+        // 重命名输入区
+        Column({ space: 8 }) {
+          Text(this.actionAgent ? '重命名标签' : '重命名会话')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          TextInput({ placeholder: '输入新的会话名称...', text: this.renameDraftText })
+            .height(44)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .placeholderColor(PaseoColors.TEXT_SUBTLE)
+            .backgroundColor(PaseoColors.BG_INPUT)
+            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+            .borderRadius(PaseoRadius.MD)
+            .onChange((v: string) => {
+              this.renameDraftText = v;
+            })
+
+          Row({ space: 8 }) {
+            if (this.actionWorkspace && !this.actionAgent) {
+              Button('恢复自动命名')
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .fontColor(PaseoColors.TEXT_SECONDARY)
+                .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                .borderRadius(PaseoRadius.MD)
+                .enabled(!this.isRenamingSession)
+                .onClick(() => {
+                  this.submitRenameAction(true);
+                })
+            }
+
+            Button(this.isRenamingSession ? '保存中...' : '保存名称')
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+              .backgroundColor(PaseoColors.ACCENT_BG)
+              .borderRadius(PaseoRadius.MD)
+              .enabled(!this.isRenamingSession)
               .onClick(() => {
-                this.openHost(item);
+                this.submitRenameAction(false);
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.BG_CARD)
+        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+
+        // 快捷操作列表
+        Column({ space: 8 }) {
+          if (this.actionWorkspace && !this.actionAgent) {
+            Row({ space: 10 }) {
+              SymbolGlyph($r('sys.symbol.plus_square_on_square'))
+                .fontSize(17)
+                .fontColor([PaseoColors.TEAL_TEXT])
+              Text('在当前会话中新建标签')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+                .layoutWeight(1)
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(14)
+                .fontColor([PaseoColors.TEXT_SUBTLE])
+            }
+            .width('100%')
+            .height(46)
+            .padding({ left: 14, right: 14 })
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              const ws = this.actionWorkspace;
+              if (ws) {
+                this.openNewTabModal(ws);
+              }
+            })
+
+            Row({ space: 10 }) {
+              SymbolGlyph(this.actionWorkspace.isPinned() ? $r('sys.symbol.pin_fill') : $r('sys.symbol.pin'))
+                .fontSize(17)
+                .fontColor([this.actionWorkspace.isPinned() ? PaseoColors.WARNING : PaseoColors.TEXT_SECONDARY])
+              Text(this.actionWorkspace.isPinned() ? '取消置顶会话' : '置顶会话')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .height(46)
+            .padding({ left: 14, right: 14 })
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              const ws = this.actionWorkspace;
+              this.closeHomeSheet();
+              if (ws) {
+                this.togglePinWorkspace(ws);
+              }
+            })
+          } else if (this.actionAgent) {
+            Row({ space: 10 }) {
+              SymbolGlyph(this.isAgentPinned(this.actionAgent.id) ? $r('sys.symbol.pin_fill') : $r('sys.symbol.pin'))
+                .fontSize(17)
+                .fontColor([this.isAgentPinned(this.actionAgent.id) ? PaseoColors.WARNING : PaseoColors.TEXT_SECONDARY])
+              Text(this.isAgentPinned(this.actionAgent.id) ? '取消置顶标签' : '置顶标签')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .height(46)
+            .padding({ left: 14, right: 14 })
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              const agId = this.actionAgent ? this.actionAgent.id : '';
+              this.closeHomeSheet();
+              if (agId.length > 0) {
+                this.togglePinAgent(agId);
+              }
+            })
+          }
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+    }
+    .backgroundColor(PaseoColors.BG_SURFACE)
+  }
+
+  @Builder
+  private activeHomeSheetBuilder() {
+    if (this.activeSheetType === 'host') {
+      this.hostManageSheetBuilder()
+    } else if (this.activeSheetType === 'new_tab') {
+      this.newTabSheetBuilder()
+    } else if (this.activeSheetType === 'session_actions') {
+      this.sessionActionsSheetBuilder()
+    } else {
+      this.newSessionSheetBuilder()
+    }
+  }
+
+  build() {
+    Navigation(this.pathStack) {
+      Column() {
+        // 顶部安全区 + 主应用栏
+        Row({ space: 8 }) {
+          Row({ space: 10 }) {
+            Row() {
+              Text('P')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+            }
+            .width(34)
+            .height(34)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(10)
+            .backgroundColor(PaseoColors.ACCENT_BG)
+
+            Column({ space: 2 }) {
+              Row({ space: 6 }) {
+                Text('Paseo')
+                  .fontSize(20)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                Row()
+                  .width(7)
+                  .height(7)
+                  .borderRadius(4)
+                  .backgroundColor(this.getConnectionDotColor())
+              }
+              Row({ space: 4 }) {
+                Text(this.getConnectionStatusText())
+                  .fontSize(11)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                SymbolGlyph(this.showChannelBar ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+                  .fontSize(10)
+                  .fontColor([PaseoColors.TEXT_SUBTLE])
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          }
+          .layoutWeight(1)
+          .onClick(() => {
+            if (this.connStatus !== 'connected') {
+              this.triggerRefresh();
+            } else {
+              this.showChannelBar = !this.showChannelBar;
+            }
+          })
+
+          // 主操作 CTA：新建独立会话
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.plus'))
+              .fontSize(14)
+              .fontColor(['#FFFFFF'])
+            Text('新会话')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+          .height(36)
+          .padding({ left: 11, right: 12 })
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.ACCENT_BG)
+          .onClick(() => {
+            this.openNewSessionModal(null);
+          })
+
+          // 折叠展开搜索框按钮（释放手机端固定头部高度）
+          Row() {
+            SymbolGlyph($r('sys.symbol.magnifyingglass'))
+              .fontSize(17)
+              .fontColor([
+                (this.showSearchBar || this.searchQuery.length > 0)
+                  ? PaseoColors.ACCENT_TEXT
+                  : PaseoColors.TEXT_SECONDARY
+              ])
+          }
+          .width(36)
+          .height(36)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor((this.showSearchBar || this.searchQuery.length > 0) ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD)
+          .border({
+            width: 1,
+            color: (this.showSearchBar || this.searchQuery.length > 0) ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE
+          })
+          .onClick(() => {
+            this.showSearchBar = !this.showSearchBar;
+          })
+
+          // 设置、扫码配对与主机管理
+          Row() {
+            SymbolGlyph($r('sys.symbol.gearshape'))
+              .fontSize(17)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(36)
+          .height(36)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .onClick(() => {
+            this.openHomeSheet('host');
+          })
+        }
+        .width('100%')
+        .padding({
+          left: this.getHorizontalPadding(),
+          right: this.getHorizontalPadding(),
+          top: this.safeTop + 8,
+          bottom: 8
+        })
+
+        // 折叠式通道分段控制器（点击顶栏连接状态展开/收起，默认收起以释放屏幕空间）
+        if (this.showChannelBar || this.connStatus === 'error') {
+          Row() {
+            Row({ space: 4 }) {
+              Row({ space: 4 }) {
+                if (this.preferChannel === 'auto') {
+                  Row()
+                    .width(6)
+                    .height(6)
+                    .borderRadius(3)
+                    .backgroundColor(PaseoColors.SUCCESS)
+                }
+                Text('自动优先')
+                  .fontSize(12)
+                  .fontWeight(this.preferChannel === 'auto' ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.preferChannel === 'auto' ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
+              }
+              .layoutWeight(1)
+              .height(32)
+              .justifyContent(FlexAlign.Center)
+              .borderRadius(PaseoRadius.SM)
+              .backgroundColor(this.preferChannel === 'auto' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
+              .border({
+                width: 1,
+                color: this.preferChannel === 'auto' ? PaseoColors.BORDER_STRONG : 'transparent'
+              })
+              .onClick(() => {
+                this.switchPreferChannel('auto');
+              })
+
+              Row({ space: 4 }) {
+                SymbolGlyph($r('sys.symbol.wifi'))
+                  .fontSize(12)
+                  .fontColor([this.preferChannel === 'direct' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE])
+                Text('局域网')
+                  .fontSize(12)
+                  .fontWeight(this.preferChannel === 'direct' ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.preferChannel === 'direct' ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
+              }
+              .layoutWeight(1)
+              .height(32)
+              .justifyContent(FlexAlign.Center)
+              .borderRadius(PaseoRadius.SM)
+              .backgroundColor(this.preferChannel === 'direct' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
+              .border({
+                width: 1,
+                color: this.preferChannel === 'direct' ? PaseoColors.TEAL_BORDER : 'transparent'
+              })
+              .onClick(() => {
+                this.switchPreferChannel('direct');
+              })
+
+              Row({ space: 4 }) {
+                SymbolGlyph($r('sys.symbol.icloud'))
+                  .fontSize(12)
+                  .fontColor([this.preferChannel === 'relay' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE])
+                Text('自建中继')
+                  .fontSize(12)
+                  .fontWeight(this.preferChannel === 'relay' ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.preferChannel === 'relay' ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
+              }
+              .layoutWeight(1)
+              .height(32)
+              .justifyContent(FlexAlign.Center)
+              .borderRadius(PaseoRadius.SM)
+              .backgroundColor(this.preferChannel === 'relay' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
+              .border({
+                width: 1,
+                color: this.preferChannel === 'relay' ? PaseoColors.TEAL_BORDER : 'transparent'
+              })
+              .onClick(() => {
+                this.switchPreferChannel('relay');
               })
             }
-          }, (item: HostConfig) => item.id)
+            .width('100%')
+            .padding(3)
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_SURFACE)
+            .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          }
+          .width('100%')
+          .padding({
+            left: this.getHorizontalPadding(),
+            right: this.getHorizontalPadding(),
+            bottom: 8
+          })
         }
-        .lanes(this.getGridColumns(), 12)
-        .width('100%')
-        .constraintSize({ maxWidth: this.breakpoint === 'lg' ? 1080 : (this.breakpoint === 'md' ? 800 : '100%') })
-        .layoutWeight(1)
-        .padding({ left: this.getHorizontalPadding(), right: this.getHorizontalPadding() })
 
-        // 底部说明提示
-        Text('提示：桌面端执行 paseo daemon start --web-ui 即可开启自托管 Web UI，完整兼容所有 Paseo 动态插件。')
-          .fontSize(12)
-          .fontColor('#64748B')
-          .textAlign(TextAlign.Center)
-          .padding({ left: 24, right: 24, top: 12, bottom: this.safeBottom + 16 })
+        // 连接错误提示条
+        if (this.connError.length > 0 && this.connStatus === 'error') {
+          Row({ space: 10 }) {
+            Text(this.connError)
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.DANGER_TEXT)
+              .layoutWeight(1)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Button('重试')
+              .height(32)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+              .backgroundColor(PaseoColors.DANGER_SOLID)
+              .borderRadius(PaseoRadius.SM)
+              .onClick(() => {
+                this.triggerRefresh();
+              })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .backgroundColor(PaseoColors.DANGER_BG)
+          .border({ width: { top: 1, bottom: 1 }, color: PaseoColors.DANGER_BORDER })
+          .margin({ bottom: 8 })
+        }
+
+        // 折叠式搜索栏（点击顶栏放大镜展开/收起，有搜索词时保持展示）
+        if (this.showSearchBar || this.searchQuery.length > 0) {
+          Row({ space: 8 }) {
+            Row({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.magnifyingglass'))
+                .fontSize(16)
+                .fontColor([PaseoColors.TEXT_SUBTLE])
+
+              TextInput({ placeholder: '搜索项目、会话、分支或标签...', text: this.searchQuery })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(14)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+                .placeholderColor(PaseoColors.TEXT_SUBTLE)
+                .backgroundColor('transparent')
+                .padding({ left: 0, right: 0 })
+                .onChange((val: string) => {
+                  this.searchQuery = val;
+                })
+
+              if (this.searchQuery.length > 0) {
+                Row() {
+                  SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                    .fontSize(16)
+                    .fontColor([PaseoColors.TEXT_SUBTLE])
+                }
+                .width(30)
+                .height(30)
+                .justifyContent(FlexAlign.Center)
+                .onClick(() => {
+                  this.searchQuery = '';
+                })
+              }
+            }
+            .layoutWeight(1)
+            .height(40)
+            .padding({ left: 12, right: 8 })
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+          }
+          .width('100%')
+          .padding({
+            left: this.getHorizontalPadding(),
+            right: this.getHorizontalPadding(),
+            bottom: 8
+          })
+        }
+
+        // 分类标签胶囊栏（直接读取响应式状态以确保角标实时更新）
+        Scroll() {
+          Row({ space: 8 }) {
+            Row({ space: 5 }) {
+              Text('工作区')
+                .fontSize(13)
+                .fontWeight(this.activeTab === 'workspaces' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeTab === 'workspaces' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              if (this.projectGroups.length > 0) {
+                Text(`${this.projectGroups.length}`)
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.activeTab === 'workspaces' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                  .backgroundColor(this.activeTab === 'workspaces' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
+                  .borderRadius(8)
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              }
+            }
+            .height(36)
+            .padding({ left: 13, right: 13 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(this.activeTab === 'workspaces' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({ width: 1, color: this.activeTab === 'workspaces' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              this.activeTab = 'workspaces';
+            })
+
+            Row({ space: 5 }) {
+              Text('置顶')
+                .fontSize(13)
+                .fontWeight(this.activeTab === 'pinned' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeTab === 'pinned' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              if (this.getPinnedTotalCount() > 0) {
+                Text(`${this.getPinnedTotalCount()}`)
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.activeTab === 'pinned' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                  .backgroundColor(this.activeTab === 'pinned' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
+                  .borderRadius(8)
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              }
+            }
+            .height(36)
+            .padding({ left: 13, right: 13 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(this.activeTab === 'pinned' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({ width: 1, color: this.activeTab === 'pinned' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              this.activeTab = 'pinned';
+            })
+
+            Row({ space: 5 }) {
+              Text('待处理')
+                .fontSize(13)
+                .fontWeight(this.activeTab === 'attention' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeTab === 'attention' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              if (this.getAttentionAgents().length > 0) {
+                Text(`${this.getAttentionAgents().length}`)
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+                  .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+                  .borderRadius(8)
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              }
+            }
+            .height(36)
+            .padding({ left: 13, right: 13 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(this.activeTab === 'attention' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({ width: 1, color: this.activeTab === 'attention' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              this.activeTab = 'attention';
+            })
+
+            Row({ space: 5 }) {
+              Text('运行中')
+                .fontSize(13)
+                .fontWeight(this.activeTab === 'running' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeTab === 'running' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              if (this.getRunningAgents().length > 0) {
+                Text(`${this.getRunningAgents().length}`)
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.activeTab === 'running' ? '#FFFFFF' : PaseoColors.SUCCESS_TEXT)
+                  .backgroundColor(this.activeTab === 'running' ? '#1D4ED8' : PaseoColors.SUCCESS_BG)
+                  .borderRadius(8)
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              }
+            }
+            .height(36)
+            .padding({ left: 13, right: 13 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(this.activeTab === 'running' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({ width: 1, color: this.activeTab === 'running' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              this.activeTab = 'running';
+            })
+
+            Row({ space: 5 }) {
+              Text('最近标签')
+                .fontSize(13)
+                .fontWeight(this.activeTab === 'recent' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeTab === 'recent' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+            }
+            .height(36)
+            .padding({ left: 13, right: 13 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(this.activeTab === 'recent' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({ width: 1, color: this.activeTab === 'recent' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              this.activeTab = 'recent';
+            })
+          }
+          .padding({ left: this.getHorizontalPadding(), right: this.getHorizontalPadding() })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .padding({ bottom: 10 })
+
+        // 最近标签过滤提示条
+        if (this.activeTab === 'recent') {
+          Row() {
+            Text(this.showClosedAgents ? '当前显示全部（含已结束历史标签）' : '已隐藏已结束历史标签')
+              .fontSize(11)
+              .fontColor(PaseoColors.TEXT_MUTED)
+            Blank()
+            Text(this.showClosedAgents ? '隐藏已结束' : '显示全部')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+              .padding({ left: 8, top: 2, bottom: 2 })
+              .onClick(() => {
+                this.showClosedAgents = !this.showClosedAgents;
+              })
+          }
+          .width('100%')
+          .padding({
+            left: this.getHorizontalPadding(),
+            right: this.getHorizontalPadding(),
+            bottom: 8
+          })
+        }
+
+        // 主体列表
+        Refresh({ refreshing: $$this.isRefreshing }) {
+          if (this.activeTab === 'workspaces') {
+            if (this.getFilteredProjectGroups().length === 0) {
+              Column({ space: 12 }) {
+                if (this.connStatus === 'connecting' || this.connStatus === 'handshaking') {
+                  LoadingProgress()
+                    .width(34)
+                    .height(34)
+                    .color(PaseoColors.ACCENT)
+                }
+                Text(this.connStatus === 'connected' ? '暂无匹配工作区' : this.getConnectionStatusText())
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+                if (this.connStatus === 'connected') {
+                  Button('+ 新建独立会话')
+                    .height(40)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(PaseoColors.ACCENT_BG)
+                    .borderRadius(PaseoRadius.MD)
+                    .onClick(() => {
+                      this.openNewSessionModal(null);
+                    })
+                }
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else {
+              List({ space: 10 }) {
+                ForEach(this.getFilteredProjectGroups(), (grp: ProjectWorkspaceGroup) => {
+                  ListItem() {
+                    this.projectGroupSection(grp)
+                  }
+                }, (grp: ProjectWorkspaceGroup) => `${grp.projectId}_${grp.workspaces.length}_${grp.runningCount}_${grp.pendingPermissionCount}_${grp.pinnedCount}_${this.isProjectExpanded(grp.projectId)}`)
+              }
+              .width('100%')
+              .height('100%')
+              .padding({
+                left: this.getHorizontalPadding(),
+                right: this.getHorizontalPadding(),
+                bottom: this.safeBottom + 20
+              })
+              .edgeEffect(EdgeEffect.Spring)
+            }
+          } else if (this.activeTab === 'pinned') {
+            if (this.getPinnedWorkspaces().length === 0 && this.getPinnedAgents().length === 0) {
+              Column({ space: 8 }) {
+                SymbolGlyph($r('sys.symbol.pin'))
+                  .fontSize(28)
+                  .fontColor([PaseoColors.TEXT_SUBTLE])
+                Text('暂无置顶项')
+                  .fontSize(PaseoType.BODY)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_SECONDARY)
+                Text('点击任意会话或标签右侧的图钉图标即可置顶')
+                  .fontSize(PaseoType.CAPTION)
+                  .fontColor(PaseoColors.TEXT_SUBTLE)
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else {
+              List({ space: 10 }) {
+                ForEach(this.getPinnedWorkspaces(), (ws: WorkspaceSummary) => {
+                  ListItem() {
+                    this.workspaceCard(ws)
+                  }
+                }, (ws: WorkspaceSummary) => `pin_ws_${ws.id}_${ws.name}_${ws.pinnedAt}_${ws.activityAt}_${ws.agentCount}`)
+
+                ForEach(this.getPinnedAgents(), (ag: AgentSummary) => {
+                  ListItem() {
+                    this.agentCard(ag)
+                  }
+                }, (ag: AgentSummary) => `pin_ag_${ag.id}_${ag.title}_${ag.status}_${ag.updatedAt}`)
+              }
+              .lanes(this.getGridColumns(), 10)
+              .width('100%')
+              .height('100%')
+              .padding({
+                left: this.getHorizontalPadding(),
+                right: this.getHorizontalPadding(),
+                bottom: this.safeBottom + 20
+              })
+              .edgeEffect(EdgeEffect.Spring)
+            }
+          } else {
+            if ((this.activeTab === 'attention'
+              ? this.getAttentionAgents()
+              : (this.activeTab === 'running' ? this.getRunningAgents() : this.getRecentAgents())).length === 0) {
+              Column({ space: 10 }) {
+                Text(
+                  this.activeTab === 'attention'
+                    ? '当前没有待审批或出错任务'
+                    : (this.activeTab === 'running' ? '当前没有运行中的任务' : '暂无活跃标签')
+                )
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else {
+              List({ space: 10 }) {
+                ForEach(
+                  this.activeTab === 'attention'
+                    ? this.getAttentionAgents()
+                    : (this.activeTab === 'running' ? this.getRunningAgents() : this.getRecentAgents()),
+                  (ag: AgentSummary) => {
+                    ListItem() {
+                      this.agentCard(ag)
+                    }
+                  },
+                  (ag: AgentSummary) => `${ag.id}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${this.isAgentPinned(ag.id)}_${ag.updatedAt}`
+                )
+              }
+              .lanes(this.getGridColumns(), 10)
+              .width('100%')
+              .height('100%')
+              .padding({
+                left: this.getHorizontalPadding(),
+                right: this.getHorizontalPadding(),
+                bottom: this.safeBottom + 20
+              })
+              .edgeEffect(EdgeEffect.Spring)
+            }
+          }
+        }
+        .onRefreshing(() => {
+          this.triggerRefresh();
+        })
+        .layoutWeight(1)
+        .width('100%')
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#0B0F17')
-      .bindSheet($$this.showAddSheet, this.addHostSheetBuilder(), {
-        detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+      .backgroundColor(PaseoColors.BG_CANVAS)
+      .bindSheet($$this.showActiveSheet, this.activeHomeSheetBuilder(), {
+        detents: [SheetSize.LARGE],
         preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
-        backgroundColor: '#0F172A',
-        dragBar: true
+        backgroundColor: PaseoColors.BG_SURFACE,
+        dragBar: true,
+        showClose: false,
+        onDisappear: () => {
+          this.showActiveSheet = false;
+        }
       })
     }
     .hideTitleBar(true)
