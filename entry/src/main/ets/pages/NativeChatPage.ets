@@ -8,6 +8,7 @@ import {
   AgentSummary,
   AgentUsageSnapshot,
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
+  APP_STORAGE_QUICK_BOOKMARKS_JSON,
   BotDelegationTarget,
   formatRelativeTime,
   NativeProfileStore,
@@ -17,6 +18,7 @@ import {
   PlanStepItem,
   ProviderModelInfo,
   ProviderSnapshotItem,
+  QuickBookmarkItem,
   SessionIsolationMode,
   SessionStateBucket,
   TimelineImageItem,
@@ -83,8 +85,10 @@ export struct NativeChatPage {
   @StorageProp('paseo_breakpoint') breakpoint: string = 'sm';
   @StorageProp('paseo_nav_target_seq') @Watch('onNotificationDeepLinkInChat') navTargetSeq: number = 0;
   @StorageProp(APP_STORAGE_ALWAYS_EXPAND_REASONING) @Watch('onAlwaysExpandReasoningChanged') alwaysExpandReasoning: boolean = false;
+  @StorageProp(APP_STORAGE_QUICK_BOOKMARKS_JSON) @Watch('onQuickBookmarksJsonChanged') quickBookmarksJson: string = '[]';
 
   @State currentAgentId: string = '';
+  @State quickBookmarks: Array<QuickBookmarkItem> = [];
   @State agent: AgentSummary | null = null;
   @State currentWorkspace: WorkspaceSummary | null = null;
   @State siblingAgents: Array<AgentSummary> = [];
@@ -103,7 +107,7 @@ export struct NativeChatPage {
   @State isSearchingBots: boolean = false;
   @State botSearchQuery: string = '';
   @State botSearchError: string = '';
-  @State composerPopupMode: string = ''; // '' | 'files' | 'bots' | 'slash_all' | 'commands' | 'skills' | 'plan' | 'metrics'
+  @State composerPopupMode: string = ''; // '' | 'files' | 'bots' | 'slash_all' | 'commands' | 'skills' | 'plan' | 'metrics' | 'bookmarks'
   @State composerQuery: string = '';
   @State activeTokenStart: number = -1;
   private fileSearchTimer: number = -1;
@@ -210,6 +214,9 @@ export struct NativeChatPage {
     this.providers = this.client.getCachedProviders();
     this.connStatus = this.client.getConnectionState().status;
     this.refreshPinState();
+    this.quickBookmarks = this.abilityContext
+      ? NativeProfileStore.loadQuickBookmarks(this.abilityContext)
+      : NativeProfileStore.parseQuickBookmarksJson(this.quickBookmarksJson);
     this.syncCurrentAgentFromCache();
 
     this.listener = {
@@ -684,6 +691,31 @@ export struct NativeChatPage {
     this.refreshObservatoryLiveRate();
   }
 
+  private onQuickBookmarksJsonChanged(): void {
+    this.quickBookmarks = NativeProfileStore.parseQuickBookmarksJson(this.quickBookmarksJson);
+  }
+
+  private toggleBookmarksPopup(): void {
+    this.showAttachMenu = false;
+    if (this.composerPopupMode === 'bookmarks') {
+      this.closeComposerPopup();
+      return;
+    }
+    if (this.abilityContext) {
+      this.quickBookmarks = NativeProfileStore.loadQuickBookmarks(this.abilityContext);
+    } else {
+      this.quickBookmarks = NativeProfileStore.parseQuickBookmarksJson(this.quickBookmarksJson);
+    }
+    this.composerPopupMode = 'bookmarks';
+    this.composerQuery = '';
+    this.activeTokenStart = -1;
+  }
+
+  private appendQuickBookmarkToInput(bookmark: QuickBookmarkItem): void {
+    this.inputText = `${this.inputText}${bookmark.text}`;
+    this.closeComposerPopup();
+  }
+
   private refreshWorkspaceAndSiblings(): void {
     if (this.agent && this.agent.workspaceId.length > 0) {
       this.currentWorkspace = this.client.getCachedWorkspaceById(this.agent.workspaceId);
@@ -830,6 +862,9 @@ export struct NativeChatPage {
     this.isLoading = false;
     this.errorText = '';
     this.refreshPinState();
+    this.quickBookmarks = this.abilityContext
+      ? NativeProfileStore.loadQuickBookmarks(this.abilityContext)
+      : NativeProfileStore.parseQuickBookmarksJson(this.quickBookmarksJson);
     this.syncCurrentAgentFromCache();
     this.maybeAutoOpenPermissionSheet();
 
@@ -925,6 +960,9 @@ export struct NativeChatPage {
     this.clearPromptSuggestion();
     this.resetRateTrackingForAgentSwitch();
     this.refreshPinState();
+    this.quickBookmarks = this.abilityContext
+      ? NativeProfileStore.loadQuickBookmarks(this.abilityContext)
+      : NativeProfileStore.parseQuickBookmarksJson(this.quickBookmarksJson);
     this.syncCurrentAgentFromCache();
     this.clearCurrentAgentAttentionIfNeeded();
     this.maybeAutoOpenPermissionSheet();
@@ -2747,11 +2785,7 @@ export struct NativeChatPage {
   }
 
   private hasTopComposerStatusStrip(): boolean {
-    return this.latestPlanSteps.length > 0 ||
-      this.tokenSpeedValue > 0 ||
-      this.isAgentRunning() ||
-      (this.currentUsage !== null && this.currentUsage.hasData()) ||
-      this.pendingPermissions.length > 0;
+    return true;
   }
 
   private getOrderedCreateProviders(): Array<ProviderSnapshotItem> {
@@ -5096,6 +5130,80 @@ export struct NativeChatPage {
         }
         .width('100%')
         .padding({ left: 12, right: 12, top: 4, bottom: 12 })
+      } else if (this.composerPopupMode === 'bookmarks') {
+        // 快捷书签列表浮层（点击书签直接原样拼接到聊天输入框末尾）
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.bookmark_fill'))
+            .fontSize(14)
+            .fontColor([PaseoColors.ACCENT_TEXT])
+          Text('快捷书签')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          if (this.quickBookmarks.length > 0) {
+            Text(`${this.quickBookmarks.length} 条`)
+              .fontSize(11)
+              .fontFamily('monospace')
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          Blank()
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(12)
+              .fontColor([PaseoColors.TEXT_MUTED])
+          }
+          .width(26)
+          .height(26)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(6)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeComposerPopup();
+          })
+        }
+        .width('100%')
+        .padding({ left: 12, right: 8, top: 10, bottom: 2 })
+
+        if (this.quickBookmarks.length === 0) {
+          Text('暂无快捷书签，请在首页「设置」中添加')
+            .fontSize(12)
+            .fontColor(PaseoColors.TEXT_SUBTLE)
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 10, bottom: 12 })
+        } else {
+          Scroll() {
+            Column({ space: 6 }) {
+              ForEach(this.quickBookmarks, (bm: QuickBookmarkItem, bmIdx: number) => {
+                Row({ space: 8 }) {
+                  SymbolGlyph($r('sys.symbol.bookmark'))
+                    .fontSize(12)
+                    .fontColor([PaseoColors.ACCENT_TEXT])
+                  Text(bm.text)
+                    .fontSize(13)
+                    .lineHeight(19)
+                    .fontColor(PaseoColors.TEXT_PRIMARY)
+                    .maxLines(3)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Top)
+                .padding({ left: 10, right: 10, top: 9, bottom: 9 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
+                .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+                .onClick(() => {
+                  this.appendQuickBookmarkToInput(bm);
+                })
+              }, (bm: QuickBookmarkItem, bmIdx: number) => `pop_bm_${bm.id}_${bmIdx}_${bm.text}`)
+            }
+            .width('100%')
+            .padding({ left: 10, right: 10, top: 4, bottom: 10 })
+          }
+          .constraintSize({ maxHeight: 220 })
+          .scrollBar(BarState.Auto)
+          .width('100%')
+        }
       } else if (this.composerPopupMode === 'bots') {
         // 添加 Bot 委派目标浮层（对齐 PC Paseo addAttachmentSource: bot-delegation）
         Row({ space: 8 }) {
@@ -6317,27 +6425,34 @@ export struct NativeChatPage {
                     })
                   }
 
-                  if (this.currentUsage && this.currentUsage.getContextPercent() >= 0 && (this.tokenSpeedValue > 0 || this.isAgentRunning())) {
-                    Row({ space: 3 }) {
-                      Text(`${this.currentUsage.getContextPercent()}%`)
-                        .fontSize(11)
-                        .fontFamily('monospace')
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(
-                          this.currentUsage.getContextPercent() >= 85
-                            ? PaseoColors.DANGER_TEXT
-                            : (this.currentUsage.getContextPercent() >= 65 ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_MUTED)
-                        )
-                    }
-                    .height(26)
-                    .padding({ left: 8, right: 8 })
-                    .borderRadius(PaseoRadius.PILL)
-                    .backgroundColor(PaseoColors.BG_SURFACE)
-                    .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
-                    .onClick(() => {
-                      this.toggleMetricsPopup();
-                    })
+                  Row({ space: 4 }) {
+                    SymbolGlyph(
+                      this.composerPopupMode === 'bookmarks'
+                        ? $r('sys.symbol.bookmark_fill')
+                        : $r('sys.symbol.bookmark')
+                    )
+                      .fontSize(11)
+                      .fontColor([
+                        this.composerPopupMode === 'bookmarks'
+                          ? '#FFFFFF'
+                          : (this.quickBookmarks.length > 0 ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SECONDARY)
+                      ])
+                    Text(this.quickBookmarks.length > 0 ? `书签 ${this.quickBookmarks.length}` : '书签')
+                      .fontSize(11)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.composerPopupMode === 'bookmarks' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
                   }
+                  .height(26)
+                  .padding({ left: 9, right: 10 })
+                  .borderRadius(PaseoRadius.PILL)
+                  .backgroundColor(this.composerPopupMode === 'bookmarks' ? PaseoColors.ACCENT_BG : PaseoColors.BG_SURFACE)
+                  .border({
+                    width: 1,
+                    color: this.composerPopupMode === 'bookmarks' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE
+                  })
+                  .onClick(() => {
+                    this.toggleBookmarksPopup();
+                  })
 
                   if (this.pendingPermissions.length > 0) {
                     Row({ space: 4 }) {

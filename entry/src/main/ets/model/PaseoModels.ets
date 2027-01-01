@@ -18,8 +18,10 @@ const KEY_PROFILES = 'profiles_json';
 const KEY_ACTIVE_ID = 'active_profile_id';
 const KEY_PINNED_AGENTS = 'pinned_agent_ids_json';
 const KEY_ALWAYS_EXPAND_REASONING = 'always_expand_reasoning';
+const KEY_QUICK_BOOKMARKS = 'quick_bookmarks_json';
 
 export const APP_STORAGE_ALWAYS_EXPAND_REASONING = 'paseo_always_expand_reasoning';
+export const APP_STORAGE_QUICK_BOOKMARKS_JSON = 'paseo_quick_bookmarks_json';
 
 export const PERSONAL_ASSISTANTS_PLUGIN_ID = 'personal-assistants';
 export const BOT_METADATA_KEY = 'personal-assistants.bot-id';
@@ -1111,6 +1113,21 @@ interface OfferJsonPayload {
   label?: string;
 }
 
+export class QuickBookmarkItem {
+  id: string = '';
+  text: string = '';
+
+  constructor(id: string, text: string) {
+    this.id = id;
+    this.text = text;
+  }
+}
+
+interface RawQuickBookmarkJson {
+  id?: string;
+  text?: string;
+}
+
 export class NativeProfileStore {
   public static createDefaultProfile(): NativeHostProfile {
     return new NativeHostProfile(
@@ -1247,6 +1264,79 @@ export class NativeProfileStore {
     try {
       const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
       pref.putSync(KEY_ALWAYS_EXPAND_REASONING, enabled);
+      pref.flush().catch(() => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  public static parseQuickBookmarksJson(rawJson: string): Array<QuickBookmarkItem> {
+    if (!rawJson || rawJson.trim().length === 0) {
+      return [];
+    }
+    try {
+      const parsed = JSON.parse(rawJson) as Array<RawQuickBookmarkJson>;
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      const list: Array<QuickBookmarkItem> = [];
+      for (let i = 0; i < parsed.length; i++) {
+        const item = parsed[i];
+        if (!item || typeof item.text !== 'string') {
+          continue;
+        }
+        const text = item.text;
+        if (text.trim().length === 0) {
+          continue;
+        }
+        const id = (typeof item.id === 'string' && item.id.trim().length > 0)
+          ? item.id.trim()
+          : `bm_${i}_${Date.now()}`;
+        list.push(new QuickBookmarkItem(id, text));
+      }
+      return list;
+    } catch (_e) {
+      return [];
+    }
+  }
+
+  public static serializeQuickBookmarks(items: Array<QuickBookmarkItem>): string {
+    const out: Array<RawQuickBookmarkJson> = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item || item.text.trim().length === 0) {
+        continue;
+      }
+      out.push({
+        id: item.id,
+        text: item.text
+      });
+    }
+    return JSON.stringify(out);
+  }
+
+  public static loadQuickBookmarks(context: common.Context): Array<QuickBookmarkItem> {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      const rawJson = pref.getSync(KEY_QUICK_BOOKMARKS, '[]') as string;
+      const list = NativeProfileStore.parseQuickBookmarksJson(rawJson);
+      AppStorage.setOrCreate<string>(
+        APP_STORAGE_QUICK_BOOKMARKS_JSON,
+        NativeProfileStore.serializeQuickBookmarks(list)
+      );
+      return list;
+    } catch (_e) {
+      AppStorage.setOrCreate<string>(APP_STORAGE_QUICK_BOOKMARKS_JSON, '[]');
+      return [];
+    }
+  }
+
+  public static saveQuickBookmarks(context: common.Context, items: Array<QuickBookmarkItem>): void {
+    const json = NativeProfileStore.serializeQuickBookmarks(items);
+    AppStorage.setOrCreate<string>(APP_STORAGE_QUICK_BOOKMARKS_JSON, json);
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_QUICK_BOOKMARKS, json);
       pref.flush().catch(() => {});
     } catch (_e) {
       // ignore

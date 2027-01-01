@@ -7,6 +7,7 @@ import {
   AgentModeItem,
   AgentSummary,
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
+  APP_STORAGE_QUICK_BOOKMARKS_JSON,
   BotSummary,
   formatRelativeTime,
   formatShortDate,
@@ -15,6 +16,7 @@ import {
   ProjectWorkspaceGroup,
   ProviderModelInfo,
   ProviderSnapshotItem,
+  QuickBookmarkItem,
   SessionIsolationMode,
   SessionStateBucket,
   TransportChannel,
@@ -93,9 +95,15 @@ struct Index {
   @State showClosedAgents: boolean = false;
   @State isRefreshing: boolean = false;
 
-  // 统一单 bindSheet 控制器：'host' | 'new_session' | 'new_tab' | 'session_actions'
+  // 统一单 bindSheet 控制器：'host' | 'bookmarks' | 'new_session' | 'new_tab' | 'session_actions'
   @State showActiveSheet: boolean = false;
   @State activeSheetType: string = '';
+
+  // 快捷书签管理状态（仅在首页设置内维护）
+  @State quickBookmarks: Array<QuickBookmarkItem> = [];
+  @State newBookmarkDraft: string = '';
+  @State editingBookmarkId: string = '';
+  @State editingBookmarkDraft: string = '';
 
   // 会话操作（重命名 / 新建标签 / 置顶）弹窗状态
   @State actionWorkspace: WorkspaceSummary | null = null;
@@ -140,6 +148,7 @@ struct Index {
     this.bots = this.client.getCachedBots();
     this.botsPluginAvailable = this.client.isBotsPluginAvailable();
     NativeProfileStore.loadAlwaysExpandReasoning(ctx);
+    this.quickBookmarks = NativeProfileStore.loadQuickBookmarks(ctx);
 
     const active = this.getActiveProfile();
     if (active) {
@@ -805,6 +814,110 @@ struct Index {
     if (this.activeProfileId === profileId && kept.length > 0) {
       this.selectProfile(kept[0]);
     }
+  }
+
+  private persistQuickBookmarks(next: Array<QuickBookmarkItem>): void {
+    this.quickBookmarks = next;
+    if (this.abilityContext) {
+      NativeProfileStore.saveQuickBookmarks(this.abilityContext, next);
+    } else {
+      AppStorage.setOrCreate<string>(
+        APP_STORAGE_QUICK_BOOKMARKS_JSON,
+        NativeProfileStore.serializeQuickBookmarks(next)
+      );
+    }
+  }
+
+  private openBookmarksManageView(): void {
+    this.newBookmarkDraft = '';
+    this.editingBookmarkId = '';
+    this.editingBookmarkDraft = '';
+    if (this.abilityContext) {
+      this.quickBookmarks = NativeProfileStore.loadQuickBookmarks(this.abilityContext);
+    }
+    this.activeSheetType = 'bookmarks';
+    this.showActiveSheet = true;
+  }
+
+  private addQuickBookmark(): void {
+    const raw = this.newBookmarkDraft;
+    if (raw.trim().length === 0) {
+      this.showToast('请输入书签内容');
+      return;
+    }
+    const next: Array<QuickBookmarkItem> = [];
+    for (let i = 0; i < this.quickBookmarks.length; i++) {
+      next.push(this.quickBookmarks[i]);
+    }
+    const newItem = new QuickBookmarkItem(`bm_${Date.now()}_${next.length}`, raw);
+    next.push(newItem);
+    this.persistQuickBookmarks(next);
+    this.newBookmarkDraft = '';
+    this.showToast('已添加快捷书签');
+  }
+
+  private startEditQuickBookmark(item: QuickBookmarkItem): void {
+    this.editingBookmarkId = item.id;
+    this.editingBookmarkDraft = item.text;
+  }
+
+  private cancelEditQuickBookmark(): void {
+    this.editingBookmarkId = '';
+    this.editingBookmarkDraft = '';
+  }
+
+  private saveEditQuickBookmark(): void {
+    if (this.editingBookmarkId.length === 0) {
+      return;
+    }
+    const nextText = this.editingBookmarkDraft;
+    if (nextText.trim().length === 0) {
+      this.showToast('书签内容不能为空');
+      return;
+    }
+    const next: Array<QuickBookmarkItem> = [];
+    for (let i = 0; i < this.quickBookmarks.length; i++) {
+      const cur = this.quickBookmarks[i];
+      if (cur.id === this.editingBookmarkId) {
+        next.push(new QuickBookmarkItem(cur.id, nextText));
+      } else {
+        next.push(cur);
+      }
+    }
+    this.persistQuickBookmarks(next);
+    this.editingBookmarkId = '';
+    this.editingBookmarkDraft = '';
+    this.showToast('已更新快捷书签');
+  }
+
+  private moveQuickBookmark(index: number, delta: number): void {
+    const target = index + delta;
+    if (index < 0 || index >= this.quickBookmarks.length || target < 0 || target >= this.quickBookmarks.length) {
+      return;
+    }
+    const next: Array<QuickBookmarkItem> = [];
+    for (let i = 0; i < this.quickBookmarks.length; i++) {
+      next.push(this.quickBookmarks[i]);
+    }
+    const temp = next[index];
+    next[index] = next[target];
+    next[target] = temp;
+    this.persistQuickBookmarks(next);
+  }
+
+  private deleteQuickBookmark(id: string): void {
+    const next: Array<QuickBookmarkItem> = [];
+    for (let i = 0; i < this.quickBookmarks.length; i++) {
+      if (this.quickBookmarks[i].id !== id) {
+        next.push(this.quickBookmarks[i]);
+      }
+    }
+    if (this.editingBookmarkId === id) {
+      this.editingBookmarkId = '';
+      this.editingBookmarkDraft = '';
+    }
+    this.persistQuickBookmarks(next);
+    this.showToast('已删除快捷书签');
   }
 
   private syncDefaultProviderSelection(): void {
@@ -2288,6 +2401,69 @@ struct Index {
         }
         .width('100%')
 
+        // 快捷书签管理入口（聊天框上方悬浮书签图标的数据源）
+        Column({ space: 8 }) {
+          Text('快捷输入')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Row({ space: 12 }) {
+            Row() {
+              SymbolGlyph($r('sys.symbol.bookmark_fill'))
+                .fontSize(17)
+                .fontColor([PaseoColors.ACCENT_TEXT])
+            }
+            .width(36)
+            .height(36)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(PaseoRadius.SM)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+
+            Column({ space: 3 }) {
+              Text('快捷书签')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+              Text(
+                this.quickBookmarks.length > 0
+                  ? `已设置 ${this.quickBookmarks.length} 条 · 添加、编辑、排序或删除`
+                  : '添加常用短语或提示词，聊天时一键插入末尾'
+              )
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_MUTED)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            if (this.quickBookmarks.length > 0) {
+              Text(`${this.quickBookmarks.length}`)
+                .fontSize(11)
+                .fontFamily('monospace')
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+                .backgroundColor(PaseoColors.ACCENT_SOFT)
+                .borderRadius(PaseoRadius.PILL)
+                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            }
+
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(14)
+              .fontColor([PaseoColors.TEXT_MUTED])
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .onClick(() => {
+            this.openBookmarksManageView();
+          })
+        }
+        .width('100%')
+
         Row({ space: 10 }) {
           Column({ space: 3 }) {
             Text('系统通知权限')
@@ -3273,9 +3449,326 @@ struct Index {
   }
 
   @Builder
+  private bookmarksManageSheetBuilder() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Row({ space: 10 }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.chevron_left'))
+              .fontSize(16)
+              .fontColor([PaseoColors.TEXT_PRIMARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.cancelEditQuickBookmark();
+            this.activeSheetType = 'host';
+          })
+
+          Column({ space: 2 }) {
+            Text('快捷书签')
+              .fontSize(PaseoType.TITLE_MD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text(`已保存 ${this.quickBookmarks.length} 条 · 点击书签将直接追加到聊天输入框末尾`)
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.cancelEditQuickBookmark();
+            this.closeHomeSheet();
+          })
+        }
+        .width('100%')
+
+        // 添加快捷书签表单
+        Column({ space: 10 }) {
+          Text('新增快捷书签')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          TextArea({
+            placeholder: '输入一段常用文本或提示词…',
+            text: this.newBookmarkDraft
+          })
+            .width('100%')
+            .constraintSize({ minHeight: 72, maxHeight: 140 })
+            .fontSize(PaseoType.BODY_SM)
+            .lineHeight(20)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .placeholderColor(PaseoColors.TEXT_SUBTLE)
+            .caretColor(PaseoColors.ACCENT)
+            .backgroundColor(PaseoColors.BG_INPUT)
+            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+            .borderRadius(PaseoRadius.MD)
+            .padding(10)
+            .onChange((v: string) => {
+              this.newBookmarkDraft = v;
+            })
+
+          Row({ space: 8 }) {
+            Text('支持多行文本，插入时原样拼接到末尾')
+              .fontSize(PaseoType.MICRO)
+              .fontColor(PaseoColors.TEXT_SUBTLE)
+              .layoutWeight(1)
+
+            Button('添加书签')
+              .height(36)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+              .backgroundColor(
+                this.newBookmarkDraft.trim().length > 0 ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD_ELEVATED
+              )
+              .borderRadius(PaseoRadius.SM)
+              .padding({ left: 14, right: 14 })
+              .enabled(this.newBookmarkDraft.trim().length > 0)
+              .onClick(() => {
+                this.addQuickBookmark();
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.BG_CARD)
+        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+
+        // 已保存书签列表（支持编辑 / 上下排序 / 删除）
+        Column({ space: 8 }) {
+          Row() {
+            Text('书签列表')
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_MUTED)
+            Blank()
+            if (this.quickBookmarks.length > 1) {
+              Text('点击上下箭头调整顺序')
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_SUBTLE)
+            }
+          }
+          .width('100%')
+
+          if (this.quickBookmarks.length === 0) {
+            Column({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.bookmark'))
+                .fontSize(26)
+                .fontColor([PaseoColors.TEXT_SUBTLE])
+              Text('还没有快捷书签')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_SECONDARY)
+              Text('在上方输入常用文本并点击「添加书签」即可保存')
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_SUBTLE)
+                .textAlign(TextAlign.Center)
+            }
+            .width('100%')
+            .padding({ top: 28, bottom: 28, left: 16, right: 16 })
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          } else {
+            ForEach(this.quickBookmarks, (item: QuickBookmarkItem, idx: number) => {
+              Column({ space: 10 }) {
+                if (this.editingBookmarkId === item.id) {
+                  TextArea({
+                    placeholder: '编辑书签内容…',
+                    text: this.editingBookmarkDraft
+                  })
+                    .width('100%')
+                    .constraintSize({ minHeight: 72, maxHeight: 150 })
+                    .fontSize(PaseoType.BODY_SM)
+                    .lineHeight(20)
+                    .fontColor(PaseoColors.TEXT_PRIMARY)
+                    .placeholderColor(PaseoColors.TEXT_SUBTLE)
+                    .caretColor(PaseoColors.ACCENT)
+                    .backgroundColor(PaseoColors.BG_INPUT)
+                    .border({ width: 1, color: PaseoColors.ACCENT })
+                    .borderRadius(PaseoRadius.SM)
+                    .padding(10)
+                    .onChange((v: string) => {
+                      this.editingBookmarkDraft = v;
+                    })
+
+                  Row({ space: 8 }) {
+                    Blank()
+                    Button('取消')
+                      .height(34)
+                      .fontSize(12)
+                      .fontColor(PaseoColors.TEXT_SECONDARY)
+                      .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                      .borderRadius(PaseoRadius.SM)
+                      .padding({ left: 12, right: 12 })
+                      .onClick(() => {
+                        this.cancelEditQuickBookmark();
+                      })
+                    Button('保存')
+                      .height(34)
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor('#FFFFFF')
+                      .backgroundColor(
+                        this.editingBookmarkDraft.trim().length > 0 ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD_ELEVATED
+                      )
+                      .borderRadius(PaseoRadius.SM)
+                      .padding({ left: 14, right: 14 })
+                      .enabled(this.editingBookmarkDraft.trim().length > 0)
+                      .onClick(() => {
+                        this.saveEditQuickBookmark();
+                      })
+                  }
+                  .width('100%')
+                } else {
+                  Row({ space: 10 }) {
+                    Text(`${idx + 1}`)
+                      .fontSize(11)
+                      .fontFamily('monospace')
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(PaseoColors.ACCENT_TEXT)
+                      .width(22)
+                      .height(22)
+                      .textAlign(TextAlign.Center)
+                      .borderRadius(PaseoRadius.PILL)
+                      .backgroundColor(PaseoColors.ACCENT_SOFT)
+
+                    Text(item.text)
+                      .fontSize(PaseoType.BODY_SM)
+                      .lineHeight(20)
+                      .fontColor(PaseoColors.TEXT_PRIMARY)
+                      .maxLines(4)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Top)
+
+                  Row({ space: 8 }) {
+                    // 上移
+                    Row({ space: 3 }) {
+                      SymbolGlyph($r('sys.symbol.chevron_up'))
+                        .fontSize(13)
+                        .fontColor([idx > 0 ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_SUBTLE])
+                      Text('上移')
+                        .fontSize(11)
+                        .fontColor(idx > 0 ? PaseoColors.TEXT_SECONDARY : PaseoColors.TEXT_SUBTLE)
+                    }
+                    .height(30)
+                    .padding({ left: 8, right: 8 })
+                    .borderRadius(PaseoRadius.SM)
+                    .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                    .opacity(idx > 0 ? 1 : 0.45)
+                    .enabled(idx > 0)
+                    .onClick(() => {
+                      this.moveQuickBookmark(idx, -1);
+                    })
+
+                    // 下移
+                    Row({ space: 3 }) {
+                      SymbolGlyph($r('sys.symbol.chevron_down'))
+                        .fontSize(13)
+                        .fontColor([
+                          idx < this.quickBookmarks.length - 1 ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_SUBTLE
+                        ])
+                      Text('下移')
+                        .fontSize(11)
+                        .fontColor(
+                          idx < this.quickBookmarks.length - 1 ? PaseoColors.TEXT_SECONDARY : PaseoColors.TEXT_SUBTLE
+                        )
+                    }
+                    .height(30)
+                    .padding({ left: 8, right: 8 })
+                    .borderRadius(PaseoRadius.SM)
+                    .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                    .opacity(idx < this.quickBookmarks.length - 1 ? 1 : 0.45)
+                    .enabled(idx < this.quickBookmarks.length - 1)
+                    .onClick(() => {
+                      this.moveQuickBookmark(idx, 1);
+                    })
+
+                    Blank()
+
+                    // 编辑
+                    Row({ space: 4 }) {
+                      SymbolGlyph($r('sys.symbol.square_and_pencil'))
+                        .fontSize(13)
+                        .fontColor([PaseoColors.ACCENT_TEXT])
+                      Text('编辑')
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(PaseoColors.ACCENT_TEXT)
+                    }
+                    .height(30)
+                    .padding({ left: 9, right: 9 })
+                    .borderRadius(PaseoRadius.SM)
+                    .backgroundColor(PaseoColors.ACCENT_SOFT)
+                    .onClick(() => {
+                      this.startEditQuickBookmark(item);
+                    })
+
+                    // 删除
+                    Row() {
+                      SymbolGlyph($r('sys.symbol.trash'))
+                        .fontSize(14)
+                        .fontColor([PaseoColors.DANGER_TEXT])
+                    }
+                    .width(30)
+                    .height(30)
+                    .justifyContent(FlexAlign.Center)
+                    .borderRadius(PaseoRadius.SM)
+                    .backgroundColor(PaseoColors.DANGER_BG)
+                    .onClick(() => {
+                      this.deleteQuickBookmark(item.id);
+                    })
+                  }
+                  .width('100%')
+                }
+              }
+              .width('100%')
+              .padding(12)
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: this.editingBookmarkId === item.id ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE
+              })
+            }, (item: QuickBookmarkItem, idx: number) => `${item.id}_${idx}_${item.text}_${this.editingBookmarkId === item.id}_${this.quickBookmarks.length}`)
+          }
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+    }
+    .backgroundColor(PaseoColors.BG_SURFACE)
+  }
+
+  @Builder
   private activeHomeSheetBuilder() {
     if (this.activeSheetType === 'host') {
       this.hostManageSheetBuilder()
+    } else if (this.activeSheetType === 'bookmarks') {
+      this.bookmarksManageSheetBuilder()
     } else if (this.activeSheetType === 'new_tab') {
       this.newTabSheetBuilder()
     } else if (this.activeSheetType === 'session_actions') {
