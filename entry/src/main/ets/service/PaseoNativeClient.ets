@@ -1431,8 +1431,10 @@ export class PaseoNativeClient {
     const pinnedAt = JsonHelper.str(payload, 'pinnedAt');
     const ws = this.workspacesMap.get(workspaceId);
     if (ws) {
-      ws.pinnedAt = pinned ? (pinnedAt.length > 0 ? pinnedAt : new Date().toISOString()) : '';
-      this.emitWorkspacesChanged();
+      const nextWs = ws.clone();
+      nextWs.pinnedAt = pinned ? (pinnedAt.length > 0 ? pinnedAt : new Date().toISOString()) : '';
+      this.workspacesMap.set(workspaceId, nextWs);
+      this.emitAllDirectoryChanged();
     }
     return pinnedAt;
   }
@@ -1445,6 +1447,8 @@ export class PaseoNativeClient {
     if (workspaceId.trim().length === 0) {
       throw new Error('无效的会话 ID');
     }
+    const existingBefore = this.workspacesMap.get(workspaceId);
+    const prevCustomTitle = existingBefore ? existingBefore.title.trim() : '';
     const reqId = this.nextRequestId('wsren');
     const trimmed = newTitle.trim();
     const reqObj: Record<string, Object> = {
@@ -1461,11 +1465,22 @@ export class PaseoNativeClient {
     if (errText.length > 0) {
       throw new Error(errText);
     }
-    const resolvedTitle = JsonHelper.str(payload, 'title', trimmed);
+    const resolvedTitle = trimmed.length === 0 ? '' : JsonHelper.str(payload, 'title', trimmed).trim();
     const ws = this.workspacesMap.get(workspaceId);
     if (ws) {
-      ws.name = resolvedTitle;
+      const nextWs = ws.clone();
+      if (resolvedTitle.length > 0) {
+        nextWs.title = resolvedTitle;
+        nextWs.name = resolvedTitle;
+      } else {
+        nextWs.title = '';
+        if (nextWs.name.trim().length === 0 || (prevCustomTitle.length > 0 && nextWs.name.trim() === prevCustomTitle)) {
+          nextWs.name = nextWs.branch.length > 0 ? nextWs.branch : nextWs.projectDisplayName;
+        }
+      }
+      this.workspacesMap.set(workspaceId, nextWs);
       this.emitAllDirectoryChanged();
+      return nextWs.getDisplayName();
     }
     return resolvedTitle;
   }
@@ -1498,7 +1513,9 @@ export class PaseoNativeClient {
     }
     const ag = this.agentsMap.get(agentId);
     if (ag) {
-      ag.title = trimmed;
+      const nextAg = ag.clone();
+      nextAg.title = trimmed;
+      this.agentsMap.set(agentId, nextAg);
       this.emitAllDirectoryChanged();
     }
     return trimmed;
@@ -2853,6 +2870,7 @@ export class PaseoNativeClient {
     ws.id = JsonHelper.str(rec, 'id');
     ws.projectId = JsonHelper.str(rec, 'projectId');
     ws.name = JsonHelper.str(rec, 'name');
+    ws.title = JsonHelper.str(rec, 'title');
     ws.projectDisplayName = JsonHelper.str(rec, 'projectDisplayName');
     ws.projectRootPath = JsonHelper.str(rec, 'projectRootPath');
     ws.projectKind = JsonHelper.str(rec, 'projectKind');

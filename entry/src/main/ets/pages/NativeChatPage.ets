@@ -1510,11 +1510,8 @@ export struct NativeChatPage {
     }
     this.isRenamingItem = true;
     this.client.renameWorkspace(this.currentWorkspace.id, nextTitle)
-      .then((resolved: string) => {
+      .then(() => {
         this.isRenamingItem = false;
-        if (this.currentWorkspace) {
-          this.currentWorkspace.name = resolved;
-        }
         this.refreshWorkspaceAndSiblings();
         this.renameWorkspaceDraft = this.getSessionDisplayName();
         this.showToast(clearTitle ? '已恢复自动命名' : '会话已重命名');
@@ -1536,10 +1533,11 @@ export struct NativeChatPage {
     }
     this.isRenamingItem = true;
     this.client.renameAgent(this.agent.id, nextName)
-      .then((resolved: string) => {
+      .then(() => {
         this.isRenamingItem = false;
-        if (this.agent) {
-          this.agent.title = resolved;
+        const latestAgent = this.client.getCachedAgentById(this.currentAgentId);
+        if (latestAgent) {
+          this.agent = latestAgent;
         }
         this.refreshWorkspaceAndSiblings();
         this.showToast(this.currentWorkspace ? '当前标签已重命名' : '会话已重命名');
@@ -2922,7 +2920,7 @@ export struct NativeChatPage {
           .onClick(() => {
             this.switchToSiblingAgent(ag);
           })
-        }, (ag: AgentSummary) => `${ag.id}_${ag.status}_${ag.updatedAt}`)
+        }, (ag: AgentSummary) => `${ag.id}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.updatedAt}`)
       }
       .width('100%')
       .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })

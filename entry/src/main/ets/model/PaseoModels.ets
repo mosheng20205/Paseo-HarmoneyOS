@@ -497,12 +497,39 @@ export class AgentSummary {
     const tmp = new AgentModeItem(this.currentModeId, this.currentModeId);
     return tmp.getFriendlyLabel();
   }
+
+  public clone(): AgentSummary {
+    const copy = new AgentSummary();
+    copy.id = this.id;
+    copy.title = this.title;
+    copy.provider = this.provider;
+    copy.model = this.model;
+    copy.status = this.status;
+    copy.workspaceId = this.workspaceId;
+    copy.projectName = this.projectName;
+    copy.cwd = this.cwd;
+    copy.updatedAt = this.updatedAt;
+    copy.createdAt = this.createdAt;
+    copy.requiresAttention = this.requiresAttention;
+    copy.attentionReason = this.attentionReason;
+    copy.lastError = this.lastError;
+    copy.currentModeId = this.currentModeId;
+    copy.availableModes = this.availableModes.slice();
+    copy.pendingPermissions = this.pendingPermissions.slice();
+    copy.archivedAt = this.archivedAt;
+    copy.background = this.background;
+    copy.providerUnavailable = this.providerUnavailable;
+    copy.lastUsage = this.lastUsage;
+    copy.sessionMetrics = this.sessionMetrics.slice();
+    return copy;
+  }
 }
 
 export class WorkspaceSummary {
   id: string = '';
   projectId: string = '';
   name: string = '';
+  title: string = '';
   projectDisplayName: string = '';
   projectRootPath: string = '';
   projectKind: string = '';
@@ -530,6 +557,9 @@ export class WorkspaceSummary {
   }
 
   public getDisplayName(): string {
+    if (this.title.trim().length > 0) {
+      return this.title.trim();
+    }
     if (this.name.trim().length > 0) {
       return this.name.trim();
     }
@@ -537,6 +567,32 @@ export class WorkspaceSummary {
       return this.projectDisplayName.trim();
     }
     return this.id;
+  }
+
+  public clone(): WorkspaceSummary {
+    const copy = new WorkspaceSummary();
+    copy.id = this.id;
+    copy.projectId = this.projectId;
+    copy.name = this.name;
+    copy.title = this.title;
+    copy.projectDisplayName = this.projectDisplayName;
+    copy.projectRootPath = this.projectRootPath;
+    copy.projectKind = this.projectKind;
+    copy.workspaceKind = this.workspaceKind;
+    copy.branch = this.branch;
+    copy.status = this.status;
+    copy.workspaceDirectory = this.workspaceDirectory;
+    copy.activityAt = this.activityAt;
+    copy.updatedAt = this.updatedAt;
+    copy.pinnedAt = this.pinnedAt;
+    copy.waitingOn = this.waitingOn;
+    copy.agentCount = this.agentCount;
+    copy.runningCount = this.runningCount;
+    copy.pendingPermissionCount = this.pendingPermissionCount;
+    copy.primaryAgentId = this.primaryAgentId;
+    copy.primaryAgentTitle = this.primaryAgentTitle;
+    copy.primaryProvider = this.primaryProvider;
+    return copy;
   }
 }
 
@@ -572,6 +628,15 @@ export class ProjectWorkspaceGroup {
       }
     }
     return false;
+  }
+
+  public getRenderKey(expanded: boolean): string {
+    const wsParts: Array<string> = [];
+    for (let i = 0; i < this.workspaces.length; i++) {
+      const ws = this.workspaces[i];
+      wsParts.push(`${ws.id}:${ws.title}:${ws.name}:${ws.branch}:${ws.pinnedAt}:${ws.runningCount}:${ws.pendingPermissionCount}:${ws.agentCount}:${ws.status}:${ws.activityAt}`);
+    }
+    return `${this.projectId}_${this.projectName}_${this.workspaces.length}_${this.runningCount}_${this.pendingPermissionCount}_${this.pinnedCount}_${expanded}_${wsParts.join('|')}`;
   }
 
   public hasRealProjectId(): boolean {

@@ -168,6 +168,12 @@ struct Index {
       },
       onWorkspacesChanged: (list: Array<WorkspaceSummary>) => {
         this.workspaces = list;
+        if (this.actionWorkspace) {
+          const refreshed = this.client.getCachedWorkspaceById(this.actionWorkspace.id);
+          if (refreshed) {
+            this.actionWorkspace = refreshed;
+          }
+        }
         this.scheduleSyncProjectGroups();
         this.isRefreshing = false;
       },
@@ -585,7 +591,7 @@ struct Index {
     if (ws.primaryAgentId.length > 0) {
       this.openChatById(
         ws.primaryAgentId,
-        ws.primaryAgentTitle.length > 0 ? ws.primaryAgentTitle : ws.getDisplayName()
+        ws.getDisplayName().length > 0 ? ws.getDisplayName() : ws.primaryAgentTitle
       );
       return;
     }
@@ -1626,7 +1632,7 @@ struct Index {
               .onClick(() => {
                 this.openWorkspacePrimary(ws);
               })
-            }, (ws: WorkspaceSummary) => `${ws.id}_${ws.name}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.agentCount}_${ws.activityAt}`)
+            }, (ws: WorkspaceSummary) => `${ws.id}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.agentCount}_${ws.status}_${ws.activityAt}`)
           }
 
           // 底部明确的新建独立会话入口
@@ -3354,7 +3360,7 @@ struct Index {
                   ListItem() {
                     this.projectGroupSection(grp)
                   }
-                }, (grp: ProjectWorkspaceGroup) => `${grp.projectId}_${grp.workspaces.length}_${grp.runningCount}_${grp.pendingPermissionCount}_${grp.pinnedCount}_${this.isProjectExpanded(grp.projectId)}`)
+                }, (grp: ProjectWorkspaceGroup) => grp.getRenderKey(this.isProjectExpanded(grp.projectId)))
               }
               .width('100%')
               .height('100%')
@@ -3388,7 +3394,7 @@ struct Index {
                   ListItem() {
                     this.workspaceCard(ws)
                   }
-                }, (ws: WorkspaceSummary) => `pin_ws_${ws.id}_${ws.name}_${ws.pinnedAt}_${ws.activityAt}_${ws.agentCount}`)
+                }, (ws: WorkspaceSummary) => `pin_ws_${ws.id}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.activityAt}_${ws.agentCount}`)
 
                 ForEach(this.getPinnedAgents(), (ag: AgentSummary) => {
                   ListItem() {
