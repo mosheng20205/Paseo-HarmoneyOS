@@ -229,15 +229,311 @@ export class AgentModeItem {
   }
 }
 
+export class ThinkingOptionItem {
+  id: string = '';
+  label: string = '';
+  description: string = '';
+  isDefault: boolean = false;
+
+  constructor(id: string, label: string = '', description: string = '', isDefault: boolean = false) {
+    this.id = id;
+    this.label = label.length > 0 ? label : id;
+    this.description = description;
+    this.isDefault = isDefault;
+  }
+
+  public getFriendlyLabel(): string {
+    const raw = (this.label.length > 0 ? this.label : this.id).trim();
+    const compact = raw.replace(/[\s_-]+/g, '').toLowerCase();
+    const compactId = this.id.trim().replace(/[\s_-]+/g, '').toLowerCase();
+    if (compactId === 'off' || compactId === 'none' || compactId === 'disabled' || compact === 'off' || compact === 'none') {
+      return '关闭';
+    }
+    if (compactId === 'minimal' || compact === 'minimal') {
+      return '极低';
+    }
+    if (compactId === 'low' || compact === 'low') {
+      return '低';
+    }
+    if (compactId === 'medium' || compactId === 'med' || compact === 'medium') {
+      return '中';
+    }
+    if (compactId === 'high' || compact === 'high') {
+      return '高';
+    }
+    if (compactId === 'xhigh' || compactId === 'extrahigh' || compact === 'xhigh' || compact === 'extrahigh') {
+      return '极高';
+    }
+    if (compactId === 'max' || compact === 'max') {
+      return '最大';
+    }
+    if (compactId === 'adaptive' || compact === 'adaptive') {
+      return '自适应';
+    }
+    if (compactId === 'auto' || compact === 'auto') {
+      return '自动';
+    }
+    if (compactId === 'default' || compact === 'default') {
+      return '默认';
+    }
+    if (raw.length > 0) {
+      return raw.charAt(0).toUpperCase() + raw.slice(1);
+    }
+    return this.id;
+  }
+
+  public isDisabledOption(): boolean {
+    const compactId = this.id.trim().replace(/[\s_-]+/g, '').toLowerCase();
+    return compactId === 'off' || compactId === 'none' || compactId === 'disabled';
+  }
+
+  public clone(): ThinkingOptionItem {
+    return new ThinkingOptionItem(this.id, this.label, this.description, this.isDefault);
+  }
+}
+
+export function formatThinkingOptionIdLabel(optionId: string): string {
+  if (optionId.trim().length === 0) {
+    return '默认';
+  }
+  const tmp = new ThinkingOptionItem(optionId, optionId);
+  return tmp.getFriendlyLabel();
+}
+
+export class AgentOptionChoiceItem {
+  value: string = '';
+  label: string = '';
+  description: string = '';
+  isDefault: boolean = false;
+
+  constructor(value: string, label: string = '', description: string = '', isDefault: boolean = false) {
+    this.value = value;
+    this.label = label.length > 0 ? label : value;
+    this.description = description;
+    this.isDefault = isDefault;
+  }
+
+  public clone(): AgentOptionChoiceItem {
+    return new AgentOptionChoiceItem(this.value, this.label, this.description, this.isDefault);
+  }
+}
+
+export class AgentOptionControlItem {
+  key: string = '';
+  type: string = 'toggle'; // 'toggle' | 'select'
+  label: string = '';
+  description: string = '';
+  tooltip: string = '';
+  icon: string = '';
+  defaultBool: boolean = false;
+  defaultStr: string = '';
+  boolValue: boolean = false;
+  strValue: string = '';
+  hasExplicitValue: boolean = false;
+  choices: Array<AgentOptionChoiceItem> = [];
+
+  constructor(
+    key: string,
+    type: string,
+    label: string,
+    description: string = '',
+    tooltip: string = '',
+    icon: string = ''
+  ) {
+    this.key = key;
+    this.type = type === 'select' ? 'select' : 'toggle';
+    this.label = label.length > 0 ? label : key;
+    this.description = description;
+    this.tooltip = tooltip;
+    this.icon = icon;
+  }
+
+  public isToggle(): boolean {
+    return this.type === 'toggle';
+  }
+
+  public isSelect(): boolean {
+    return this.type === 'select';
+  }
+
+  public isAutoAccept(): boolean {
+    return this.key === 'auto_accept';
+  }
+
+  public getEffectiveBool(): boolean {
+    return this.hasExplicitValue ? this.boolValue : this.defaultBool;
+  }
+
+  public getEffectiveStr(): string {
+    if (this.hasExplicitValue && this.strValue.length > 0) {
+      return this.strValue;
+    }
+    if (this.defaultStr.length > 0) {
+      return this.defaultStr;
+    }
+    return this.choices.length > 0 ? this.choices[0].value : '';
+  }
+
+  public getSelectedChoiceLabel(): string {
+    const val = this.getEffectiveStr();
+    for (let i = 0; i < this.choices.length; i++) {
+      if (this.choices[i].value === val) {
+        return this.choices[i].label;
+      }
+    }
+    return val;
+  }
+
+  public getFriendlyLabel(): string {
+    if (this.key === 'auto_accept') {
+      return '自动批准权限';
+    }
+    if (this.key === 'fast_mode') {
+      return '快速模式';
+    }
+    if (this.key === 'plan_mode') {
+      return '计划模式';
+    }
+    if (this.key === 'speed') {
+      return '速度';
+    }
+    return this.label.length > 0 ? this.label : this.key;
+  }
+
+  public getFriendlySubtitle(): string {
+    if (this.key === 'auto_accept') {
+      return this.tooltip.length > 0 ? this.tooltip : 'Auto accept permission prompts';
+    }
+    if (this.description.length > 0) {
+      return this.description;
+    }
+    if (this.tooltip.length > 0) {
+      return this.tooltip;
+    }
+    return '';
+  }
+
+  public getShortChipLabel(): string {
+    if (this.key === 'auto_accept') {
+      return this.getEffectiveBool() ? '自动批准: 开' : '自动批准';
+    }
+    if (this.isToggle()) {
+      return this.getEffectiveBool() ? `${this.getFriendlyLabel()}: 开` : this.getFriendlyLabel();
+    }
+    const selLabel = this.getSelectedChoiceLabel();
+    return selLabel.length > 0 ? `${this.getFriendlyLabel()}: ${selLabel}` : this.getFriendlyLabel();
+  }
+
+  public isActiveHighlight(): boolean {
+    if (this.isToggle()) {
+      return this.getEffectiveBool();
+    }
+    const cur = this.getEffectiveStr();
+    if (cur.length === 0) {
+      return false;
+    }
+    return this.defaultStr.length > 0 ? cur !== this.defaultStr : true;
+  }
+
+  public clone(): AgentOptionControlItem {
+    const copy = new AgentOptionControlItem(
+      this.key,
+      this.type,
+      this.label,
+      this.description,
+      this.tooltip,
+      this.icon
+    );
+    copy.defaultBool = this.defaultBool;
+    copy.defaultStr = this.defaultStr;
+    copy.boolValue = this.boolValue;
+    copy.strValue = this.strValue;
+    copy.hasExplicitValue = this.hasExplicitValue;
+    for (let i = 0; i < this.choices.length; i++) {
+      copy.choices.push(this.choices[i].clone());
+    }
+    return copy;
+  }
+}
+
+export class DraftOptionEntry {
+  key: string = '';
+  valueType: string = 'boolean'; // 'boolean' | 'string'
+  boolValue: boolean = false;
+  strValue: string = '';
+
+  constructor(key: string, valueType: string, boolValue: boolean = false, strValue: string = '') {
+    this.key = key;
+    this.valueType = valueType === 'string' ? 'string' : 'boolean';
+    this.boolValue = boolValue;
+    this.strValue = strValue;
+  }
+
+  public clone(): DraftOptionEntry {
+    return new DraftOptionEntry(this.key, this.valueType, this.boolValue, this.strValue);
+  }
+}
+
 export class ProviderModelInfo {
   id: string = '';
   label: string = '';
   isDefault: boolean = false;
+  aliases: Array<string> = [];
+  thinkingOptions: Array<ThinkingOptionItem> = [];
+  defaultThinkingOptionId: string = '';
 
-  constructor(id: string, label: string, isDefault: boolean = false) {
+  constructor(
+    id: string,
+    label: string,
+    isDefault: boolean = false,
+    aliases: Array<string> = [],
+    thinkingOptions: Array<ThinkingOptionItem> = [],
+    defaultThinkingOptionId: string = ''
+  ) {
     this.id = id;
     this.label = label.length > 0 ? label : id;
     this.isDefault = isDefault;
+    this.aliases = aliases.slice();
+    for (let i = 0; i < thinkingOptions.length; i++) {
+      this.thinkingOptions.push(thinkingOptions[i].clone());
+    }
+    this.defaultThinkingOptionId = defaultThinkingOptionId;
+    if (this.defaultThinkingOptionId.length === 0) {
+      for (let i = 0; i < this.thinkingOptions.length; i++) {
+        if (this.thinkingOptions[i].isDefault) {
+          this.defaultThinkingOptionId = this.thinkingOptions[i].id;
+          break;
+        }
+      }
+    }
+  }
+
+  public matchesModelId(targetId: string): boolean {
+    const trimmed = targetId.trim();
+    if (trimmed.length === 0) {
+      return false;
+    }
+    if (this.id === trimmed) {
+      return true;
+    }
+    for (let i = 0; i < this.aliases.length; i++) {
+      if (this.aliases[i] === trimmed) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public getDefaultThinkingId(): string {
+    if (this.defaultThinkingOptionId.length > 0) {
+      return this.defaultThinkingOptionId;
+    }
+    for (let i = 0; i < this.thinkingOptions.length; i++) {
+      if (this.thinkingOptions[i].isDefault) {
+        return this.thinkingOptions[i].id;
+      }
+    }
+    return this.thinkingOptions.length > 0 ? this.thinkingOptions[0].id : '';
   }
 }
 
@@ -256,6 +552,29 @@ export class ProviderSnapshotItem {
     this.status = status;
     this.enabled = enabled;
     this.defaultModeId = defaultModeId;
+  }
+
+  public findModel(modelId: string): ProviderModelInfo | null {
+    const trimmed = modelId.trim();
+    if (trimmed.length > 0) {
+      for (let i = 0; i < this.models.length; i++) {
+        if (this.models[i].id === trimmed) {
+          return this.models[i];
+        }
+      }
+      for (let i = 0; i < this.models.length; i++) {
+        if (this.models[i].matchesModelId(trimmed)) {
+          return this.models[i];
+        }
+      }
+      return null;
+    }
+    for (let i = 0; i < this.models.length; i++) {
+      if (this.models[i].isDefault) {
+        return this.models[i];
+      }
+    }
+    return this.models.length > 0 ? this.models[0] : null;
   }
 }
 
@@ -723,9 +1042,75 @@ export class AgentSummary {
   botId: string = '';
   delegatedBotId: string = '';
   teamId: string = '';
+  thinkingOptionId: string = '';
+  effectiveThinkingOptionId: string = '';
+  runtimeThinkingOptionId: string = '';
+  runtimeModelId: string = '';
+  controls: Array<AgentOptionControlItem> = [];
 
   public getOwnerBotId(): string {
     return this.delegatedBotId.length > 0 ? this.delegatedBotId : this.botId;
+  }
+
+  public getControlByKey(key: string): AgentOptionControlItem | null {
+    for (let i = 0; i < this.controls.length; i++) {
+      if (this.controls[i].key === key) {
+        return this.controls[i];
+      }
+    }
+    return null;
+  }
+
+  public hasAutoAcceptControl(): boolean {
+    return this.getControlByKey('auto_accept') !== null;
+  }
+
+  public isAutoAcceptEnabled(): boolean {
+    const ctrl = this.getControlByKey('auto_accept');
+    return ctrl !== null && ctrl.isToggle() && ctrl.getEffectiveBool();
+  }
+
+  public getResolvedThinkingOptionId(modelInfo: ProviderModelInfo | null): string {
+    if (modelInfo && this.runtimeThinkingOptionId.length > 0) {
+      for (let i = 0; i < modelInfo.thinkingOptions.length; i++) {
+        if (modelInfo.thinkingOptions[i].id === this.runtimeThinkingOptionId) {
+          return this.runtimeThinkingOptionId;
+        }
+      }
+    }
+    if (this.effectiveThinkingOptionId.length > 0 && this.effectiveThinkingOptionId !== 'default') {
+      return this.effectiveThinkingOptionId;
+    }
+    if (this.thinkingOptionId.length > 0 && this.thinkingOptionId !== 'default') {
+      return this.thinkingOptionId;
+    }
+    if (this.runtimeThinkingOptionId.length > 0 && this.runtimeThinkingOptionId !== 'default') {
+      return this.runtimeThinkingOptionId;
+    }
+    return modelInfo ? modelInfo.getDefaultThinkingId() : '';
+  }
+
+  public getEffectiveThinkingOptions(modelInfo: ProviderModelInfo | null): Array<ThinkingOptionItem> {
+    const out: Array<ThinkingOptionItem> = [];
+    if (modelInfo) {
+      for (let i = 0; i < modelInfo.thinkingOptions.length; i++) {
+        out.push(modelInfo.thinkingOptions[i].clone());
+      }
+    }
+    const resolvedId = this.getResolvedThinkingOptionId(modelInfo);
+    if (out.length > 0 && resolvedId.length > 0) {
+      let exists = false;
+      for (let i = 0; i < out.length; i++) {
+        if (out[i].id === resolvedId) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        out.push(new ThinkingOptionItem(resolvedId, resolvedId));
+      }
+    }
+    return out;
   }
 
   /**
@@ -822,6 +1207,13 @@ export class AgentSummary {
     copy.botId = this.botId;
     copy.delegatedBotId = this.delegatedBotId;
     copy.teamId = this.teamId;
+    copy.thinkingOptionId = this.thinkingOptionId;
+    copy.effectiveThinkingOptionId = this.effectiveThinkingOptionId;
+    copy.runtimeThinkingOptionId = this.runtimeThinkingOptionId;
+    copy.runtimeModelId = this.runtimeModelId;
+    for (let i = 0; i < this.controls.length; i++) {
+      copy.controls.push(this.controls[i].clone());
+    }
     return copy;
   }
 }
@@ -1213,22 +1605,34 @@ interface RawDefaultAgentPrefsJson {
   provider?: string;
   model?: string;
   mode?: string;
+  thinkingOptionId?: string;
+  autoAccept?: boolean;
 }
 
 /**
  * 全局默认 Agent 配置（设置页维护）：新建独立会话 / 新建标签时自动引用。
  * provider 为空字符串表示未启用自定义默认，回退到原有默认逻辑。
- * model / mode 为空字符串表示跟随该供应商自身的默认模型 / 默认权限模式。
+ * model / mode / thinkingOptionId 为空字符串表示跟随该供应商/模型自身的默认值。
  */
 export class DefaultAgentPrefs {
   provider: string = '';
   model: string = '';
   mode: string = '';
+  thinkingOptionId: string = '';
+  autoAccept: boolean = false;
 
-  constructor(provider: string = '', model: string = '', mode: string = '') {
+  constructor(
+    provider: string = '',
+    model: string = '',
+    mode: string = '',
+    thinkingOptionId: string = '',
+    autoAccept: boolean = false
+  ) {
     this.provider = provider;
     this.model = model;
     this.mode = mode;
+    this.thinkingOptionId = thinkingOptionId;
+    this.autoAccept = autoAccept;
   }
 
   public isSet(): boolean {
@@ -1236,7 +1640,13 @@ export class DefaultAgentPrefs {
   }
 
   public clone(): DefaultAgentPrefs {
-    return new DefaultAgentPrefs(this.provider, this.model, this.mode);
+    return new DefaultAgentPrefs(
+      this.provider,
+      this.model,
+      this.mode,
+      this.thinkingOptionId,
+      this.autoAccept
+    );
   }
 }
 
@@ -1244,6 +1654,8 @@ export interface ResolvedAgentSelection {
   provider: string;
   model: string;
   mode: string;
+  thinkingOptionId: string;
+  autoAccept: boolean;
 }
 
 function pickProviderFallbackModel(prov: ProviderSnapshotItem): string {
@@ -1263,7 +1675,7 @@ function pickProviderFallbackMode(prov: ProviderSnapshotItem): string {
 }
 
 /**
- * 将默认 Agent 配置解析为当前主机可用供应商列表下的具体 provider / model / mode。
+ * 将默认 Agent 配置解析为当前主机可用供应商列表下的具体 provider / model / mode / thinkingOptionId / autoAccept。
  * 若默认供应商在当前主机不存在，则回退到 fallbackProvider 或首个可用供应商。
  */
 export function resolveDefaultAgentSelection(
@@ -1271,7 +1683,13 @@ export function resolveDefaultAgentSelection(
   providers: Array<ProviderSnapshotItem>,
   fallbackProvider: string
 ): ResolvedAgentSelection {
-  const result: ResolvedAgentSelection = { provider: '', model: '', mode: '' };
+  const result: ResolvedAgentSelection = {
+    provider: '',
+    model: '',
+    mode: '',
+    thinkingOptionId: '',
+    autoAccept: prefs.autoAccept
+  };
   const usePrefsProvider = prefs.isSet();
   let matched: ProviderSnapshotItem | null = null;
   const wantedProvider = usePrefsProvider ? prefs.provider : fallbackProvider;
@@ -1287,6 +1705,7 @@ export function resolveDefaultAgentSelection(
       if (usePrefsProvider) {
         result.model = prefs.model;
         result.mode = prefs.mode;
+        result.thinkingOptionId = prefs.thinkingOptionId;
       }
       return result;
     }
@@ -1310,6 +1729,20 @@ export function resolveDefaultAgentSelection(
   }
   if (result.model.length === 0) {
     result.model = pickProviderFallbackModel(matched);
+  }
+
+  const resolvedModelObj = matched.findModel(result.model);
+  const wantThinking = matchedPrefsProvider ? prefs.thinkingOptionId : '';
+  if (wantThinking.length > 0 && resolvedModelObj) {
+    for (let i = 0; i < resolvedModelObj.thinkingOptions.length; i++) {
+      if (resolvedModelObj.thinkingOptions[i].id === wantThinking) {
+        result.thinkingOptionId = wantThinking;
+        break;
+      }
+    }
+  }
+  if (result.thinkingOptionId.length === 0 && resolvedModelObj) {
+    result.thinkingOptionId = resolvedModelObj.getDefaultThinkingId();
   }
 
   const wantMode = matchedPrefsProvider ? prefs.mode : '';
@@ -1582,7 +2015,9 @@ export class NativeProfileStore {
       return new DefaultAgentPrefs(
         typeof parsed.provider === 'string' ? parsed.provider.trim() : '',
         typeof parsed.model === 'string' ? parsed.model.trim() : '',
-        typeof parsed.mode === 'string' ? parsed.mode.trim() : ''
+        typeof parsed.mode === 'string' ? parsed.mode.trim() : '',
+        typeof parsed.thinkingOptionId === 'string' ? parsed.thinkingOptionId.trim() : '',
+        parsed.autoAccept === true
       );
     } catch (_e) {
       return new DefaultAgentPrefs();
@@ -1593,7 +2028,9 @@ export class NativeProfileStore {
     const raw: RawDefaultAgentPrefsJson = {
       provider: prefs.provider.trim(),
       model: prefs.model.trim(),
-      mode: prefs.mode.trim()
+      mode: prefs.mode.trim(),
+      thinkingOptionId: prefs.thinkingOptionId.trim(),
+      autoAccept: prefs.autoAccept === true
     };
     return JSON.stringify(raw);
   }

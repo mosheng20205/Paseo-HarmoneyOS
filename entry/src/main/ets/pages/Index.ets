@@ -6,6 +6,8 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HostConfig } from '../model/HostConfig';
 import {
   AgentModeItem,
+  AgentOptionChoiceItem,
+  AgentOptionControlItem,
   AgentSummary,
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
   APP_STORAGE_CURRENT_VIEWING_AGENT_ID,
@@ -17,7 +19,9 @@ import {
   ArchivedWorkspaceSummary,
   BotSummary,
   DefaultAgentPrefs,
+  DraftOptionEntry,
   formatRelativeTime,
+  formatThinkingOptionIdLabel,
   NativeHostProfile,
   NativeProfileStore,
   ProjectWorkspaceGroup,
@@ -28,6 +32,7 @@ import {
   resolveDefaultAgentSelection,
   SessionIsolationMode,
   SessionStateBucket,
+  ThinkingOptionItem,
   TransportChannel,
   WorkspaceSummary
 } from '../model/PaseoModels';
@@ -149,6 +154,8 @@ struct Index {
   @State defaultDraftProvider: string = '';
   @State defaultDraftModel: string = '';
   @State defaultDraftMode: string = '';
+  @State defaultDraftThinking: string = '';
+  @State defaultDraftAutoAccept: boolean = false;
   private newFormUserEdited: boolean = false;
 
   // 会话操作（重命名 / 新建标签 / 置顶）弹窗状态
@@ -176,6 +183,11 @@ struct Index {
   @State selectedProvider: string = 'claude';
   @State selectedModel: string = '';
   @State selectedMode: string = '';
+  @State selectedThinkingOptionId: string = '';
+  @State draftControls: Array<AgentOptionControlItem> = [];
+  @State draftOptionEdits: Array<DraftOptionEntry> = [];
+  @State isLoadingDraftControls: boolean = false;
+  private draftControlsSeq: number = 0;
   @State initialPromptText: string = '';
   @State isSubmittingCreate: boolean = false;
 
@@ -1461,6 +1473,7 @@ struct Index {
     }
     const keepModel = modelValid ? this.selectedModel : '';
     const keepMode = modeValid ? this.selectedMode : '';
+    const keepThinking = this.selectedThinkingOptionId;
     this.pickDefaultModelAndModeFor(matched);
     if (keepModel.length > 0) {
       this.selectedModel = keepModel;
@@ -1468,6 +1481,8 @@ struct Index {
     if (keepMode.length > 0) {
       this.selectedMode = keepMode;
     }
+    this.syncSelectedThinkingForModel(matched, keepThinking);
+    this.refreshHomeDraftControls();
   }
 
   private pickDefaultModelAndModeFor(prov: ProviderSnapshotItem): void {
@@ -1490,6 +1505,171 @@ struct Index {
     } else {
       this.selectedMode = '';
     }
+    this.syncSelectedThinkingForModel(prov, '');
+  }
+
+  private syncSelectedThinkingForModel(prov: ProviderSnapshotItem | null, preferredId: string): void {
+    if (!prov) {
+      this.selectedThinkingOptionId = preferredId;
+      return;
+    }
+    const modelObj = prov.findModel(this.selectedModel);
+    if (!modelObj || modelObj.thinkingOptions.length === 0) {
+      this.selectedThinkingOptionId = '';
+      return;
+    }
+    if (preferredId.length > 0) {
+      for (let i = 0; i < modelObj.thinkingOptions.length; i++) {
+        if (modelObj.thinkingOptions[i].id === preferredId) {
+          this.selectedThinkingOptionId = preferredId;
+          return;
+        }
+      }
+    }
+    this.selectedThinkingOptionId = modelObj.getDefaultThinkingId();
+  }
+
+  private getSelectedThinkingOptions(): Array<ThinkingOptionItem> {
+    const prov = this.getSelectedProviderObj();
+    if (!prov) {
+      return [];
+    }
+    const modelObj = prov.findModel(this.selectedModel);
+    return modelObj ? modelObj.thinkingOptions : [];
+  }
+
+  private getDefaultDraftThinkingOptions(): Array<ThinkingOptionItem> {
+    const prov = this.getDefaultDraftProviderObj();
+    if (!prov) {
+      return [];
+    }
+    const modelObj = prov.findModel(this.defaultDraftModel);
+    return modelObj ? modelObj.thinkingOptions : [];
+  }
+
+  private getEffectiveHomeDraftOptions(): Array<DraftOptionEntry> {
+    const out: Array<DraftOptionEntry> = [];
+    const seenKeys: Set<string> = new Set<string>();
+    for (let i = 0; i < this.draftOptionEdits.length; i++) {
+      const edit = this.draftOptionEdits[i];
+      if (this.draftControls.length > 0) {
+        let ctrlExists = false;
+        for (let j = 0; j < this.draftControls.length; j++) {
+          if (this.draftControls[j].key === edit.key) {
+            ctrlExists = true;
+            break;
+          }
+        }
+        if (!ctrlExists) {
+          continue;
+        }
+      }
+      out.push(edit.clone());
+      seenKeys.add(edit.key);
+    }
+    for (let i = 0; i < this.draftControls.length; i++) {
+      const ctrl = this.draftControls[i];
+      if (seenKeys.has(ctrl.key) || !ctrl.hasExplicitValue) {
+        continue;
+      }
+      if (ctrl.isToggle()) {
+        out.push(new DraftOptionEntry(ctrl.key, 'boolean', ctrl.boolValue, ''));
+      } else if (ctrl.strValue.length > 0) {
+        out.push(new DraftOptionEntry(ctrl.key, 'string', false, ctrl.strValue));
+      }
+    }
+    return out;
+  }
+
+  private setHomeDraftToggleOption(key: string, value: boolean): void {
+    const next: Array<DraftOptionEntry> = [];
+    let replaced = false;
+    for (let i = 0; i < this.draftOptionEdits.length; i++) {
+      if (this.draftOptionEdits[i].key === key) {
+        next.push(new DraftOptionEntry(key, 'boolean', value, ''));
+        replaced = true;
+      } else {
+        next.push(this.draftOptionEdits[i].clone());
+      }
+    }
+    if (!replaced) {
+      next.push(new DraftOptionEntry(key, 'boolean', value, ''));
+    }
+    this.draftOptionEdits = next;
+    const nextCtrls: Array<AgentOptionControlItem> = [];
+    for (let i = 0; i < this.draftControls.length; i++) {
+      const cloned = this.draftControls[i].clone();
+      if (cloned.key === key) {
+        cloned.boolValue = value;
+        cloned.hasExplicitValue = true;
+      }
+      nextCtrls.push(cloned);
+    }
+    this.draftControls = nextCtrls;
+  }
+
+  private setHomeDraftSelectOption(key: string, value: string): void {
+    const next: Array<DraftOptionEntry> = [];
+    let replaced = false;
+    for (let i = 0; i < this.draftOptionEdits.length; i++) {
+      if (this.draftOptionEdits[i].key === key) {
+        next.push(new DraftOptionEntry(key, 'string', false, value));
+        replaced = true;
+      } else {
+        next.push(this.draftOptionEdits[i].clone());
+      }
+    }
+    if (!replaced) {
+      next.push(new DraftOptionEntry(key, 'string', false, value));
+    }
+    this.draftOptionEdits = next;
+    const nextCtrls: Array<AgentOptionControlItem> = [];
+    for (let i = 0; i < this.draftControls.length; i++) {
+      const cloned = this.draftControls[i].clone();
+      if (cloned.key === key) {
+        cloned.strValue = value;
+        cloned.hasExplicitValue = true;
+      }
+      nextCtrls.push(cloned);
+    }
+    this.draftControls = nextCtrls;
+  }
+
+  private refreshHomeDraftControls(): void {
+    if (this.connStatus !== 'connected' || this.selectedProvider.trim().length === 0) {
+      return;
+    }
+    let cwd = '';
+    if (this.activeSheetType === 'new_tab' && this.targetWorkspace) {
+      cwd = this.targetWorkspace.workspaceDirectory;
+    } else if (this.sessionIsolation !== 'managed_directory') {
+      cwd = this.targetProjectRootPath;
+    }
+    this.draftControlsSeq += 1;
+    const seq = this.draftControlsSeq;
+    this.isLoadingDraftControls = true;
+    this.client.fetchDraftControls(
+      this.selectedProvider,
+      cwd,
+      this.selectedMode,
+      this.selectedModel,
+      this.selectedThinkingOptionId,
+      this.draftOptionEdits
+    )
+      .then((ctrls: Array<AgentOptionControlItem>) => {
+        if (seq !== this.draftControlsSeq) {
+          return;
+        }
+        this.isLoadingDraftControls = false;
+        this.draftControls = ctrls;
+      })
+      .catch(() => {
+        if (seq !== this.draftControlsSeq) {
+          return;
+        }
+        this.isLoadingDraftControls = false;
+        this.draftControls = [];
+      });
   }
 
   private getSelectedProviderObj(): ProviderSnapshotItem | null {
@@ -1513,12 +1693,18 @@ struct Index {
 
   private applyDefaultAgentPrefsToNewForm(): void {
     const prefs = this.getDefaultAgentPrefs();
+    this.draftControls = [];
+    this.draftOptionEdits = prefs.autoAccept
+      ? [new DraftOptionEntry('auto_accept', 'boolean', true, '')]
+      : [];
     if (this.providers.length === 0) {
       if (prefs.isSet()) {
         this.selectedProvider = prefs.provider;
         this.selectedModel = prefs.model;
         this.selectedMode = prefs.mode;
+        this.selectedThinkingOptionId = prefs.thinkingOptionId;
       }
+      this.refreshHomeDraftControls();
       return;
     }
     if (prefs.isSet()) {
@@ -1527,6 +1713,8 @@ struct Index {
       this.selectedProvider = resolved.provider;
       this.selectedModel = resolved.model;
       this.selectedMode = resolved.mode;
+      this.selectedThinkingOptionId = resolved.thinkingOptionId;
+      this.refreshHomeDraftControls();
     } else {
       this.syncDefaultProviderSelection();
     }
@@ -1552,6 +1740,8 @@ struct Index {
     this.defaultDraftProvider = prefs.provider;
     this.defaultDraftModel = prefs.model;
     this.defaultDraftMode = prefs.mode;
+    this.defaultDraftThinking = prefs.thinkingOptionId;
+    this.defaultDraftAutoAccept = prefs.autoAccept;
     if (this.providers.length === 0 && this.connStatus === 'connected') {
       this.client.fetchProvidersSnapshot().catch(() => {});
     }
@@ -1574,15 +1764,18 @@ struct Index {
       resolveDefaultAgentSelection(new DefaultAgentPrefs(p.provider, '', ''), this.providers, p.provider);
     this.defaultDraftModel = resolved.model;
     this.defaultDraftMode = resolved.mode;
+    this.defaultDraftThinking = resolved.thinkingOptionId;
   }
 
   private saveDefaultAgentPrefsSettings(clearAll: boolean): void {
     const prefs = (clearAll || this.defaultDraftProvider.trim().length === 0)
-      ? new DefaultAgentPrefs()
+      ? new DefaultAgentPrefs('', '', '', '', clearAll ? false : this.defaultDraftAutoAccept)
       : new DefaultAgentPrefs(
         this.defaultDraftProvider.trim(),
         this.defaultDraftModel.trim(),
-        this.defaultDraftMode.trim()
+        this.defaultDraftMode.trim(),
+        this.defaultDraftThinking.trim(),
+        this.defaultDraftAutoAccept
       );
     const json = NativeProfileStore.serializeDefaultAgentPrefs(prefs);
     AppStorage.setOrCreate<string>(APP_STORAGE_DEFAULT_AGENT_PREFS_JSON, json);
@@ -1590,18 +1783,21 @@ struct Index {
     if (this.abilityContext) {
       NativeProfileStore.saveDefaultAgentPrefs(this.abilityContext, prefs);
     }
-    this.showToast(prefs.isSet() ? '已保存默认配置，新建会话/标签将自动引用' : '已恢复为默认自动选择');
+    this.showToast(prefs.isSet() || prefs.autoAccept ? '已保存默认配置，新建会话/标签将自动引用' : '已恢复为默认自动选择');
     this.activeSheetType = 'host';
   }
 
   private getDefaultAgentPrefsSummary(): string {
     const prefs = this.getDefaultAgentPrefs();
     if (!prefs.isSet()) {
-      return '未设置 · 新建时默认跟随当前/首个可用供应商';
+      return prefs.autoAccept
+        ? '自动选择供应商 · 默认开启自动批准权限'
+        : '未设置 · 新建时默认跟随当前/首个可用供应商';
     }
     let providerLabel = prefs.provider;
     let modelLabel = prefs.model.length > 0 ? prefs.model : '默认模型';
     let modeLabel = prefs.mode.length > 0 ? prefs.mode : '默认权限';
+    let thinkingLabel = prefs.thinkingOptionId.length > 0 ? formatThinkingOptionIdLabel(prefs.thinkingOptionId) : '';
     for (let i = 0; i < this.providers.length; i++) {
       const prov = this.providers[i];
       if (prov.provider !== prefs.provider) {
@@ -1617,6 +1813,15 @@ struct Index {
       if (prefs.model.length === 0) {
         modelLabel = '供应商默认模型';
       }
+      const modelObj = prov.findModel(prefs.model);
+      if (modelObj && prefs.thinkingOptionId.length > 0) {
+        for (let t = 0; t < modelObj.thinkingOptions.length; t++) {
+          if (modelObj.thinkingOptions[t].id === prefs.thinkingOptionId) {
+            thinkingLabel = modelObj.thinkingOptions[t].getFriendlyLabel();
+            break;
+          }
+        }
+      }
       for (let k = 0; k < prov.modes.length; k++) {
         if (prov.modes[k].id === prefs.mode) {
           modeLabel = prov.modes[k].getFriendlyLabel();
@@ -1628,7 +1833,15 @@ struct Index {
       }
       break;
     }
-    return `${providerLabel} · ${modelLabel} · ${modeLabel}`;
+    const parts: Array<string> = [providerLabel, modelLabel];
+    if (thinkingLabel.length > 0) {
+      parts.push(`思考:${thinkingLabel}`);
+    }
+    parts.push(modeLabel);
+    if (prefs.autoAccept) {
+      parts.push('自动批准');
+    }
+    return parts.join(' · ');
   }
 
   private selectTargetProjectForNewSession(grp: ProjectWorkspaceGroup | null): void {
@@ -1708,7 +1921,10 @@ struct Index {
       providerId,
       this.selectedModel,
       this.selectedMode,
-      this.initialPromptText
+      this.initialPromptText,
+      [],
+      this.selectedThinkingOptionId,
+      this.getEffectiveHomeDraftOptions()
     );
     if (targetPid.length > 0 && this.expandedProjectIds.indexOf(targetPid) < 0) {
       const next = this.expandedProjectIds.slice();
@@ -1734,7 +1950,10 @@ struct Index {
       this.selectedModel,
       this.selectedMode,
       this.initialPromptText,
-      this.newTabTitle
+      this.newTabTitle,
+      [],
+      this.selectedThinkingOptionId,
+      this.getEffectiveHomeDraftOptions()
     );
     this.closeHomeSheet();
     setTimeout(() => {
@@ -2735,7 +2954,10 @@ struct Index {
               .onClick(() => {
                 this.newFormUserEdited = true;
                 this.selectedProvider = p.provider;
+                this.draftOptionEdits = [];
+                this.draftControls = [];
                 this.pickDefaultModelAndModeFor(p);
+                this.refreshHomeDraftControls();
               })
             }, (p: ProviderSnapshotItem) => p.provider)
           }
@@ -2775,12 +2997,56 @@ struct Index {
                 .onClick(() => {
                   this.newFormUserEdited = true;
                   this.selectedModel = m.id;
+                  this.syncSelectedThinkingForModel(this.getSelectedProviderObj(), this.selectedThinkingOptionId);
+                  this.refreshHomeDraftControls();
                 })
               }, (m: ProviderModelInfo) => `${this.selectedProvider}_${m.id}`)
             }
           }
           .scrollable(ScrollDirection.Horizontal)
           .scrollBar(BarState.Off)
+          .width('100%')
+        }
+        .width('100%')
+      }
+
+      // 2.5 思考模式
+      if (this.getSelectedThinkingOptions().length > 0) {
+        Column({ space: 8 }) {
+          Text('思考模式')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Scroll() {
+            Row({ space: 8 }) {
+              ForEach(this.getSelectedThinkingOptions(), (opt: ThinkingOptionItem) => {
+                Row() {
+                  Text(opt.getFriendlyLabel())
+                    .fontSize(12)
+                    .fontWeight(this.selectedThinkingOptionId === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.selectedThinkingOptionId === opt.id ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
+                }
+                .height(34)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(this.selectedThinkingOptionId === opt.id ? PaseoColors.INDIGO_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.selectedThinkingOptionId === opt.id ? PaseoColors.INDIGO : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.newFormUserEdited = true;
+                  this.selectedThinkingOptionId = opt.id;
+                  this.refreshHomeDraftControls();
+                })
+              }, (opt: ThinkingOptionItem) => `${this.selectedProvider}_${this.selectedModel}_${opt.id}`)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .align(Alignment.Start)
           .width('100%')
         }
         .width('100%')
@@ -2815,10 +3081,99 @@ struct Index {
               .onClick(() => {
                 this.newFormUserEdited = true;
                 this.selectedMode = md.id;
+                this.refreshHomeDraftControls();
               })
             }, (md: AgentModeItem) => `${this.selectedProvider}_${md.id}`)
           }
           .width('100%')
+        }
+        .width('100%')
+      }
+
+      // 4. Agent 选项（含 Auto accept permission prompts）
+      if (this.draftControls.length > 0) {
+        Column({ space: 8 }) {
+          Text('Agent 选项')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          ForEach(this.draftControls, (ctrl: AgentOptionControlItem) => {
+            if (ctrl.isToggle()) {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text(ctrl.getFriendlyLabel())
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(PaseoColors.TEXT_PRIMARY)
+                  if (ctrl.getFriendlySubtitle().length > 0) {
+                    Text(ctrl.getFriendlySubtitle())
+                      .fontSize(11)
+                      .fontColor(PaseoColors.TEXT_MUTED)
+                      .maxLines(2)
+                  }
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: ctrl.getEffectiveBool() })
+                  .selectedColor(ctrl.isAutoAccept() ? PaseoColors.SUCCESS : PaseoColors.ACCENT)
+                  .onChange((isOn: boolean) => {
+                    this.newFormUserEdited = true;
+                    this.setHomeDraftToggleOption(ctrl.key, isOn);
+                  })
+              }
+              .width('100%')
+              .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: ctrl.getEffectiveBool()
+                  ? (ctrl.isAutoAccept() ? PaseoColors.SUCCESS_BORDER : PaseoColors.ACCENT_BORDER)
+                  : PaseoColors.BORDER_SUBTLE
+              })
+            } else if (ctrl.choices.length > 0) {
+              Column({ space: 6 }) {
+                Text(ctrl.getFriendlyLabel())
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_SECONDARY)
+                  .width('100%')
+
+                Scroll() {
+                  Row({ space: 8 }) {
+                    ForEach(ctrl.choices, (ch: AgentOptionChoiceItem) => {
+                      Row() {
+                        Text(ch.label)
+                          .fontSize(12)
+                          .fontWeight(ctrl.getEffectiveStr() === ch.value ? FontWeight.Medium : FontWeight.Normal)
+                          .fontColor(ctrl.getEffectiveStr() === ch.value ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SECONDARY)
+                      }
+                      .height(32)
+                      .padding({ left: 11, right: 11 })
+                      .borderRadius(PaseoRadius.SM)
+                      .backgroundColor(ctrl.getEffectiveStr() === ch.value ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD)
+                      .border({
+                        width: 1,
+                        color: ctrl.getEffectiveStr() === ch.value ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
+                      })
+                      .onClick(() => {
+                        this.newFormUserEdited = true;
+                        this.setHomeDraftSelectOption(ctrl.key, ch.value);
+                      })
+                    }, (ch: AgentOptionChoiceItem) => `${ctrl.key}_${ch.value}`)
+                  }
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .align(Alignment.Start)
+                .width('100%')
+              }
+              .width('100%')
+            }
+          }, (ctrl: AgentOptionControlItem) => `${this.selectedProvider}_${ctrl.key}_${ctrl.getEffectiveBool()}_${ctrl.getEffectiveStr()}`)
         }
         .width('100%')
       }
@@ -5143,6 +5498,17 @@ struct Index {
                     })
                     .onClick(() => {
                       this.defaultDraftModel = m.id;
+                      const opts = this.getDefaultDraftThinkingOptions();
+                      let stillValid = false;
+                      for (let t = 0; t < opts.length; t++) {
+                        if (opts[t].id === this.defaultDraftThinking) {
+                          stillValid = true;
+                          break;
+                        }
+                      }
+                      if (!stillValid) {
+                        this.defaultDraftThinking = '';
+                      }
                     })
                   }, (m: ProviderModelInfo) => `default_${this.defaultDraftProvider}_${m.id}`)
                 }
@@ -5150,6 +5516,64 @@ struct Index {
             }
             .scrollable(ScrollDirection.Horizontal)
             .scrollBar(BarState.Off)
+            .width('100%')
+          }
+          .width('100%')
+        }
+
+        // 2.5 默认思考模式
+        if (this.defaultDraftProvider.length > 0 && this.getDefaultDraftThinkingOptions().length > 0) {
+          Column({ space: 8 }) {
+            Text('默认思考模式')
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .width('100%')
+
+            Scroll() {
+              Row({ space: 8 }) {
+                Row() {
+                  Text('模型默认思考')
+                    .fontSize(12)
+                    .fontWeight(this.defaultDraftThinking.length === 0 ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.defaultDraftThinking.length === 0 ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
+                }
+                .height(34)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(this.defaultDraftThinking.length === 0 ? PaseoColors.INDIGO_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.defaultDraftThinking.length === 0 ? PaseoColors.INDIGO : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.defaultDraftThinking = '';
+                })
+
+                ForEach(this.getDefaultDraftThinkingOptions(), (opt: ThinkingOptionItem) => {
+                  Row() {
+                    Text(opt.getFriendlyLabel())
+                      .fontSize(12)
+                      .fontWeight(this.defaultDraftThinking === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                      .fontColor(this.defaultDraftThinking === opt.id ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
+                  }
+                  .height(34)
+                  .padding({ left: 12, right: 12 })
+                  .borderRadius(PaseoRadius.SM)
+                  .backgroundColor(this.defaultDraftThinking === opt.id ? PaseoColors.INDIGO_BG : PaseoColors.BG_CARD)
+                  .border({
+                    width: 1,
+                    color: this.defaultDraftThinking === opt.id ? PaseoColors.INDIGO : PaseoColors.BORDER_DEFAULT
+                  })
+                  .onClick(() => {
+                    this.defaultDraftThinking = opt.id;
+                  })
+                }, (opt: ThinkingOptionItem) => `default_think_${this.defaultDraftProvider}_${this.defaultDraftModel}_${opt.id}`)
+              }
+            }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .align(Alignment.Start)
             .width('100%')
           }
           .width('100%')
@@ -5209,13 +5633,42 @@ struct Index {
             }
             .width('100%')
 
-            Text('提示：开启新建弹窗后仍可临时修改本次的供应商、模型或权限，不影响此处保存的默认值。')
+            Text('提示：开启新建弹窗后仍可临时修改本次的供应商、模型、思考模式或权限，不影响此处保存的默认值。')
               .fontSize(11)
               .fontColor(PaseoColors.TEXT_MUTED)
               .width('100%')
           }
           .width('100%')
         }
+
+        // 4. 默认自动批准权限（Auto accept permission prompts）
+        Row({ space: 12 }) {
+          Column({ space: 3 }) {
+            Text('默认自动批准权限请求')
+              .fontSize(PaseoType.BODY_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('Auto accept permission prompts（对支持该开关的供应商默认开启）')
+              .fontSize(PaseoType.MICRO)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.defaultDraftAutoAccept })
+            .selectedColor(PaseoColors.SUCCESS)
+            .onChange((isOn: boolean) => {
+              this.defaultDraftAutoAccept = isOn;
+            })
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(this.defaultDraftAutoAccept ? PaseoColors.SUCCESS_BG : PaseoColors.BG_CARD)
+        .border({
+          width: 1,
+          color: this.defaultDraftAutoAccept ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_SUBTLE
+        })
 
         Row({ space: 10 }) {
           Button('恢复自动')

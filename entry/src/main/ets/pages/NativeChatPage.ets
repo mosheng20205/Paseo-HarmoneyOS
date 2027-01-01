@@ -4,6 +4,8 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   AgentMetricItem,
   AgentModeItem,
+  AgentOptionChoiceItem,
+  AgentOptionControlItem,
   AgentSlashCommandItem,
   AgentSummary,
   AgentUsageSnapshot,
@@ -13,7 +15,9 @@ import {
   APP_STORAGE_QUICK_BOOKMARKS_JSON,
   BotDelegationTarget,
   DefaultAgentPrefs,
+  DraftOptionEntry,
   formatRelativeTime,
+  formatThinkingOptionIdLabel,
   NativeProfileStore,
   PendingComposerAttachment,
   PermissionActionOption,
@@ -26,6 +30,7 @@ import {
   resolveDefaultAgentSelection,
   SessionIsolationMode,
   SessionStateBucket,
+  ThinkingOptionItem,
   TimelineImageItem,
   TimelineMessageItem,
   WorkspaceFileSuggestion,
@@ -144,6 +149,9 @@ export struct NativeChatPage {
   @State isSending: boolean = false;
   @State isSwitchingMode: boolean = false;
   @State isSwitchingProvider: boolean = false;
+  @State isSwitchingThinking: boolean = false;
+  @State updatingOptionKey: string = '';
+  @State activeOptionSelectKey: string = '';
   @State inputText: string = '';
   @State isComposerFocused: boolean = false;
   @State errorText: string = '';
@@ -170,7 +178,7 @@ export struct NativeChatPage {
   private queuedPromptText: string = '';
   private queuedAttachments: Array<PendingComposerAttachment> = [];
 
-  // 统一单 bindSheet 控制器：'mode' | 'provider' | 'switcher' | 'new_tab' | 'new_session' | 'permissions' | 'chat_more'
+  // 统一单 bindSheet 控制器：'mode' | 'thinking' | 'option_select' | 'provider' | 'switcher' | 'new_tab' | 'new_session' | 'permissions' | 'chat_more'
   @State showActiveSheet: boolean = false;
   @State activeSheetType: string = '';
   @State showAttachMenu: boolean = false;
@@ -185,6 +193,11 @@ export struct NativeChatPage {
   @State createProviderId: string = 'claude';
   @State createModelId: string = '';
   @State createModeId: string = '';
+  @State createThinkingOptionId: string = '';
+  @State createDraftControls: Array<AgentOptionControlItem> = [];
+  @State createDraftOptionEdits: Array<DraftOptionEntry> = [];
+  @State isLoadingCreateDraftControls: boolean = false;
+  private createDraftControlsSeq: number = 0;
   @State createTitleText: string = '';
   @State createPromptText: string = '';
   @State createIsolation: SessionIsolationMode = 'directory';
@@ -242,7 +255,7 @@ export struct NativeChatPage {
         for (let i = 0; i < agents.length; i++) {
           if (agents[i].id === this.currentAgentId) {
             const wasRunning = this.agent !== null && this.agent.status === 'running';
-            this.agent = agents[i];
+            this.agent = agents[i].clone();
             this.pendingPermissions = this.clonePermissions(agents[i].pendingPermissions);
             this.syncUsageAndMetricsFromAgent(agents[i]);
             if (wasRunning && agents[i].status !== 'running') {
@@ -1137,6 +1150,7 @@ export struct NativeChatPage {
     }
     const keepModel = modelValid ? this.createModelId : '';
     const keepMode = modeValid ? this.createModeId : '';
+    const keepThinking = this.createThinkingOptionId;
     this.pickCreateModelAndModeFor(matched);
     if (keepModel.length > 0) {
       this.createModelId = keepModel;
@@ -1144,6 +1158,8 @@ export struct NativeChatPage {
     if (keepMode.length > 0) {
       this.createModeId = keepMode;
     }
+    this.syncCreateThinkingForModel(matched, keepThinking);
+    this.refreshCreateDraftControls();
   }
 
   private applyPendingCreateDefaultPrefs(): void {
@@ -1155,7 +1171,12 @@ export struct NativeChatPage {
     this.createProviderId = resolved.provider;
     this.createModelId = resolved.model;
     this.createModeId = resolved.mode;
+    this.createThinkingOptionId = resolved.thinkingOptionId;
+    this.createDraftOptionEdits = resolved.autoAccept
+      ? [new DraftOptionEntry('auto_accept', 'boolean', true, '')]
+      : [];
     this.pendingCreateDefaultPrefs = null;
+    this.refreshCreateDraftControls();
   }
 
   /**
@@ -1166,6 +1187,8 @@ export struct NativeChatPage {
     const prefs = this.abilityContext
       ? NativeProfileStore.loadDefaultAgentPrefs(this.abilityContext)
       : new DefaultAgentPrefs();
+    this.createDraftControls = [];
+    this.createDraftOptionEdits = [];
     if (prefs.isSet()) {
       this.pendingCreateDefaultPrefs = prefs;
       this.createProviderId = prefs.provider;
@@ -1174,15 +1197,24 @@ export struct NativeChatPage {
       } else {
         this.createModelId = prefs.model;
         this.createModeId = prefs.mode;
+        this.createThinkingOptionId = prefs.thinkingOptionId;
+        this.createDraftOptionEdits = prefs.autoAccept
+          ? [new DraftOptionEntry('auto_accept', 'boolean', true, '')]
+          : [];
         this.client.fetchProvidersSnapshot()
           .then(() => {
             this.applyPendingCreateDefaultPrefs();
           })
           .catch(() => {});
+        this.refreshCreateDraftControls();
       }
     } else {
       this.pendingCreateDefaultPrefs = null;
       this.createProviderId = (this.agent && this.agent.provider.length > 0) ? this.agent.provider : 'claude';
+      this.createThinkingOptionId = '';
+      if (prefs.autoAccept) {
+        this.createDraftOptionEdits = [new DraftOptionEntry('auto_accept', 'boolean', true, '')];
+      }
       if (this.providers.length === 0) {
         this.client.fetchProvidersSnapshot().catch(() => {});
       } else {
@@ -1211,6 +1243,160 @@ export struct NativeChatPage {
     } else {
       this.createModeId = '';
     }
+    this.syncCreateThinkingForModel(prov, '');
+  }
+
+  private syncCreateThinkingForModel(prov: ProviderSnapshotItem | null, preferredId: string): void {
+    if (!prov) {
+      this.createThinkingOptionId = preferredId;
+      return;
+    }
+    const modelObj = prov.findModel(this.createModelId);
+    if (!modelObj || modelObj.thinkingOptions.length === 0) {
+      this.createThinkingOptionId = '';
+      return;
+    }
+    if (preferredId.length > 0) {
+      for (let i = 0; i < modelObj.thinkingOptions.length; i++) {
+        if (modelObj.thinkingOptions[i].id === preferredId) {
+          this.createThinkingOptionId = preferredId;
+          return;
+        }
+      }
+    }
+    this.createThinkingOptionId = modelObj.getDefaultThinkingId();
+  }
+
+  private getCreateThinkingOptions(): Array<ThinkingOptionItem> {
+    const prov = this.getCreateProviderObj();
+    if (!prov) {
+      return [];
+    }
+    const modelObj = prov.findModel(this.createModelId);
+    return modelObj ? modelObj.thinkingOptions : [];
+  }
+
+  private getEffectiveCreateDraftOptions(): Array<DraftOptionEntry> {
+    const out: Array<DraftOptionEntry> = [];
+    const seenKeys: Set<string> = new Set<string>();
+    for (let i = 0; i < this.createDraftOptionEdits.length; i++) {
+      const edit = this.createDraftOptionEdits[i];
+      if (this.createDraftControls.length > 0) {
+        let ctrlExists = false;
+        for (let j = 0; j < this.createDraftControls.length; j++) {
+          if (this.createDraftControls[j].key === edit.key) {
+            ctrlExists = true;
+            break;
+          }
+        }
+        if (!ctrlExists) {
+          continue;
+        }
+      }
+      out.push(edit.clone());
+      seenKeys.add(edit.key);
+    }
+    for (let i = 0; i < this.createDraftControls.length; i++) {
+      const ctrl = this.createDraftControls[i];
+      if (seenKeys.has(ctrl.key) || !ctrl.hasExplicitValue) {
+        continue;
+      }
+      if (ctrl.isToggle()) {
+        out.push(new DraftOptionEntry(ctrl.key, 'boolean', ctrl.boolValue, ''));
+      } else if (ctrl.strValue.length > 0) {
+        out.push(new DraftOptionEntry(ctrl.key, 'string', false, ctrl.strValue));
+      }
+    }
+    return out;
+  }
+
+  private setCreateDraftToggleOption(key: string, value: boolean): void {
+    const next: Array<DraftOptionEntry> = [];
+    let replaced = false;
+    for (let i = 0; i < this.createDraftOptionEdits.length; i++) {
+      if (this.createDraftOptionEdits[i].key === key) {
+        next.push(new DraftOptionEntry(key, 'boolean', value, ''));
+        replaced = true;
+      } else {
+        next.push(this.createDraftOptionEdits[i].clone());
+      }
+    }
+    if (!replaced) {
+      next.push(new DraftOptionEntry(key, 'boolean', value, ''));
+    }
+    this.createDraftOptionEdits = next;
+    const nextCtrls: Array<AgentOptionControlItem> = [];
+    for (let i = 0; i < this.createDraftControls.length; i++) {
+      const cloned = this.createDraftControls[i].clone();
+      if (cloned.key === key) {
+        cloned.boolValue = value;
+        cloned.hasExplicitValue = true;
+      }
+      nextCtrls.push(cloned);
+    }
+    this.createDraftControls = nextCtrls;
+  }
+
+  private setCreateDraftSelectOption(key: string, value: string): void {
+    const next: Array<DraftOptionEntry> = [];
+    let replaced = false;
+    for (let i = 0; i < this.createDraftOptionEdits.length; i++) {
+      if (this.createDraftOptionEdits[i].key === key) {
+        next.push(new DraftOptionEntry(key, 'string', false, value));
+        replaced = true;
+      } else {
+        next.push(this.createDraftOptionEdits[i].clone());
+      }
+    }
+    if (!replaced) {
+      next.push(new DraftOptionEntry(key, 'string', false, value));
+    }
+    this.createDraftOptionEdits = next;
+    const nextCtrls: Array<AgentOptionControlItem> = [];
+    for (let i = 0; i < this.createDraftControls.length; i++) {
+      const cloned = this.createDraftControls[i].clone();
+      if (cloned.key === key) {
+        cloned.strValue = value;
+        cloned.hasExplicitValue = true;
+      }
+      nextCtrls.push(cloned);
+    }
+    this.createDraftControls = nextCtrls;
+  }
+
+  private refreshCreateDraftControls(): void {
+    if (this.connStatus !== 'connected' || this.createProviderId.trim().length === 0) {
+      return;
+    }
+    const ws = this.buildWorkspaceFallback();
+    const cwd = this.activeSheetType === 'new_session' && this.createIsolation === 'managed_directory'
+      ? ''
+      : (ws.projectRootPath.length > 0 ? ws.projectRootPath : ws.workspaceDirectory);
+    this.createDraftControlsSeq += 1;
+    const seq = this.createDraftControlsSeq;
+    this.isLoadingCreateDraftControls = true;
+    this.client.fetchDraftControls(
+      this.createProviderId,
+      cwd,
+      this.createModeId,
+      this.createModelId,
+      this.createThinkingOptionId,
+      this.createDraftOptionEdits
+    )
+      .then((ctrls: Array<AgentOptionControlItem>) => {
+        if (seq !== this.createDraftControlsSeq) {
+          return;
+        }
+        this.isLoadingCreateDraftControls = false;
+        this.createDraftControls = ctrls;
+      })
+      .catch(() => {
+        if (seq !== this.createDraftControlsSeq) {
+          return;
+        }
+        this.isLoadingCreateDraftControls = false;
+        this.createDraftControls = [];
+      });
   }
 
   private getCreateProviderObj(): ProviderSnapshotItem | null {
@@ -1303,6 +1489,21 @@ export struct NativeChatPage {
     const inheritedProvider = sourceAgent && sourceAgent.provider.length > 0 ? sourceAgent.provider : 'claude';
     const inheritedModel = sourceAgent ? sourceAgent.model : '';
     const inheritedMode = sourceAgent ? sourceAgent.currentModeId : '';
+    const inheritedThinking = sourceAgent ? this.getResolvedThinkingOptionIdForCurrentAgent() : '';
+    const inheritedOptions: Array<DraftOptionEntry> = [];
+    if (sourceAgent) {
+      for (let i = 0; i < sourceAgent.controls.length; i++) {
+        const ctrl = sourceAgent.controls[i];
+        if (!ctrl.hasExplicitValue) {
+          continue;
+        }
+        if (ctrl.isToggle()) {
+          inheritedOptions.push(new DraftOptionEntry(ctrl.key, 'boolean', ctrl.boolValue, ''));
+        } else if (ctrl.strValue.length > 0) {
+          inheritedOptions.push(new DraftOptionEntry(ctrl.key, 'string', false, ctrl.strValue));
+        }
+      }
+    }
 
     this.client.buildAgentForkContext(this.currentAgentId, boundaryEpoch, boundarySeq, boundaryMsgId)
       .then((res: ForkContextResult) => {
@@ -1328,7 +1529,10 @@ export struct NativeChatPage {
             inheritedModel,
             inheritedMode,
             '',
-            ''
+            '',
+            [],
+            inheritedThinking,
+            inheritedOptions
           );
           this.closeBottomSheet();
           this.currentAgentId = '';
@@ -1347,11 +1551,14 @@ export struct NativeChatPage {
         this.createProviderId = inheritedProvider;
         this.createModelId = inheritedModel;
         this.createModeId = inheritedMode;
+        this.createThinkingOptionId = inheritedThinking;
+        this.createDraftOptionEdits = inheritedOptions;
         this.createIsolation = sourceWorkspace.projectRootPath.length > 0 ? 'directory' : 'managed_directory';
         if (this.providers.length === 0) {
           this.client.fetchProvidersSnapshot().catch(() => {});
         }
         this.openBottomSheet('new_session');
+        this.refreshCreateDraftControls();
       })
       .catch((err: Error) => {
         this.forkingItemKey = '';
@@ -1373,7 +1580,10 @@ export struct NativeChatPage {
       this.createModelId,
       this.createModeId,
       this.createPromptText,
-      this.createTitleText
+      this.createTitleText,
+      [],
+      this.createThinkingOptionId,
+      this.getEffectiveCreateDraftOptions()
     );
     this.closeBottomSheet();
     this.currentAgentId = '';
@@ -1402,7 +1612,9 @@ export struct NativeChatPage {
       this.createModelId,
       this.createModeId,
       this.createPromptText,
-      initAtts
+      initAtts,
+      this.createThinkingOptionId,
+      this.getEffectiveCreateDraftOptions()
     );
     this.pendingForkWorkspaceAttachment = null;
     this.closeBottomSheet();
@@ -1570,8 +1782,22 @@ export struct NativeChatPage {
       this.syncCurrentAgentFromCache();
       return;
     }
-    if (update.eventType === 'model_changed' && this.agent && update.newModelId.length > 0) {
-      this.agent.model = update.newModelId;
+    if (update.eventType === 'model_changed' && this.agent) {
+      if (update.newModelId.length > 0) {
+        this.agent.model = update.newModelId;
+        this.agent.runtimeModelId = update.newModelId;
+      }
+      if (update.hasNewThinkingOption) {
+        this.agent.runtimeThinkingOptionId = update.newThinkingOptionId;
+        this.agent.effectiveThinkingOptionId = update.newThinkingOptionId;
+      }
+      this.syncCurrentAgentFromCache();
+      return;
+    }
+    if (update.eventType === 'thinking_option_changed' && this.agent) {
+      this.agent.thinkingOptionId = update.newThinkingOptionId;
+      this.agent.effectiveThinkingOptionId = update.newThinkingOptionId;
+      this.agent.runtimeThinkingOptionId = update.newThinkingOptionId;
       this.syncCurrentAgentFromCache();
       return;
     }
@@ -2540,6 +2766,218 @@ export struct NativeChatPage {
     return [];
   }
 
+  private getCurrentAgentModelInfo(): ProviderModelInfo | null {
+    if (!this.agent) {
+      return null;
+    }
+    for (let i = 0; i < this.providers.length; i++) {
+      const prov = this.providers[i];
+      if (prov.provider !== this.agent.provider) {
+        continue;
+      }
+      if (this.agent.runtimeModelId.length > 0) {
+        const byRuntime = prov.findModel(this.agent.runtimeModelId);
+        if (byRuntime) {
+          return byRuntime;
+        }
+      }
+      if (this.agent.model.length > 0) {
+        const byModel = prov.findModel(this.agent.model);
+        if (byModel) {
+          return byModel;
+        }
+      }
+      return prov.findModel('');
+    }
+    return null;
+  }
+
+  private getEffectiveThinkingOptions(): Array<ThinkingOptionItem> {
+    if (!this.agent) {
+      return [];
+    }
+    return this.agent.getEffectiveThinkingOptions(this.getCurrentAgentModelInfo());
+  }
+
+  private getResolvedThinkingOptionIdForCurrentAgent(): string {
+    if (!this.agent) {
+      return '';
+    }
+    return this.agent.getResolvedThinkingOptionId(this.getCurrentAgentModelInfo());
+  }
+
+  private getCurrentThinkingLabel(): string {
+    const resolvedId = this.getResolvedThinkingOptionIdForCurrentAgent();
+    const opts = this.getEffectiveThinkingOptions();
+    for (let i = 0; i < opts.length; i++) {
+      if (opts[i].id === resolvedId) {
+        return opts[i].getFriendlyLabel();
+      }
+    }
+    if (resolvedId.length > 0) {
+      return formatThinkingOptionIdLabel(resolvedId);
+    }
+    return '默认';
+  }
+
+  private isCurrentThinkingEnabled(): boolean {
+    const resolvedId = this.getResolvedThinkingOptionIdForCurrentAgent();
+    if (resolvedId.length === 0) {
+      return false;
+    }
+    const low = resolvedId.trim().replace(/[\s_-]+/g, '').toLowerCase();
+    return low !== 'off' && low !== 'none' && low !== 'disabled';
+  }
+
+  private hasThinkingControls(): boolean {
+    return this.getEffectiveThinkingOptions().length > 0;
+  }
+
+  private getCurrentAgentControls(): Array<AgentOptionControlItem> {
+    return this.agent ? this.agent.controls : [];
+  }
+
+  private getAutoAcceptControl(): AgentOptionControlItem | null {
+    return this.agent ? this.agent.getControlByKey('auto_accept') : null;
+  }
+
+  private getActiveOptionSelectControl(): AgentOptionControlItem | null {
+    if (!this.agent || this.activeOptionSelectKey.length === 0) {
+      return null;
+    }
+    return this.agent.getControlByKey(this.activeOptionSelectKey);
+  }
+
+  private applyThinkingOptionChange(option: ThinkingOptionItem): void {
+    if (!this.agent || this.isSwitchingThinking) {
+      return;
+    }
+    this.isSwitchingThinking = true;
+    this.client.setAgentThinkingOption(this.currentAgentId, option.id, this.agent.provider)
+      .then((notice: string) => {
+        this.isSwitchingThinking = false;
+        this.closeBottomSheet();
+        if (this.agent) {
+          const nextAgent = this.agent.clone();
+          nextAgent.thinkingOptionId = option.id;
+          nextAgent.effectiveThinkingOptionId = option.id;
+          nextAgent.runtimeThinkingOptionId = option.id;
+          this.agent = nextAgent;
+        }
+        this.showToast(notice.length > 0 ? notice : `思考模式已切换为：${option.getFriendlyLabel()}`);
+      })
+      .catch((err: Error) => {
+        this.isSwitchingThinking = false;
+        this.showToast(`切换思考模式失败：${err.message}`);
+      });
+  }
+
+  private toggleAgentOptionControl(ctrl: AgentOptionControlItem, explicitNext?: boolean): void {
+    if (!this.agent || !ctrl.isToggle() || this.updatingOptionKey.length > 0) {
+      return;
+    }
+    const nextVal = explicitNext !== undefined ? explicitNext : !ctrl.getEffectiveBool();
+    this.updatingOptionKey = ctrl.key;
+    this.client.setAgentOptionToggle(this.currentAgentId, ctrl.key, nextVal, this.agent.provider)
+      .then((notice: string) => {
+        this.updatingOptionKey = '';
+        if (this.agent) {
+          const nextAgent = this.agent.clone();
+          const target = nextAgent.getControlByKey(ctrl.key);
+          if (target) {
+            target.boolValue = nextVal;
+            target.hasExplicitValue = true;
+          }
+          this.agent = nextAgent;
+        }
+        if (notice.length > 0) {
+          this.showToast(notice);
+        } else if (ctrl.isAutoAccept()) {
+          this.showToast(nextVal ? '已开启自动批准权限 (Auto accept)' : '已关闭自动批准权限');
+        } else {
+          this.showToast(`${ctrl.getFriendlyLabel()}已${nextVal ? '开启' : '关闭'}`);
+        }
+      })
+      .catch((err: Error) => {
+        this.updatingOptionKey = '';
+        this.showToast(`更新${ctrl.getFriendlyLabel()}失败：${err.message}`);
+      });
+  }
+
+  private applyAgentOptionSelectChoice(ctrl: AgentOptionControlItem, choice: AgentOptionChoiceItem): void {
+    if (!this.agent || !ctrl.isSelect() || this.updatingOptionKey.length > 0) {
+      return;
+    }
+    this.updatingOptionKey = ctrl.key;
+    this.client.setAgentOptionSelect(this.currentAgentId, ctrl.key, choice.value, this.agent.provider)
+      .then((notice: string) => {
+        this.updatingOptionKey = '';
+        this.closeBottomSheet();
+        if (this.agent) {
+          const nextAgent = this.agent.clone();
+          const target = nextAgent.getControlByKey(ctrl.key);
+          if (target) {
+            target.strValue = choice.value;
+            target.hasExplicitValue = true;
+          }
+          this.agent = nextAgent;
+        }
+        this.showToast(notice.length > 0 ? notice : `${ctrl.getFriendlyLabel()}已切换为：${choice.label}`);
+      })
+      .catch((err: Error) => {
+        this.updatingOptionKey = '';
+        this.showToast(`切换${ctrl.getFriendlyLabel()}失败：${err.message}`);
+      });
+  }
+
+  private getOptionChipBg(ctrl: AgentOptionControlItem): string {
+    if (!ctrl.isActiveHighlight()) {
+      return PaseoColors.BG_SURFACE;
+    }
+    if (ctrl.isAutoAccept()) {
+      return PaseoColors.SUCCESS_BG;
+    }
+    if (ctrl.key === 'fast_mode' || ctrl.key === 'speed') {
+      return PaseoColors.WARNING_BG;
+    }
+    if (ctrl.key === 'ultracode') {
+      return PaseoColors.INDIGO_BG;
+    }
+    return PaseoColors.ACCENT_SOFT;
+  }
+
+  private getOptionChipBorder(ctrl: AgentOptionControlItem): string {
+    if (!ctrl.isActiveHighlight()) {
+      return PaseoColors.BORDER_SUBTLE;
+    }
+    if (ctrl.isAutoAccept()) {
+      return PaseoColors.SUCCESS_BORDER;
+    }
+    if (ctrl.key === 'fast_mode' || ctrl.key === 'speed') {
+      return PaseoColors.WARNING_BORDER;
+    }
+    if (ctrl.key === 'ultracode') {
+      return PaseoColors.INDIGO_BORDER;
+    }
+    return PaseoColors.ACCENT_BORDER;
+  }
+
+  private getOptionChipText(ctrl: AgentOptionControlItem): string {
+    if (!ctrl.isActiveHighlight()) {
+      return PaseoColors.TEXT_SECONDARY;
+    }
+    if (ctrl.isAutoAccept()) {
+      return PaseoColors.SUCCESS_TEXT;
+    }
+    if (ctrl.key === 'fast_mode' || ctrl.key === 'speed') {
+      return PaseoColors.WARNING_TEXT;
+    }
+    if (ctrl.key === 'ultracode') {
+      return PaseoColors.INDIGO_TEXT;
+    }
+    return PaseoColors.ACCENT_TEXT;
+  }
+
   private applyModeChange(mode: AgentModeItem): void {
     if (!this.agent || this.isSwitchingMode) {
       return;
@@ -2550,7 +2988,9 @@ export struct NativeChatPage {
         this.isSwitchingMode = false;
         this.closeBottomSheet();
         if (this.agent) {
-          this.agent.currentModeId = mode.id;
+          const nextAgent = this.agent.clone();
+          nextAgent.currentModeId = mode.id;
+          this.agent = nextAgent;
         }
         this.showToast(`权限已切换为：${mode.getFriendlyLabel()}`);
       })
@@ -2584,7 +3024,10 @@ export struct NativeChatPage {
           this.isSwitchingProvider = false;
           this.closeBottomSheet();
           if (this.agent) {
-            this.agent.model = modelId;
+            const nextAgent = this.agent.clone();
+            nextAgent.model = modelId;
+            nextAgent.runtimeModelId = modelId;
+            this.agent = nextAgent;
           }
           this.showToast(`模型已切换为：${modelId}`);
         })
@@ -3011,7 +3454,10 @@ export struct NativeChatPage {
               .onClick(() => {
                 this.pendingCreateDefaultPrefs = null;
                 this.createProviderId = p.provider;
+                this.createDraftOptionEdits = [];
+                this.createDraftControls = [];
                 this.pickCreateModelAndModeFor(p);
+                this.refreshCreateDraftControls();
               })
             }, (p: ProviderSnapshotItem) => p.provider)
           }
@@ -3050,12 +3496,55 @@ export struct NativeChatPage {
                 .onClick(() => {
                   this.pendingCreateDefaultPrefs = null;
                   this.createModelId = m.id;
+                  this.syncCreateThinkingForModel(this.getCreateProviderObj(), this.createThinkingOptionId);
+                  this.refreshCreateDraftControls();
                 })
               }, (m: ProviderModelInfo) => `${this.createProviderId}_${m.id}`)
             }
           }
           .scrollable(ScrollDirection.Horizontal)
           .scrollBar(BarState.Off)
+          .width('100%')
+        }
+        .width('100%')
+      }
+
+      if (this.getCreateThinkingOptions().length > 0) {
+        Column({ space: 8 }) {
+          Text('思考模式')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Scroll() {
+            Row({ space: 8 }) {
+              ForEach(this.getCreateThinkingOptions(), (opt: ThinkingOptionItem) => {
+                Row() {
+                  Text(opt.getFriendlyLabel())
+                    .fontSize(12)
+                    .fontWeight(this.createThinkingOptionId === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.createThinkingOptionId === opt.id ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
+                }
+                .height(34)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(this.createThinkingOptionId === opt.id ? PaseoColors.INDIGO_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.createThinkingOptionId === opt.id ? PaseoColors.INDIGO : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.pendingCreateDefaultPrefs = null;
+                  this.createThinkingOptionId = opt.id;
+                  this.refreshCreateDraftControls();
+                })
+              }, (opt: ThinkingOptionItem) => `${this.createProviderId}_${this.createModelId}_${opt.id}`)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .align(Alignment.Start)
           .width('100%')
         }
         .width('100%')
@@ -3089,10 +3578,98 @@ export struct NativeChatPage {
               .onClick(() => {
                 this.pendingCreateDefaultPrefs = null;
                 this.createModeId = md.id;
+                this.refreshCreateDraftControls();
               })
             }, (md: AgentModeItem) => `${this.createProviderId}_${md.id}`)
           }
           .width('100%')
+        }
+        .width('100%')
+      }
+
+      if (this.createDraftControls.length > 0) {
+        Column({ space: 8 }) {
+          Text('Agent 选项')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          ForEach(this.createDraftControls, (ctrl: AgentOptionControlItem) => {
+            if (ctrl.isToggle()) {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text(ctrl.getFriendlyLabel())
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(PaseoColors.TEXT_PRIMARY)
+                  if (ctrl.getFriendlySubtitle().length > 0) {
+                    Text(ctrl.getFriendlySubtitle())
+                      .fontSize(11)
+                      .fontColor(PaseoColors.TEXT_MUTED)
+                      .maxLines(2)
+                  }
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: ctrl.getEffectiveBool() })
+                  .selectedColor(ctrl.isAutoAccept() ? PaseoColors.SUCCESS : PaseoColors.ACCENT)
+                  .onChange((isOn: boolean) => {
+                    this.pendingCreateDefaultPrefs = null;
+                    this.setCreateDraftToggleOption(ctrl.key, isOn);
+                  })
+              }
+              .width('100%')
+              .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: ctrl.getEffectiveBool()
+                  ? (ctrl.isAutoAccept() ? PaseoColors.SUCCESS_BORDER : PaseoColors.ACCENT_BORDER)
+                  : PaseoColors.BORDER_SUBTLE
+              })
+            } else if (ctrl.choices.length > 0) {
+              Column({ space: 6 }) {
+                Text(ctrl.getFriendlyLabel())
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_SECONDARY)
+                  .width('100%')
+
+                Scroll() {
+                  Row({ space: 8 }) {
+                    ForEach(ctrl.choices, (ch: AgentOptionChoiceItem) => {
+                      Row() {
+                        Text(ch.label)
+                          .fontSize(12)
+                          .fontWeight(ctrl.getEffectiveStr() === ch.value ? FontWeight.Medium : FontWeight.Normal)
+                          .fontColor(ctrl.getEffectiveStr() === ch.value ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SECONDARY)
+                      }
+                      .height(32)
+                      .padding({ left: 11, right: 11 })
+                      .borderRadius(PaseoRadius.SM)
+                      .backgroundColor(ctrl.getEffectiveStr() === ch.value ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD)
+                      .border({
+                        width: 1,
+                        color: ctrl.getEffectiveStr() === ch.value ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
+                      })
+                      .onClick(() => {
+                        this.pendingCreateDefaultPrefs = null;
+                        this.setCreateDraftSelectOption(ctrl.key, ch.value);
+                      })
+                    }, (ch: AgentOptionChoiceItem) => `${ctrl.key}_${ch.value}`)
+                  }
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .align(Alignment.Start)
+                .width('100%')
+              }
+              .width('100%')
+            }
+          }, (ctrl: AgentOptionControlItem) => `${this.createProviderId}_${ctrl.key}_${ctrl.getEffectiveBool()}_${ctrl.getEffectiveStr()}`)
         }
         .width('100%')
       }
@@ -3132,6 +3709,58 @@ export struct NativeChatPage {
           })
         }
         .width('100%')
+
+        if (this.getAutoAcceptControl()) {
+          Row({ space: 12 }) {
+            Column({ space: 3 }) {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                  .fontSize(14)
+                  .fontColor([
+                    this.getAutoAcceptControl()!.getEffectiveBool()
+                      ? PaseoColors.SUCCESS_TEXT
+                      : PaseoColors.TEXT_MUTED
+                  ])
+                Text('自动批准权限请求')
+                  .fontSize(PaseoType.BODY)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+              }
+              Text(this.getAutoAcceptControl()!.getFriendlySubtitle())
+                .fontSize(PaseoType.CAPTION)
+                .fontColor(PaseoColors.TEXT_MUTED)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Toggle({
+              type: ToggleType.Switch,
+              isOn: this.getAutoAcceptControl()!.getEffectiveBool()
+            })
+              .selectedColor(PaseoColors.SUCCESS)
+              .enabled(this.updatingOptionKey.length === 0)
+              .onChange((isOn: boolean) => {
+                const ctrl = this.getAutoAcceptControl();
+                if (ctrl && isOn !== ctrl.getEffectiveBool()) {
+                  this.toggleAgentOptionControl(ctrl, isOn);
+                }
+              })
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(
+            this.getAutoAcceptControl()!.getEffectiveBool()
+              ? PaseoColors.SUCCESS_BG
+              : PaseoColors.BG_CARD
+          )
+          .border({
+            width: 1,
+            color: this.getAutoAcceptControl()!.getEffectiveBool()
+              ? PaseoColors.SUCCESS_BORDER
+              : PaseoColors.BORDER_SUBTLE
+          })
+        }
 
         if (this.getEffectiveModes().length === 0) {
           Text('当前 Agent 不支持动态切换权限模式')
@@ -3186,6 +3815,195 @@ export struct NativeChatPage {
               this.applyModeChange(m);
             })
           }, (m: AgentModeItem) => m.id)
+        }
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+    }
+    .backgroundColor(PaseoColors.BG_SURFACE)
+  }
+
+  @Builder
+  private thinkingPickerSheetBuilder() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Row({ space: 10 }) {
+          Column({ space: 2 }) {
+            Text('思考模式')
+              .fontSize(PaseoType.TITLE_MD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text(
+              this.getCurrentAgentModelInfo()
+                ? `${this.getCurrentAgentModelInfo()!.label} · 调整推理深度与思考强度`
+                : '调整当前模型的推理深度与思考强度'
+            )
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeBottomSheet();
+          })
+        }
+        .width('100%')
+
+        if (this.getEffectiveThinkingOptions().length === 0) {
+          Text('当前模型没有可切换的思考模式选项')
+            .fontSize(13)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+            .padding({ top: 12, bottom: 12 })
+        } else {
+          ForEach(this.getEffectiveThinkingOptions(), (opt: ThinkingOptionItem) => {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Row({ space: 6 }) {
+                  Text(opt.getFriendlyLabel())
+                    .fontSize(PaseoType.BODY)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(PaseoColors.TEXT_PRIMARY)
+                  Text(opt.label !== opt.getFriendlyLabel() ? opt.label : opt.id)
+                    .fontSize(11)
+                    .fontColor(PaseoColors.TEXT_SUBTLE)
+                }
+                if (opt.description.length > 0) {
+                  Text(opt.description)
+                    .fontSize(PaseoType.CAPTION)
+                    .fontColor(PaseoColors.TEXT_MUTED)
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              if (this.getResolvedThinkingOptionIdForCurrentAgent() === opt.id) {
+                Text('当前')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.INDIGO_TEXT)
+                  .backgroundColor(PaseoColors.INDIGO_BG)
+                  .border({ width: 1, color: PaseoColors.INDIGO_BORDER })
+                  .borderRadius(6)
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              }
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({
+              width: 1,
+              color: this.getResolvedThinkingOptionIdForCurrentAgent() === opt.id
+                ? PaseoColors.INDIGO
+                : PaseoColors.BORDER_SUBTLE
+            })
+            .onClick(() => {
+              this.applyThinkingOptionChange(opt);
+            })
+          }, (opt: ThinkingOptionItem) => `${opt.id}_${this.getResolvedThinkingOptionIdForCurrentAgent()}`)
+        }
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+    }
+    .backgroundColor(PaseoColors.BG_SURFACE)
+  }
+
+  @Builder
+  private optionSelectSheetBuilder() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Row({ space: 10 }) {
+          Column({ space: 2 }) {
+            Text(this.getActiveOptionSelectControl() ? this.getActiveOptionSelectControl()!.getFriendlyLabel() : '选项配置')
+              .fontSize(PaseoType.TITLE_MD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            if (this.getActiveOptionSelectControl() && this.getActiveOptionSelectControl()!.getFriendlySubtitle().length > 0) {
+              Text(this.getActiveOptionSelectControl()!.getFriendlySubtitle())
+                .fontSize(PaseoType.CAPTION)
+                .fontColor(PaseoColors.TEXT_MUTED)
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeBottomSheet();
+          })
+        }
+        .width('100%')
+
+        if (this.getActiveOptionSelectControl()) {
+          ForEach(this.getActiveOptionSelectControl()!.choices, (ch: AgentOptionChoiceItem) => {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text(ch.label)
+                  .fontSize(PaseoType.BODY)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                if (ch.description.length > 0) {
+                  Text(ch.description)
+                    .fontSize(PaseoType.CAPTION)
+                    .fontColor(PaseoColors.TEXT_MUTED)
+                    .maxLines(2)
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              if (this.getActiveOptionSelectControl()!.getEffectiveStr() === ch.value) {
+                Text('当前')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.SUCCESS_TEXT)
+                  .backgroundColor(PaseoColors.SUCCESS_BG)
+                  .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+                  .borderRadius(6)
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              }
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({
+              width: 1,
+              color: this.getActiveOptionSelectControl()!.getEffectiveStr() === ch.value
+                ? PaseoColors.ACCENT
+                : PaseoColors.BORDER_SUBTLE
+            })
+            .onClick(() => {
+              const ctrl = this.getActiveOptionSelectControl();
+              if (ctrl) {
+                this.applyAgentOptionSelectChoice(ctrl, ch);
+              }
+            })
+          }, (ch: AgentOptionChoiceItem) => ch.value)
         }
       }
       .width('100%')
@@ -4025,7 +4843,109 @@ export struct NativeChatPage {
           .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
         }
 
-        // 3. 详细程度：始终展开推理过程（与全局设置双向同步）
+        // 3. 思考模式 & Agent 选项开关（含 Auto accept permission prompts）
+        if (this.hasThinkingControls() || this.getCurrentAgentControls().length > 0) {
+          Column({ space: 10 }) {
+            if (this.hasThinkingControls()) {
+              Row({ space: 10 }) {
+                SymbolGlyph($r('sys.symbol.wand_and_stars'))
+                  .fontSize(17)
+                  .fontColor([this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY])
+                Column({ space: 2 }) {
+                  Text('思考模式')
+                    .fontSize(PaseoType.BODY_SM)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(PaseoColors.TEXT_PRIMARY)
+                  Text(`当前：${this.getCurrentThinkingLabel()}`)
+                    .fontSize(PaseoType.MICRO)
+                    .fontColor(PaseoColors.TEXT_MUTED)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                SymbolGlyph($r('sys.symbol.chevron_right'))
+                  .fontSize(14)
+                  .fontColor([PaseoColors.TEXT_SUBTLE])
+              }
+              .width('100%')
+              .padding(14)
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_BORDER : PaseoColors.BORDER_SUBTLE
+              })
+              .onClick(() => {
+                this.openBottomSheet('thinking');
+              })
+            }
+
+            ForEach(this.getCurrentAgentControls(), (ctrl: AgentOptionControlItem) => {
+              if (ctrl.isToggle()) {
+                Row({ space: 12 }) {
+                  Column({ space: 3 }) {
+                    Text(ctrl.getFriendlyLabel())
+                      .fontSize(PaseoType.BODY_SM)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(PaseoColors.TEXT_PRIMARY)
+                    if (ctrl.getFriendlySubtitle().length > 0) {
+                      Text(ctrl.getFriendlySubtitle())
+                        .fontSize(PaseoType.MICRO)
+                        .fontColor(PaseoColors.TEXT_MUTED)
+                    }
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  Toggle({ type: ToggleType.Switch, isOn: ctrl.getEffectiveBool() })
+                    .selectedColor(ctrl.isAutoAccept() ? PaseoColors.SUCCESS : PaseoColors.ACCENT)
+                    .enabled(this.updatingOptionKey.length === 0)
+                    .onChange((isOn: boolean) => {
+                      if (isOn !== ctrl.getEffectiveBool()) {
+                        this.toggleAgentOptionControl(ctrl, isOn);
+                      }
+                    })
+                }
+                .width('100%')
+                .padding(14)
+                .borderRadius(PaseoRadius.MD)
+                .backgroundColor(ctrl.isAutoAccept() && ctrl.getEffectiveBool() ? PaseoColors.SUCCESS_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: ctrl.isAutoAccept() && ctrl.getEffectiveBool() ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_SUBTLE
+                })
+              } else {
+                Row({ space: 10 }) {
+                  Column({ space: 2 }) {
+                    Text(ctrl.getFriendlyLabel())
+                      .fontSize(PaseoType.BODY_SM)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(PaseoColors.TEXT_PRIMARY)
+                    Text(`当前：${ctrl.getSelectedChoiceLabel()}`)
+                      .fontSize(PaseoType.MICRO)
+                      .fontColor(PaseoColors.TEXT_MUTED)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+                  SymbolGlyph($r('sys.symbol.chevron_right'))
+                    .fontSize(14)
+                    .fontColor([PaseoColors.TEXT_SUBTLE])
+                }
+                .width('100%')
+                .padding(14)
+                .borderRadius(PaseoRadius.MD)
+                .backgroundColor(PaseoColors.BG_CARD)
+                .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+                .onClick(() => {
+                  this.activeOptionSelectKey = ctrl.key;
+                  this.openBottomSheet('option_select');
+                })
+              }
+            }, (ctrl: AgentOptionControlItem) => `more_${ctrl.key}_${ctrl.getEffectiveBool()}_${ctrl.getEffectiveStr()}`)
+          }
+          .width('100%')
+        }
+
+        // 4. 详细程度：始终展开推理过程（与全局设置双向同步）
         Row({ space: 12 }) {
           Column({ space: 3 }) {
             Text('始终展开推理过程')
@@ -4221,6 +5141,10 @@ export struct NativeChatPage {
   private activeSheetBuilder() {
     if (this.activeSheetType === 'mode') {
       this.modePickerSheetBuilder()
+    } else if (this.activeSheetType === 'thinking') {
+      this.thinkingPickerSheetBuilder()
+    } else if (this.activeSheetType === 'option_select') {
+      this.optionSelectSheetBuilder()
     } else if (this.activeSheetType === 'provider') {
       this.providerPickerSheetBuilder()
     } else if (this.activeSheetType === 'new_tab') {
@@ -6195,6 +7119,63 @@ export struct NativeChatPage {
                     this.openBottomSheet('provider');
                   })
 
+                  if (this.hasThinkingControls()) {
+                    Row({ space: 5 }) {
+                      SymbolGlyph($r('sys.symbol.wand_and_stars'))
+                        .fontSize(12)
+                        .fontColor([this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY])
+                      Text(`思考·${this.getCurrentThinkingLabel()}`)
+                        .fontSize(12)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
+                      SymbolGlyph($r('sys.symbol.chevron_down'))
+                        .fontSize(10)
+                        .fontColor([this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_MUTED])
+                    }
+                    .height(30)
+                    .padding({ left: 10, right: 10 })
+                    .borderRadius(PaseoRadius.SM)
+                    .backgroundColor(this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_BG : PaseoColors.BG_CARD)
+                    .border({
+                      width: 1,
+                      color: this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_BORDER : PaseoColors.BORDER_DEFAULT
+                    })
+                    .onClick(() => {
+                      this.openBottomSheet('thinking');
+                    })
+                  }
+
+                  ForEach(this.getCurrentAgentControls(), (ctrl: AgentOptionControlItem) => {
+                    Row({ space: 5 }) {
+                      SymbolGlyph(
+                        ctrl.isAutoAccept()
+                          ? (ctrl.getEffectiveBool()
+                            ? $r('sys.symbol.checkmark_circle_fill')
+                            : $r('sys.symbol.ohos_lock'))
+                          : $r('sys.symbol.bolt_fill')
+                      )
+                        .fontSize(12)
+                        .fontColor([this.getOptionChipText(ctrl)])
+                      Text(ctrl.getShortChipLabel())
+                        .fontSize(12)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.getOptionChipText(ctrl))
+                    }
+                    .height(30)
+                    .padding({ left: 10, right: 10 })
+                    .borderRadius(PaseoRadius.SM)
+                    .backgroundColor(this.getOptionChipBg(ctrl))
+                    .border({ width: 1, color: this.getOptionChipBorder(ctrl) })
+                    .onClick(() => {
+                      if (ctrl.isToggle()) {
+                        this.toggleAgentOptionControl(ctrl);
+                      } else {
+                        this.activeOptionSelectKey = ctrl.key;
+                        this.openBottomSheet('option_select');
+                      }
+                    })
+                  }, (ctrl: AgentOptionControlItem) => `hdr_${ctrl.key}_${ctrl.getEffectiveBool()}_${ctrl.getEffectiveStr()}`)
+
                   Row({ space: 4 }) {
                     SymbolGlyph($r('sys.symbol.plus_square_fill'))
                       .fontSize(12)
@@ -6545,10 +7526,68 @@ export struct NativeChatPage {
               .width('100%')
             }
 
-            // 轻量遥测与任务状态条（仅存在计划 / 速率 / 上下文 / 待审批时显示，空闲时零干扰）
+            // 轻量遥测、思考模式、Auto Accept 与任务状态条
             if (this.hasTopComposerStatusStrip()) {
               Scroll() {
                 Row({ space: 6 }) {
+                  if (this.hasThinkingControls()) {
+                    Row({ space: 4 }) {
+                      SymbolGlyph($r('sys.symbol.wand_and_stars'))
+                        .fontSize(11)
+                        .fontColor([this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_MUTED])
+                      Text(`思考 ${this.getCurrentThinkingLabel()}`)
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
+                      SymbolGlyph($r('sys.symbol.chevron_down'))
+                        .fontSize(9)
+                        .fontColor([this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_MUTED])
+                    }
+                    .height(26)
+                    .padding({ left: 9, right: 9 })
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_BG : PaseoColors.BG_SURFACE)
+                    .border({
+                      width: 1,
+                      color: this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_BORDER : PaseoColors.BORDER_SUBTLE
+                    })
+                    .onClick(() => {
+                      this.openBottomSheet('thinking');
+                    })
+                  }
+
+                  ForEach(this.getCurrentAgentControls(), (ctrl: AgentOptionControlItem) => {
+                    Row({ space: 4 }) {
+                      SymbolGlyph(
+                        ctrl.isAutoAccept()
+                          ? (ctrl.getEffectiveBool()
+                            ? $r('sys.symbol.checkmark_circle_fill')
+                            : $r('sys.symbol.ohos_lock'))
+                          : $r('sys.symbol.bolt_fill')
+                      )
+                        .fontSize(11)
+                        .fontColor([this.getOptionChipText(ctrl)])
+                      Text(ctrl.getShortChipLabel())
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.getOptionChipText(ctrl))
+                    }
+                    .height(26)
+                    .padding({ left: 9, right: 10 })
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(this.getOptionChipBg(ctrl))
+                    .border({ width: 1, color: this.getOptionChipBorder(ctrl) })
+                    .opacity(this.updatingOptionKey === ctrl.key ? 0.6 : 1)
+                    .onClick(() => {
+                      if (ctrl.isToggle()) {
+                        this.toggleAgentOptionControl(ctrl);
+                      } else {
+                        this.activeOptionSelectKey = ctrl.key;
+                        this.openBottomSheet('option_select');
+                      }
+                    })
+                  }, (ctrl: AgentOptionControlItem) => `strip_${ctrl.key}_${ctrl.getEffectiveBool()}_${ctrl.getEffectiveStr()}_${this.updatingOptionKey === ctrl.key}`)
+
                   if (this.latestPlanSteps.length > 0) {
                     Row({ space: 5 }) {
                       SymbolGlyph($r('sys.symbol.list_checkmark'))

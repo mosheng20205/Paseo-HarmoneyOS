@@ -7,6 +7,8 @@ import { decodeBase64, encodeBase64, utf8Decode, utf8Encode, concatBytes } from 
 import {
   AgentMetricItem,
   AgentModeItem,
+  AgentOptionChoiceItem,
+  AgentOptionControlItem,
   AgentSlashCommandItem,
   AgentSummary,
   AgentUsageSnapshot,
@@ -20,6 +22,7 @@ import {
   DEFAULT_BOT_COLOR,
   DELEGATION_BOT_KEY,
   DELEGATION_SELECTION_KEY,
+  DraftOptionEntry,
   getStateBucketPriority,
   NativeHostProfile,
   normalizeStateBucket,
@@ -34,6 +37,7 @@ import {
   SessionIsolationMode,
   SessionStateBucket,
   TEAM_METADATA_KEY,
+  ThinkingOptionItem,
   TimelineImageItem,
   TimelineMessageItem,
   UploadedFileRecord,
@@ -134,6 +138,8 @@ export interface TimelineStreamUpdate {
   newModeId: string;
   newModes: Array<AgentModeItem>;
   newModelId: string;
+  newThinkingOptionId: string;
+  hasNewThinkingOption: boolean;
   usage: AgentUsageSnapshot | null;
   metrics: Array<AgentMetricItem>;
   seq: number;
@@ -217,6 +223,8 @@ export class CreationTaskSnapshot {
   provider: string = '';
   modelId: string = '';
   modeId: string = '';
+  thinkingOptionId: string = '';
+  providerOptionEntries: Array<DraftOptionEntry> = [];
   initialPrompt: string = '';
   title: string = '';
   errorMessage: string = '';
@@ -239,6 +247,10 @@ export class CreationTaskSnapshot {
     c.provider = this.provider;
     c.modelId = this.modelId;
     c.modeId = this.modeId;
+    c.thinkingOptionId = this.thinkingOptionId;
+    for (let i = 0; i < this.providerOptionEntries.length; i++) {
+      c.providerOptionEntries.push(this.providerOptionEntries[i].clone());
+    }
     c.initialPrompt = this.initialPrompt;
     c.title = this.title;
     c.errorMessage = this.errorMessage;
@@ -367,6 +379,8 @@ export class PaseoNativeClient {
   private botsPluginAvailable: boolean = true;
   private observatoryRpcAvailable: boolean = true;
   private observatoryRetryAfterMs: number = 0;
+  private serverSupportsProviderOptionControls: boolean = false;
+  private serverSupportsAgentConfigApply: boolean = false;
   private botChangeSubId: string = '';
   private botRefreshTimer: number = -1;
   private agentTokenRates: Map<string, AgentTokenRateCache> = new Map<string, AgentTokenRateCache>();
@@ -691,6 +705,8 @@ export class PaseoNativeClient {
     this.botChangeSubId = '';
     this.observatoryRpcAvailable = true;
     this.observatoryRetryAfterMs = 0;
+    this.serverSupportsProviderOptionControls = false;
+    this.serverSupportsAgentConfigApply = false;
     this.isProbingLatency = false;
     this.emitLatencyChanged();
     this.clearReconnectTimer();
@@ -1344,6 +1360,9 @@ export class PaseoNativeClient {
     if (msgType === 'status' && payload && JsonHelper.str(payload, 'status') === 'server_info') {
       const serverId = JsonHelper.str(payload, 'serverId');
       const version = JsonHelper.str(payload, 'version');
+      const featuresRec = JsonHelper.asRecord(payload['features']);
+      this.serverSupportsProviderOptionControls = JsonHelper.bool(featuresRec, 'providerOptionControls', false);
+      this.serverSupportsAgentConfigApply = JsonHelper.bool(featuresRec, 'agentConfigApply', false);
       this.reconnectAttempt = 0;
       if (this.helloSentAt > 0) {
         this.helloSentAt = 0;
@@ -2329,10 +2348,38 @@ export class PaseoNativeClient {
         if (mRec) {
           const mId = JsonHelper.str(mRec, 'id');
           if (mId.length > 0 && JsonHelper.bool(mRec, 'isSelectable', true)) {
+            const rawAliases = JsonHelper.asArray(mRec['aliases']);
+            const aliases: Array<string> = [];
+            for (let a = 0; a < rawAliases.length; a++) {
+              const av = rawAliases[a];
+              if (typeof av === 'string' && av.trim().length > 0) {
+                aliases.push(av.trim());
+              }
+            }
+            const rawThinking = JsonHelper.asArray(mRec['thinkingOptions']);
+            const thinkingOpts: Array<ThinkingOptionItem> = [];
+            for (let t = 0; t < rawThinking.length; t++) {
+              const tRec = JsonHelper.asRecord(rawThinking[t]);
+              if (tRec) {
+                const tId = JsonHelper.str(tRec, 'id');
+                if (tId.length > 0) {
+                  thinkingOpts.push(new ThinkingOptionItem(
+                    tId,
+                    JsonHelper.str(tRec, 'label', tId),
+                    JsonHelper.str(tRec, 'description'),
+                    JsonHelper.bool(tRec, 'isDefault', false)
+                  ));
+                }
+              }
+            }
+            const defaultThinkingId = JsonHelper.str(mRec, 'defaultThinkingOptionId');
             item.models.push(new ProviderModelInfo(
               mId,
               JsonHelper.str(mRec, 'label', mId),
-              JsonHelper.bool(mRec, 'isDefault', false)
+              JsonHelper.bool(mRec, 'isDefault', false),
+              aliases,
+              thinkingOpts,
+              defaultThinkingId
             ));
           }
         }
@@ -2881,6 +2928,227 @@ export class PaseoNativeClient {
       ag.model = modelId;
       this.emitAgentsChanged();
     }
+  }
+
+  public async setAgentThinkingOption(
+    agentId: string,
+    thinkingOptionId: string,
+    expectedProvider: string = ''
+  ): Promise<string> {
+    const reqId = this.nextRequestId('think');
+    const reqObj: Record<string, Object> = {
+      'type': 'set_agent_thinking_request',
+      'agentId': agentId,
+      'thinkingOptionId': thinkingOptionId,
+      'requestId': reqId
+    };
+    if (expectedProvider.length > 0) {
+      reqObj['expectedProvider'] = expectedProvider;
+    }
+    const payload = await this.sendRpc(reqId, 'set_agent_thinking_response', reqObj);
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '切换思考模式失败'));
+    }
+    const ag = this.agentsMap.get(agentId);
+    if (ag) {
+      ag.thinkingOptionId = thinkingOptionId;
+      ag.effectiveThinkingOptionId = thinkingOptionId;
+      ag.runtimeThinkingOptionId = thinkingOptionId;
+      this.emitAgentsChanged();
+    }
+    const noticeRec = JsonHelper.asRecord(payload['notice']);
+    return JsonHelper.str(noticeRec, 'message');
+  }
+
+  public async setAgentOptionToggle(
+    agentId: string,
+    key: string,
+    value: boolean,
+    expectedProvider: string = ''
+  ): Promise<string> {
+    let payload: Record<string, Object>;
+    if (this.serverSupportsProviderOptionControls && this.serverSupportsAgentConfigApply) {
+      const reqId = this.nextRequestId('opt');
+      const optionsPatch: Record<string, Object> = {};
+      optionsPatch[key] = value;
+      const configObj: Record<string, Object> = {
+        'options': optionsPatch
+      };
+      const reqObj: Record<string, Object> = {
+        'type': 'agent.config.apply.request',
+        'agentId': agentId,
+        'config': configObj,
+        'requestId': reqId
+      };
+      if (expectedProvider.length > 0) {
+        reqObj['expectedProvider'] = expectedProvider;
+      }
+      payload = await this.sendRpc(reqId, 'agent.config.apply.response', reqObj);
+    } else {
+      const reqId = this.nextRequestId('feat');
+      const reqObj: Record<string, Object> = {
+        'type': 'set_agent_feature_request',
+        'agentId': agentId,
+        'featureId': key,
+        'value': value,
+        'requestId': reqId
+      };
+      if (expectedProvider.length > 0) {
+        reqObj['expectedProvider'] = expectedProvider;
+      }
+      payload = await this.sendRpc(reqId, 'set_agent_feature_response', reqObj);
+    }
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '更新选项失败'));
+    }
+    const ag = this.agentsMap.get(agentId);
+    if (ag) {
+      const ctrl = ag.getControlByKey(key);
+      if (ctrl) {
+        ctrl.boolValue = value;
+        ctrl.hasExplicitValue = true;
+      }
+      this.emitAgentsChanged();
+    }
+    const noticeRec = JsonHelper.asRecord(payload['notice']);
+    return JsonHelper.str(noticeRec, 'message');
+  }
+
+  public async setAgentOptionSelect(
+    agentId: string,
+    key: string,
+    value: string,
+    expectedProvider: string = ''
+  ): Promise<string> {
+    let payload: Record<string, Object>;
+    if (this.serverSupportsProviderOptionControls && this.serverSupportsAgentConfigApply) {
+      const reqId = this.nextRequestId('opt');
+      const optionsPatch: Record<string, Object> = {};
+      optionsPatch[key] = value;
+      const configObj: Record<string, Object> = {
+        'options': optionsPatch
+      };
+      const reqObj: Record<string, Object> = {
+        'type': 'agent.config.apply.request',
+        'agentId': agentId,
+        'config': configObj,
+        'requestId': reqId
+      };
+      if (expectedProvider.length > 0) {
+        reqObj['expectedProvider'] = expectedProvider;
+      }
+      payload = await this.sendRpc(reqId, 'agent.config.apply.response', reqObj);
+    } else {
+      const reqId = this.nextRequestId('feat');
+      const reqObj: Record<string, Object> = {
+        'type': 'set_agent_feature_request',
+        'agentId': agentId,
+        'featureId': key,
+        'value': value,
+        'requestId': reqId
+      };
+      if (expectedProvider.length > 0) {
+        reqObj['expectedProvider'] = expectedProvider;
+      }
+      payload = await this.sendRpc(reqId, 'set_agent_feature_response', reqObj);
+    }
+    if (!JsonHelper.bool(payload, 'accepted', true)) {
+      throw new Error(JsonHelper.str(payload, 'error', '更新选项失败'));
+    }
+    const ag = this.agentsMap.get(agentId);
+    if (ag) {
+      const ctrl = ag.getControlByKey(key);
+      if (ctrl) {
+        ctrl.strValue = value;
+        ctrl.hasExplicitValue = true;
+      }
+      this.emitAgentsChanged();
+    }
+    const noticeRec = JsonHelper.asRecord(payload['notice']);
+    return JsonHelper.str(noticeRec, 'message');
+  }
+
+  public async fetchDraftControls(
+    provider: string,
+    cwd: string,
+    modeId: string = '',
+    modelId: string = '',
+    thinkingOptionId: string = '',
+    optionEntries: Array<DraftOptionEntry> = []
+  ): Promise<Array<AgentOptionControlItem>> {
+    if (provider.trim().length === 0 || this.connState.status !== 'connected') {
+      return [];
+    }
+    const draftConfig: Record<string, Object> = {
+      'provider': provider,
+      'cwd': cwd
+    };
+    if (modeId.length > 0) {
+      draftConfig['modeId'] = modeId;
+    }
+    if (modelId.length > 0) {
+      draftConfig['model'] = modelId;
+    }
+    if (thinkingOptionId.length > 0) {
+      draftConfig['thinkingOptionId'] = thinkingOptionId;
+    }
+    const optsObj = this.buildProviderOptionsRecord(optionEntries);
+    if (optsObj) {
+      if (this.serverSupportsProviderOptionControls) {
+        draftConfig['providerOptions'] = optsObj;
+      } else {
+        draftConfig['featureValues'] = optsObj;
+      }
+    }
+
+    if (this.serverSupportsProviderOptionControls) {
+      const reqId = this.nextRequestId('pctl');
+      const reqObj: Record<string, Object> = {
+        'type': 'provider.controls.list.request',
+        'draftConfig': draftConfig,
+        'requestId': reqId
+      };
+      const payload = await this.sendRpc(reqId, 'provider.controls.list.response', reqObj, 15000);
+      const errText = JsonHelper.str(payload, 'error');
+      if (errText.length > 0) {
+        throw new Error(errText);
+      }
+      return this.parseOptionControls(payload['controls'], payload['options'], null);
+    }
+
+    const reqId = this.nextRequestId('pfeat');
+    const reqObj: Record<string, Object> = {
+      'type': 'list_provider_features_request',
+      'draftConfig': draftConfig,
+      'requestId': reqId
+    };
+    const payload = await this.sendRpc(reqId, 'list_provider_features_response', reqObj, 15000);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    return this.parseOptionControls(null, null, payload['features']);
+  }
+
+  private buildProviderOptionsRecord(entries: Array<DraftOptionEntry>): Record<string, Object> | null {
+    if (entries.length === 0) {
+      return null;
+    }
+    const out: Record<string, Object> = {};
+    let count = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || entry.key.trim().length === 0) {
+        continue;
+      }
+      if (entry.valueType === 'string') {
+        out[entry.key] = entry.strValue;
+      } else {
+        out[entry.key] = entry.boolValue;
+      }
+      count += 1;
+    }
+    return count > 0 ? out : null;
   }
 
   public async switchAgentProvider(
@@ -3461,7 +3729,9 @@ export class PaseoNativeClient {
     modelId: string,
     modeId: string,
     initialPrompt: string,
-    initialAttachments: Array<PendingComposerAttachment> = []
+    initialAttachments: Array<PendingComposerAttachment> = [],
+    thinkingOptionId: string = '',
+    providerOptionEntries: Array<DraftOptionEntry> = []
   ): CreationTaskSnapshot {
     const task = new CreationTaskSnapshot();
     task.taskId = this.nextRequestId('task_ws');
@@ -3474,6 +3744,10 @@ export class PaseoNativeClient {
     task.provider = provider;
     task.modelId = modelId;
     task.modeId = modeId;
+    task.thinkingOptionId = thinkingOptionId;
+    for (let i = 0; i < providerOptionEntries.length; i++) {
+      task.providerOptionEntries.push(providerOptionEntries[i].clone());
+    }
     task.initialPrompt = initialPrompt.trim();
     task.title = sessionTitle.trim();
     for (let i = 0; i < initialAttachments.length; i++) {
@@ -3500,7 +3774,9 @@ export class PaseoNativeClient {
     modeId: string,
     initialPrompt: string,
     tabTitle: string = '',
-    initialAttachments: Array<PendingComposerAttachment> = []
+    initialAttachments: Array<PendingComposerAttachment> = [],
+    thinkingOptionId: string = '',
+    providerOptionEntries: Array<DraftOptionEntry> = []
   ): CreationTaskSnapshot {
     const task = new CreationTaskSnapshot();
     task.taskId = this.nextRequestId('task_ag');
@@ -3512,6 +3788,10 @@ export class PaseoNativeClient {
     task.provider = provider;
     task.modelId = modelId;
     task.modeId = modeId;
+    task.thinkingOptionId = thinkingOptionId;
+    for (let i = 0; i < providerOptionEntries.length; i++) {
+      task.providerOptionEntries.push(providerOptionEntries[i].clone());
+    }
     task.initialPrompt = initialPrompt.trim();
     task.title = tabTitle.trim();
     task.targetWorkspace = workspace;
@@ -3564,7 +3844,9 @@ export class PaseoNativeClient {
       task.modeId,
       task.initialPrompt,
       task.idempotencyKey,
-      task.initialAttachments
+      task.initialAttachments,
+      task.thinkingOptionId,
+      task.providerOptionEntries
     )
       .then((res: CreateSessionResult) => {
         if (res.workspaceId.length > 0) {
@@ -3605,7 +3887,9 @@ export class PaseoNativeClient {
       task.modeId,
       task.initialPrompt,
       task.title,
-      task.initialAttachments
+      task.initialAttachments,
+      task.thinkingOptionId,
+      task.providerOptionEntries
     )
       .then((newAgentId: string) => {
         task.agentId = newAgentId;
@@ -3761,7 +4045,9 @@ export class PaseoNativeClient {
     modeId: string,
     initialPrompt: string,
     providedIdempotencyKey: string = '',
-    initialAttachments: Array<PendingComposerAttachment> = []
+    initialAttachments: Array<PendingComposerAttachment> = [],
+    thinkingOptionId: string = '',
+    providerOptionEntries: Array<DraftOptionEntry> = []
   ): Promise<CreateSessionResult> {
     const reqId = this.nextRequestId('wsc');
     const idempotencyKey = providedIdempotencyKey.length > 0
@@ -3802,6 +4088,16 @@ export class PaseoNativeClient {
     }
     if (modeId.length > 0) {
       agentConfig['modeId'] = modeId;
+    }
+    if (thinkingOptionId.length > 0) {
+      agentConfig['thinkingOptionId'] = thinkingOptionId;
+    }
+    const optsObj = this.buildProviderOptionsRecord(providerOptionEntries);
+    if (optsObj) {
+      agentConfig['providerOptions'] = optsObj;
+      if (!this.serverSupportsProviderOptionControls) {
+        agentConfig['featureValues'] = optsObj;
+      }
     }
 
     const agentObj: Record<string, Object> = {
@@ -3873,7 +4169,9 @@ export class PaseoNativeClient {
         modeId,
         trimmedPrompt,
         '',
-        initialAttachments
+        initialAttachments,
+        thinkingOptionId,
+        providerOptionEntries
       );
     }
 
@@ -3895,7 +4193,9 @@ export class PaseoNativeClient {
     modeId: string,
     initialPrompt: string,
     tabTitle: string = '',
-    initialAttachments: Array<PendingComposerAttachment> = []
+    initialAttachments: Array<PendingComposerAttachment> = [],
+    thinkingOptionId: string = '',
+    providerOptionEntries: Array<DraftOptionEntry> = []
   ): Promise<string> {
     const reqId = this.nextRequestId('create');
     const configObj: Record<string, Object> = {
@@ -3907,6 +4207,16 @@ export class PaseoNativeClient {
     }
     if (modeId.length > 0) {
       configObj['modeId'] = modeId;
+    }
+    if (thinkingOptionId.length > 0) {
+      configObj['thinkingOptionId'] = thinkingOptionId;
+    }
+    const optsObj = this.buildProviderOptionsRecord(providerOptionEntries);
+    if (optsObj) {
+      configObj['providerOptions'] = optsObj;
+      if (!this.serverSupportsProviderOptionControls) {
+        configObj['featureValues'] = optsObj;
+      }
     }
     const trimmedTitle = tabTitle.trim();
     if (trimmedTitle.length > 0) {
@@ -4152,6 +4462,8 @@ export class PaseoNativeClient {
     let newModeId = '';
     const newModes: Array<AgentModeItem> = [];
     let newModelId = '';
+    let newThinkingOptionId = '';
+    let hasNewThinkingOption = false;
     let usage: AgentUsageSnapshot | null = null;
     let metrics: Array<AgentMetricItem> = [];
 
@@ -4218,9 +4530,34 @@ export class PaseoNativeClient {
     } else if (eventType === 'model_changed') {
       const rt = JsonHelper.asRecord(eventRec['runtimeInfo']);
       newModelId = JsonHelper.str(rt, 'model');
+      const rtThinking = JsonHelper.str(rt, 'thinkingOptionId');
       const ag = this.agentsMap.get(agentId);
-      if (ag && newModelId.length > 0) {
-        ag.model = newModelId;
+      if (ag) {
+        let changed = false;
+        if (newModelId.length > 0) {
+          ag.model = newModelId;
+          ag.runtimeModelId = newModelId;
+          changed = true;
+        }
+        if (rt && rt['thinkingOptionId'] !== undefined) {
+          newThinkingOptionId = rtThinking;
+          hasNewThinkingOption = true;
+          ag.runtimeThinkingOptionId = rtThinking;
+          ag.effectiveThinkingOptionId = rtThinking;
+          changed = true;
+        }
+        if (changed) {
+          this.emitAgentsChanged();
+        }
+      }
+    } else if (eventType === 'thinking_option_changed') {
+      newThinkingOptionId = JsonHelper.str(eventRec, 'thinkingOptionId');
+      hasNewThinkingOption = true;
+      const ag = this.agentsMap.get(agentId);
+      if (ag) {
+        ag.thinkingOptionId = newThinkingOptionId;
+        ag.effectiveThinkingOptionId = newThinkingOptionId;
+        ag.runtimeThinkingOptionId = newThinkingOptionId;
         this.emitAgentsChanged();
       }
     }
@@ -4235,6 +4572,8 @@ export class PaseoNativeClient {
       newModeId: newModeId,
       newModes: newModes,
       newModelId: newModelId,
+      newThinkingOptionId: newThinkingOptionId,
+      hasNewThinkingOption: hasNewThinkingOption,
       usage: usage,
       metrics: metrics,
       seq: seq,
@@ -4340,6 +4679,14 @@ export class PaseoNativeClient {
     }
     ag.lastUsage = this.parseUsage(rec['lastUsage']);
     ag.sessionMetrics = this.parseMetrics(rec['sessionMetrics']);
+    ag.thinkingOptionId = JsonHelper.str(rec, 'thinkingOptionId');
+    ag.effectiveThinkingOptionId = JsonHelper.str(rec, 'effectiveThinkingOptionId');
+    const rtRec = JsonHelper.asRecord(rec['runtimeInfo']);
+    if (rtRec) {
+      ag.runtimeThinkingOptionId = JsonHelper.str(rtRec, 'thinkingOptionId');
+      ag.runtimeModelId = JsonHelper.str(rtRec, 'model');
+    }
+    ag.controls = this.parseOptionControls(rec['controls'], rec['options'], rec['features']);
     const metaRec = JsonHelper.asRecord(rec['metadata']);
     if (metaRec) {
       ag.botId = JsonHelper.str(metaRec, BOT_METADATA_KEY);
@@ -4347,6 +4694,125 @@ export class PaseoNativeClient {
       ag.teamId = JsonHelper.str(metaRec, TEAM_METADATA_KEY);
     }
     return ag;
+  }
+
+  private parseOptionControls(
+    rawControlsVal: Object | undefined | null,
+    rawOptionsVal: Object | undefined | null,
+    rawFeaturesVal: Object | undefined | null
+  ): Array<AgentOptionControlItem> {
+    const out: Array<AgentOptionControlItem> = [];
+    const controlsArr = JsonHelper.asArray(rawControlsVal);
+    const optionsRec = JsonHelper.asRecord(rawOptionsVal);
+
+    if (controlsArr.length > 0) {
+      for (let i = 0; i < controlsArr.length; i++) {
+        const cRec = JsonHelper.asRecord(controlsArr[i]);
+        if (!cRec) {
+          continue;
+        }
+        const key = JsonHelper.str(cRec, 'key');
+        const cType = JsonHelper.str(cRec, 'type');
+        if (key.length === 0 || (cType !== 'toggle' && cType !== 'select')) {
+          continue;
+        }
+        const ctrl = new AgentOptionControlItem(
+          key,
+          cType,
+          JsonHelper.str(cRec, 'label', key),
+          JsonHelper.str(cRec, 'description'),
+          JsonHelper.str(cRec, 'tooltip'),
+          JsonHelper.str(cRec, 'icon')
+        );
+        if (cType === 'toggle') {
+          ctrl.defaultBool = JsonHelper.bool(cRec, 'defaultValue', false);
+          if (optionsRec && typeof optionsRec[key] === 'boolean') {
+            ctrl.boolValue = optionsRec[key] as boolean;
+            ctrl.hasExplicitValue = true;
+          } else {
+            ctrl.boolValue = ctrl.defaultBool;
+          }
+        } else {
+          ctrl.defaultStr = JsonHelper.str(cRec, 'defaultValue');
+          const rawChoices = JsonHelper.asArray(cRec['choices']);
+          for (let j = 0; j < rawChoices.length; j++) {
+            const chRec = JsonHelper.asRecord(rawChoices[j]);
+            if (chRec) {
+              const chVal = JsonHelper.str(chRec, 'value');
+              if (chVal.length > 0) {
+                ctrl.choices.push(new AgentOptionChoiceItem(
+                  chVal,
+                  JsonHelper.str(chRec, 'label', chVal),
+                  JsonHelper.str(chRec, 'description'),
+                  chVal === ctrl.defaultStr
+                ));
+              }
+            }
+          }
+          if (optionsRec && typeof optionsRec[key] === 'string') {
+            ctrl.strValue = optionsRec[key] as string;
+            ctrl.hasExplicitValue = true;
+          } else {
+            ctrl.strValue = ctrl.defaultStr;
+          }
+        }
+        out.push(ctrl);
+      }
+      return out;
+    }
+
+    // 兼容旧版 Daemon：从 features 数组重建 controls
+    const featuresArr = JsonHelper.asArray(rawFeaturesVal);
+    for (let i = 0; i < featuresArr.length; i++) {
+      const fRec = JsonHelper.asRecord(featuresArr[i]);
+      if (!fRec) {
+        continue;
+      }
+      const fId = JsonHelper.str(fRec, 'id');
+      const fType = JsonHelper.str(fRec, 'type');
+      if (fId.length === 0 || (fType !== 'toggle' && fType !== 'select')) {
+        continue;
+      }
+      const ctrl = new AgentOptionControlItem(
+        fId,
+        fType,
+        JsonHelper.str(fRec, 'label', fId),
+        JsonHelper.str(fRec, 'description'),
+        JsonHelper.str(fRec, 'tooltip'),
+        JsonHelper.str(fRec, 'icon')
+      );
+      if (fType === 'toggle') {
+        const val = JsonHelper.bool(fRec, 'value', false);
+        ctrl.boolValue = val;
+        ctrl.defaultBool = false;
+        ctrl.hasExplicitValue = true;
+      } else {
+        const val = JsonHelper.str(fRec, 'value');
+        ctrl.strValue = val;
+        ctrl.hasExplicitValue = val.length > 0;
+        const rawOpts = JsonHelper.asArray(fRec['options']);
+        for (let j = 0; j < rawOpts.length; j++) {
+          const oRec = JsonHelper.asRecord(rawOpts[j]);
+          if (oRec) {
+            const oId = JsonHelper.str(oRec, 'id');
+            const isDef = JsonHelper.bool(oRec, 'isDefault', false);
+            if (isDef && ctrl.defaultStr.length === 0) {
+              ctrl.defaultStr = oId;
+            }
+            if (oId.length > 0) {
+              ctrl.choices.push(new AgentOptionChoiceItem(
+                oId,
+                JsonHelper.str(oRec, 'label', oId),
+                JsonHelper.str(oRec, 'description'),
+                isDef
+              ));
+            }
+          }
+        }
+      }
+      out.push(ctrl);
+    }
+    return out;
   }
 
   private parseUsage(raw: Object | undefined | null): AgentUsageSnapshot | null {
