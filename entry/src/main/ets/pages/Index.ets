@@ -3433,48 +3433,49 @@ struct Index {
         .backgroundColor(PaseoColors.BG_CARD)
         .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
 
-        Row({ space: 10 }) {
-          Column({ space: 3 }) {
-            Text('应用内灵动岛')
-              .fontSize(PaseoType.BODY_SM)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('仅显示进行中会话，点击灵动岛查看进行中与已完成列表并直达')
-              .fontSize(PaseoType.MICRO)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Button('面板')
-            .height(30)
-            .fontSize(11)
-            .fontColor(PaseoColors.ACCENT_TEXT)
-            .backgroundColor(PaseoColors.ACCENT_SOFT)
-            .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-            .borderRadius(PaseoRadius.SM)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => {
-              this.closeHomeSheet();
-              this.isDynamicIslandExpanded = true;
-            })
-
-          Toggle({ type: ToggleType.Switch, isOn: this.dynamicIslandEnabled })
-            .selectedColor(PaseoColors.SUCCESS)
-            .onChange((isOn: boolean) => {
-              if (this.abilityContext) {
-                NativeProfileStore.saveDynamicIslandEnabled(this.abilityContext, isOn);
-              } else {
-                AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, isOn);
-              }
-              this.client.syncDynamicIslandLiveView();
-            })
-        }
-        .width('100%')
-        .padding(14)
-        .borderRadius(PaseoRadius.MD)
-        .backgroundColor(PaseoColors.BG_CARD)
-        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+        // 暂注释灵动岛设置入口（随系统实况窗与应用内灵动岛一并暂停）：
+        // Row({ space: 10 }) {
+        //   Column({ space: 3 }) {
+        //     Text('应用内灵动岛')
+        //       .fontSize(PaseoType.BODY_SM)
+        //       .fontWeight(FontWeight.Medium)
+        //       .fontColor(PaseoColors.TEXT_PRIMARY)
+        //     Text('仅显示进行中会话，点击灵动岛查看进行中与已完成列表并直达')
+        //       .fontSize(PaseoType.MICRO)
+        //       .fontColor(PaseoColors.TEXT_MUTED)
+        //   }
+        //   .alignItems(HorizontalAlign.Start)
+        //   .layoutWeight(1)
+        //
+        //   Button('面板')
+        //     .height(30)
+        //     .fontSize(11)
+        //     .fontColor(PaseoColors.ACCENT_TEXT)
+        //     .backgroundColor(PaseoColors.ACCENT_SOFT)
+        //     .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+        //     .borderRadius(PaseoRadius.SM)
+        //     .padding({ left: 9, right: 9 })
+        //     .onClick(() => {
+        //       this.closeHomeSheet();
+        //       this.isDynamicIslandExpanded = true;
+        //     })
+        //
+        //   Toggle({ type: ToggleType.Switch, isOn: this.dynamicIslandEnabled })
+        //     .selectedColor(PaseoColors.SUCCESS)
+        //     .onChange((isOn: boolean) => {
+        //       if (this.abilityContext) {
+        //         NativeProfileStore.saveDynamicIslandEnabled(this.abilityContext, isOn);
+        //       } else {
+        //         AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, isOn);
+        //       }
+        //       this.client.syncDynamicIslandLiveView();
+        //     })
+        // }
+        // .width('100%')
+        // .padding(14)
+        // .borderRadius(PaseoRadius.MD)
+        // .backgroundColor(PaseoColors.BG_CARD)
+        // .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
 
         Column({ space: 8 }) {
           Text('已配置主机')
@@ -6070,22 +6071,22 @@ struct Index {
       .shadow({ radius: 18, color: 'rgba(0,0,0,0.45)', offsetY: 6 })
     }
 
-    // 全局灵动岛浮窗（覆盖首页与聊天页：收起态仅展示进行中会话，展开态展示全部进行中与已完成会话并直达）
-    DynamicIslandOverlay({
-      agents: this.agents,
-      workspaces: this.workspaces,
-      currentViewingAgentId: this.currentViewingAgentId,
-      islandEnabled: this.dynamicIslandEnabled,
-      expanded: $isDynamicIslandExpanded,
-      onSelectAgent: (agentId: string, title: string, focusPermission: boolean) => {
-        this.navigateFromDynamicIsland(agentId, title, focusPermission);
-      }
-    })
-      .position({ x: 0, y: 0 })
-      .width('100%')
-      .height(this.isDynamicIslandExpanded ? '100%' : 'auto')
-      .hitTestBehavior(this.isDynamicIslandExpanded ? HitTestMode.Default : HitTestMode.Transparent)
-      .zIndex(950)
+    // 暂注释全局应用内灵动岛悬浮窗，待后续需要时取消注释恢复：
+    // DynamicIslandOverlay({
+    //   agents: this.agents,
+    //   workspaces: this.workspaces,
+    //   currentViewingAgentId: this.currentViewingAgentId,
+    //   islandEnabled: this.dynamicIslandEnabled,
+    //   expanded: $isDynamicIslandExpanded,
+    //   onSelectAgent: (agentId: string, title: string, focusPermission: boolean) => {
+    //     this.navigateFromDynamicIsland(agentId, title, focusPermission);
+    //   }
+    // })
+    //   .position({ x: 0, y: 0 })
+    //   .width('100%')
+    //   .height(this.isDynamicIslandExpanded ? '100%' : 'auto')
+    //   .hitTestBehavior(this.isDynamicIslandExpanded ? HitTestMode.Default : HitTestMode.Transparent)
+    //   .zIndex(950)
     }
   }
 }
