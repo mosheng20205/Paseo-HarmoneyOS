@@ -151,6 +151,7 @@ export struct NativeChatPage {
   @State toggledReasoningKeys: Array<string> = [];
   @State connStatus: string = 'connected';
   @State showChatControls: boolean = false;
+  @State isAtBottom: boolean = true;
 
   // 提示词建议（Prompt Suggestions 插件）状态
   @State promptSuggestionText: string = '';
@@ -1021,7 +1022,7 @@ export struct NativeChatPage {
             if (res.epoch.length > 0) {
               this.currentTimelineEpoch = res.epoch;
             }
-            this.scrollToBottom();
+            this.scrollToBottom(true);
           }
         })
         .catch(() => {});
@@ -1488,7 +1489,7 @@ export struct NativeChatPage {
           this.currentTimelineEpoch = res.epoch;
         }
         this.isLoading = false;
-        this.scrollToBottom();
+        this.scrollToBottom(true);
         this.client.setTimelineSubscription([this.currentAgentId]).catch((err: Error) => {
           hilog.warn(DOMAIN, TAG, 'subscribe timeline warning: %{public}s', err.message);
         });
@@ -1854,7 +1855,24 @@ export struct NativeChatPage {
     }
   }
 
-  private scrollToBottom(): void {
+  private updateAtBottomState(): void {
+    try {
+      const atEnd = this.scroller.isAtEnd();
+      if (atEnd !== this.isAtBottom) {
+        this.isAtBottom = atEnd;
+      }
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  private scrollToBottom(force: boolean = false): void {
+    if (!force && !this.isAtBottom) {
+      return;
+    }
+    if (force) {
+      this.isAtBottom = true;
+    }
     setTimeout(() => {
       try {
         this.scroller.scrollEdge(Edge.Bottom);
@@ -2460,7 +2478,7 @@ export struct NativeChatPage {
       optimisticImages
     ));
     this.timeline = next;
-    this.scrollToBottom();
+    this.scrollToBottom(true);
 
     // 若会话仍在后台初始化，先暂存待发消息，Agent 就绪后自动发出
     if (this.currentAgentId.length === 0 && this.pendingCreationTaskId.length > 0) {
@@ -6440,6 +6458,12 @@ export struct NativeChatPage {
             .layoutWeight(1)
             .padding({ left: 12, right: 12, top: 12, bottom: 12 })
             .edgeEffect(EdgeEffect.Spring)
+            .onDidScroll((_scrollOffset: number, _scrollState: ScrollState) => {
+              this.updateAtBottomState();
+            })
+            .onScrollStop(() => {
+              this.updateAtBottomState();
+            })
           }
 
           // 底部输入停靠区（UI/UX Pro Max · 统一悬浮双层全宽输入卡片，参考 ChatGPT / Claude / Cursor / Paseo Official）
@@ -6623,6 +6647,23 @@ export struct NativeChatPage {
                   .onClick(() => {
                     this.toggleBookmarksPopup();
                   })
+
+                  if (!this.isAtBottom) {
+                    Row() {
+                      SymbolGlyph($r('sys.symbol.chevron_down'))
+                        .fontSize(12)
+                        .fontColor([PaseoColors.ACCENT_TEXT])
+                    }
+                    .width(26)
+                    .height(26)
+                    .justifyContent(FlexAlign.Center)
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(PaseoColors.BG_SURFACE)
+                    .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+                    .onClick(() => {
+                      this.scrollToBottom(true);
+                    })
+                  }
 
                   if (this.pendingPermissions.length > 0) {
                     Row({ space: 4 }) {
