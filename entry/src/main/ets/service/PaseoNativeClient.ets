@@ -79,6 +79,16 @@ export interface ChannelLatencySnapshot {
   updatedAt: number;
 }
 
+export interface WorkspaceArchiveResult {
+  workspaceId: string;
+  archivedAt: string;
+  error: string;
+  warnings: Array<string>;
+  canceled: boolean;
+  removedDirectory: boolean;
+  directoryLeftBehindReason: string;
+}
+
 export interface TimelineFetchResult {
   agent: AgentSummary | null;
   entries: Array<TimelineMessageItem>;
@@ -314,6 +324,8 @@ export class PaseoNativeClient {
   private activeFileDownloads: Map<string, ActiveBinaryFileDownload> = new Map<string, ActiveBinaryFileDownload>();
   private notifiedPermissionIds: Set<string> = new Set<string>();
   private workspacesMap: Map<string, WorkspaceSummary> = new Map<string, WorkspaceSummary>();
+  private archivedWorkspaceSnapshots: Map<string, WorkspaceSummary> = new Map<string, WorkspaceSummary>();
+  private pendingUndoWorkspaceIds: Set<string> = new Set<string>();
   private emptyProjectsMap: Map<string, ProjectWorkspaceGroup> = new Map<string, ProjectWorkspaceGroup>();
   private agentsMap: Map<string, AgentSummary> = new Map<string, AgentSummary>();
   private botsCache: Array<BotSummary> = [];
@@ -1857,6 +1869,13 @@ export class PaseoNativeClient {
     }
     const payload = await this.sendRpc(reqId, 'fetch_workspaces_response', reqObj);
     const entries = JsonHelper.asArray(payload['entries']);
+    const pendingUndoSnapshots: Array<WorkspaceSummary> = [];
+    this.pendingUndoWorkspaceIds.forEach((id: string) => {
+      const cur = this.workspacesMap.get(id);
+      if (cur) {
+        pendingUndoSnapshots.push(cur.clone());
+      }
+    });
     this.workspacesMap.clear();
     for (let i = 0; i < entries.length; i++) {
       const rec = JsonHelper.asRecord(entries[i]);
@@ -1865,6 +1884,13 @@ export class PaseoNativeClient {
         if (ws.id.length > 0) {
           this.workspacesMap.set(ws.id, ws);
         }
+      }
+    }
+    for (let i = 0; i < pendingUndoSnapshots.length; i++) {
+      const p = pendingUndoSnapshots[i];
+      const existing = this.workspacesMap.get(p.id);
+      if (!existing || existing.archivedAt.trim().length > 0) {
+        this.workspacesMap.set(p.id, p);
       }
     }
     this.emptyProjectsMap.clear();
@@ -2023,6 +2049,109 @@ export class PaseoNativeClient {
       this.emitAllDirectoryChanged();
     }
     return pinnedAt;
+  }
+
+  /**
+   * 归档会话（Workspace）：走 Paseo 官方 archive_workspace_request 协议。
+   * 默认非强制模式先经 Daemon 安全检查；若存在风险（如未提交改动）会返回 warnings，
+   * 由调用方二次确认后传入 force=true 再次归档。
+   */
+  public async archiveWorkspace(workspaceId: string, force: boolean = false): Promise<WorkspaceArchiveResult> {
+    if (workspaceId.trim().length === 0) {
+      throw new Error('无效的会话 ID');
+    }
+    this.pendingUndoWorkspaceIds.delete(workspaceId);
+    // 在请求前保存快照：服务端会先推 workspace_update(remove) 再回响应，响应回来时再读 Map 已经拿不到该行
+    const prevBeforeArchive = this.workspacesMap.get(workspaceId);
+    const reqId = this.nextRequestId('wsarc');
+    const reqObj: Record<string, Object> = {
+      'type': 'archive_workspace_request',
+      'workspaceId': workspaceId,
+      'requestId': reqId
+    };
+    if (force) {
+      reqObj['force'] = true;
+    }
+    // 归档可能等待 worktree 队列与目录清理，给足超时时间
+    const payload = await this.sendRpc(reqId, 'archive_workspace_response', reqObj, 180000);
+    const warnings: Array<string> = [];
+    const rawWarnings = JsonHelper.asArray(payload['warnings']);
+    for (let i = 0; i < rawWarnings.length; i++) {
+      const wRec = JsonHelper.asRecord(rawWarnings[i]);
+      const msg = wRec ? JsonHelper.str(wRec, 'message') : '';
+      if (msg.length > 0) {
+        warnings.push(msg);
+      }
+    }
+    const archivedAt = JsonHelper.str(payload, 'archivedAt');
+    const errorText = JsonHelper.str(payload, 'error');
+    const canceled = JsonHelper.bool(payload, 'canceled', false);
+    const dirLeft = JsonHelper.asRecord(payload['directoryLeftBehind']);
+    const dirLeftReason = dirLeft ? JsonHelper.str(dirLeft, 'reason') : '';
+
+    const result: WorkspaceArchiveResult = {
+      workspaceId: workspaceId,
+      archivedAt: archivedAt,
+      error: errorText,
+      warnings: warnings,
+      canceled: canceled,
+      removedDirectory: JsonHelper.bool(payload, 'removedDirectory', false),
+      directoryLeftBehindReason: dirLeftReason
+    };
+
+    const succeeded = archivedAt.length > 0 || (!canceled && errorText.length === 0 && warnings.length === 0);
+    if (succeeded) {
+      if (prevBeforeArchive) {
+        this.archivedWorkspaceSnapshots.set(workspaceId, prevBeforeArchive.clone());
+      }
+      this.workspacesMap.delete(workspaceId);
+      this.emitAllDirectoryChanged();
+    }
+    return result;
+  }
+
+  /**
+   * 撤销归档会话：走 workspace.archive.undo.request（取消进行中的归档，或恢复已归档会话及其标签）
+   */
+  public async undoArchiveWorkspace(workspaceId: string): Promise<void> {
+    // 立即乐观恢复：先把快照放回列表（带滑入动画），并用 pendingUndo 标记屏蔽撤销完成前的旧归档推送
+    const snapshot = this.archivedWorkspaceSnapshots.get(workspaceId);
+    this.pendingUndoWorkspaceIds.add(workspaceId);
+    if (snapshot) {
+      this.workspacesMap.set(workspaceId, snapshot.clone());
+      this.emitAllDirectoryChanged();
+    }
+
+    try {
+      const reqId = this.nextRequestId('wsunarc');
+      const reqObj: Record<string, Object> = {
+        'type': 'workspace.archive.undo.request',
+        'workspaceId': workspaceId,
+        'requestId': reqId
+      };
+      const payload = await this.sendRpc(reqId, 'workspace.archive.undo.response', reqObj, 180000);
+      if (!JsonHelper.bool(payload, 'accepted', false)) {
+        throw new Error(JsonHelper.str(payload, 'error', '撤销归档失败'));
+      }
+      this.archivedWorkspaceSnapshots.delete(workspaceId);
+      // 服务端确认后再后台对账；对账请求失败不影响已恢复的行展示
+      try {
+        await Promise.all([
+          this.fetchWorkspaces(false),
+          this.fetchAgents(false)
+        ]);
+      } catch (_syncErr) {
+      }
+    } catch (err) {
+      // 撤销真正失败时回滚刚乐观恢复的行
+      if (snapshot) {
+        this.workspacesMap.delete(workspaceId);
+        this.emitAllDirectoryChanged();
+      }
+      throw err instanceof Error ? err : new Error('撤销归档失败');
+    } finally {
+      this.pendingUndoWorkspaceIds.delete(workspaceId);
+    }
   }
 
   /**
@@ -3411,12 +3540,19 @@ export class PaseoNativeClient {
       if (wsRec) {
         const ws = this.parseWorkspace(wsRec);
         if (ws.id.length > 0) {
+          // 撤销进行期间忽略服务端尚未恢复完成时发出的归档态 upsert
+          if (this.pendingUndoWorkspaceIds.has(ws.id) && ws.archivedAt.trim().length > 0) {
+            return;
+          }
           this.workspacesMap.set(ws.id, ws);
           this.scheduleDirectoryChanged();
         }
       }
     } else if (kind === 'remove') {
       const id = JsonHelper.str(payload, 'id');
+      if (id.length > 0 && this.pendingUndoWorkspaceIds.has(id)) {
+        return;
+      }
       if (id.length > 0 && this.workspacesMap.has(id)) {
         this.workspacesMap.delete(id);
         this.scheduleDirectoryChanged();
@@ -3714,6 +3850,7 @@ export class PaseoNativeClient {
     ws.activityAt = JsonHelper.str(rec, 'activityAt', JsonHelper.str(rec, 'updatedAt'));
     ws.updatedAt = JsonHelper.str(rec, 'updatedAt', ws.activityAt);
     ws.pinnedAt = JsonHelper.str(rec, 'pinnedAt');
+    ws.archivedAt = JsonHelper.str(rec, 'archivedAt');
     ws.waitingOn = JsonHelper.num(rec, 'waitingOn', 0);
     return ws;
   }
@@ -4395,6 +4532,9 @@ export class PaseoNativeClient {
 
     const list: Array<WorkspaceSummary> = [];
     this.workspacesMap.forEach((ws: WorkspaceSummary) => {
+      if (ws.archivedAt.trim().length > 0) {
+        return;
+      }
       const ags = wsAgentsMap.get(ws.id) ?? [];
       ags.sort((a: AgentSummary, b: AgentSummary) => {
         if (a.providerUnavailable !== b.providerUnavailable) {

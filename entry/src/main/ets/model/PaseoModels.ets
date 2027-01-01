@@ -837,6 +837,7 @@ export class WorkspaceSummary {
   activityAt: string = '';
   updatedAt: string = '';
   pinnedAt: string = '';
+  archivedAt: string = '';
   waitingOn: number = 0;
   agentCount: number = 0;
   runningCount: number = 0;
@@ -909,6 +910,7 @@ export class WorkspaceSummary {
     copy.activityAt = this.activityAt;
     copy.updatedAt = this.updatedAt;
     copy.pinnedAt = this.pinnedAt;
+    copy.archivedAt = this.archivedAt;
     copy.waitingOn = this.waitingOn;
     copy.agentCount = this.agentCount;
     copy.runningCount = this.runningCount;
