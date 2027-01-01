@@ -39,6 +39,7 @@ import {
 import { NativeMarkdownView } from '../components/NativeMarkdownView';
 import { NativeImageView } from '../components/NativeImageView';
 import {
+  AgentObservatoryRate,
   CreationTaskSnapshot,
   ForkContextResult,
   NativeConnectionState,
@@ -46,15 +47,16 @@ import {
   PaseoNativeClient,
   TimelineStreamUpdate
 } from '../service/PaseoNativeClient';
+import {
+  formatTurnSpeedRate,
+  meterUsageModeForProvider,
+  MeterUsageInput,
+  TurnSpeedMeter
+} from '../service/TurnSpeedMeter';
 import { PaseoColors, PaseoRadius, PaseoType } from '../theme/DesignTokens';
 
 const DOMAIN = 0x0000;
 const TAG = 'NativeChatPage';
-
-interface TokenRateSample {
-  at: number;
-  tokens: number;
-}
 
 export class NativeChatNavParam {
   agentId: string = '';
@@ -123,14 +125,15 @@ export struct NativeChatPage {
   @State latestPlanSteps: Array<PlanStepItem> = [];
   @State tokenSpeedValue: number = 0;
   @State tokenSpeedExact: boolean = false;
-  @State tokenSpeedSource: string = ''; // 'stream' | 'usage' | 'observatory' | 'metric'
+  @State tokenSpeedSource: string = ''; // 'turn_speed_live' | 'turn_speed_decode' | 'observatory' | 'metric' | 'history'
+  @State tokenSpeedArrival: boolean = false;
   @State currentUsage: AgentUsageSnapshot | null = null;
   @State currentMetrics: Array<AgentMetricItem> = [];
-  private turnStartMs: number = 0;
-  private turnBaselineOutputTokens: number = 0;
-  private turnEstimatedTokens: number = 0;
-  private streamSamples: Array<TokenRateSample> = [];
-  private observatoryPollTimer: number = -1;
+  private speedMeter: TurnSpeedMeter = new TurnSpeedMeter();
+  private lastMeterUsageSig: string = '';
+  private historySeedTried: boolean = false;
+  private tokenSpeedUpdatedAt: number = 0;
+  private speedRefreshTimer: number = -1;
 
   @State isLoading: boolean = true;
   @State isLoadingOlder: boolean = false;
@@ -316,7 +319,7 @@ export struct NativeChatPage {
       clearTimeout(this.promptSuggestionCopyTimer);
       this.promptSuggestionCopyTimer = -1;
     }
-    this.stopObservatoryPolling();
+    this.stopSpeedRefreshLoop();
     if (this.listener) {
       this.client.removeListener(this.listener);
       this.listener = null;
@@ -383,13 +386,22 @@ export struct NativeChatPage {
       this.tokenSpeedValue = cachedRate.tokensPerSecond;
       this.tokenSpeedExact = cachedRate.exact;
       this.tokenSpeedSource = cachedRate.exact ? 'observatory' : 'stream';
+      this.tokenSpeedUpdatedAt = cachedRate.updatedAt;
     }
     this.refreshWorkspaceAndSiblings();
   }
 
   private syncUsageAndMetricsFromAgent(ag: AgentSummary): void {
+    this.speedMeter.setCounterMode(meterUsageModeForProvider(ag.provider));
     if (ag.lastUsage && ag.lastUsage.hasData()) {
       this.currentUsage = ag.lastUsage.clone();
+      this.observeMeterUsage(ag.lastUsage);
+    }
+    // 与 turn-speed reconcileSnapshot 对齐：snapshot 是「当前是否还在运行」的兜底真源
+    if (ag.status === 'running' && !this.speedMeter.isRunning()) {
+      this.speedMeter.startTurn(Date.now(), '');
+    } else if (ag.status !== 'running' && ag.status !== '' && this.speedMeter.isRunning()) {
+      this.speedMeter.endTurn(Date.now(), 'completed', null, true);
     }
     if (ag.sessionMetrics.length > 0) {
       const next: Array<AgentMetricItem> = [];
@@ -397,22 +409,130 @@ export struct NativeChatPage {
         next.push(ag.sessionMetrics[i]);
       }
       this.currentMetrics = next;
-      this.tryExtractSpeedFromMetrics(next);
+    }
+    this.syncSpeedFromTurnMeter();
+  }
+
+  private toMeterUsage(u: AgentUsageSnapshot): MeterUsageInput {
+    return {
+      inputTokens: u.inputTokens,
+      cachedInputTokens: u.cachedInputTokens,
+      outputTokens: u.outputTokens,
+      contextWindowMaxTokens: u.contextWindowMaxTokens,
+      contextWindowUsedTokens: u.contextWindowUsedTokens
+    } as MeterUsageInput;
+  }
+
+  private observeMeterUsage(u: AgentUsageSnapshot | null): void {
+    if (!u || !u.hasData()) {
+      return;
+    }
+    const sig = `${u.outputTokens}|${u.inputTokens}|${u.cachedInputTokens}|${u.contextWindowUsedTokens}|${u.contextWindowMaxTokens}`;
+    if (sig === this.lastMeterUsageSig) {
+      return;
+    }
+    this.lastMeterUsageSig = sig;
+    this.speedMeter.onUsage(Date.now(), this.toMeterUsage(u), true);
+  }
+
+  private meterEventTime(ts: string, arrival: number): number {
+    if (ts.length === 0) {
+      return arrival;
+    }
+    const parsed = Date.parse(ts);
+    if (isNaN(parsed) || parsed - arrival > 5000) {
+      return arrival;
+    }
+    return Math.min(parsed, arrival);
+  }
+
+  /**
+   * 将 agent_stream 事件喂给 TurnSpeedMeter（与电脑端 turn-speed 插件 onStreamEvent 完全同口径）：
+   * - 只有 assistant_message / reasoning 计入文本字符增长
+   * - tool_call 只用于切分 step 边界，不计入字符数
+   * - usage 只来自 snapshot lastUsage（去重）与 turn_completed.usage，忽略 usage_updated
+   */
+  private feedTurnSpeedFromStream(update: TimelineStreamUpdate): void {
+    const arrival = Date.now();
+    const at = this.meterEventTime(update.timestamp, arrival);
+    if (update.eventType === 'turn_started') {
+      this.speedMeter.startTurn(at, '');
+      return;
+    }
+    if (update.eventType === 'turn_completed') {
+      const mu = update.usage ? this.toMeterUsage(update.usage) : null;
+      this.speedMeter.endTurn(at, 'completed', mu, false);
+      return;
+    }
+    if (update.eventType === 'turn_canceled') {
+      this.speedMeter.endTurn(at, 'canceled', null, false);
+      return;
+    }
+    if (update.eventType === 'turn_failed') {
+      this.speedMeter.endTurn(at, 'failed', null, false);
+      return;
+    }
+    if (update.eventType === 'permission_requested' || update.eventType === 'permission_resolved') {
+      this.speedMeter.setWaiting(this.pendingPermissions.length > 0);
+      return;
+    }
+    if (update.eventType !== 'timeline' || !update.item) {
+      return;
+    }
+    const item = update.item;
+    if (item.kind === 'assistant') {
+      const key = item.messageId.length > 0 ? item.messageId : `seq_${item.seqStart}`;
+      const mid = item.messageId.length > 0 ? item.messageId : null;
+      this.speedMeter.onText(at, key, item.text, mid);
+    } else if (item.kind === 'reasoning') {
+      const key = `reasoning_${this.speedMeter.getTurnId() || 'current'}`;
+      this.speedMeter.onText(at, key, item.text, null);
+    } else if (item.kind === 'tool' && item.callId.length > 0) {
+      if (item.status === 'running') {
+        this.speedMeter.onToolStarted(at, item.callId);
+      } else {
+        this.speedMeter.onToolEnded(at, item.callId);
+      }
     }
   }
 
-  private tryExtractSpeedFromMetrics(metrics: Array<AgentMetricItem>): void {
+  private syncSpeedFromTurnMeter(): void {
+    const s = this.speedMeter.getSummary();
+    if (s.phase === 'running') {
+      if (s.liveTokPerSec !== null && s.liveTokPerSec > 0) {
+        this.applyTokenSpeed(s.liveTokPerSec, false, 'turn_speed_live', false, true);
+      } else if (s.tokPerSecDecode !== null && s.tokPerSecDecode > 0) {
+        this.applyTokenSpeed(s.tokPerSecDecode, true, 'turn_speed_decode', false, true);
+      }
+      return;
+    }
+    if (s.tokPerSecDecode !== null && s.tokPerSecDecode > 0) {
+      // 与电脑端 turn-speed pill 一致：非实时流阶段展示 sum(outTokens)/sum(decodeMs)
+      this.applyTokenSpeed(s.tokPerSecDecode, true, 'turn_speed_decode', false, true);
+      return;
+    }
+    if (this.currentMetrics.length > 0) {
+      this.tryExtractSpeedFromMetrics(this.currentMetrics, false);
+    }
+    if (this.tokenSpeedValue <= 0 && !this.historySeedTried && this.timeline.length > 0) {
+      this.historySeedTried = true;
+      this.seedEstimatedSpeedFromTimeline(this.timeline);
+    }
+  }
+
+  private tryExtractSpeedFromMetrics(metrics: Array<AgentMetricItem>, force: boolean): void {
     for (let i = 0; i < metrics.length; i++) {
-      const raw = `${metrics[i].label} ${metrics[i].value}`.toLowerCase();
-      if (raw.indexOf('tok/s') >= 0 || raw.indexOf('tps') >= 0) {
+      const label = metrics[i].label.toLowerCase();
+      const raw = `${label} ${metrics[i].value}`.toLowerCase();
+      const isSpeedMetric = label.indexOf('speed') >= 0 || label.indexOf('速度') >= 0 ||
+        raw.indexOf('tok/s') >= 0 || raw.indexOf('tps') >= 0;
+      if (isSpeedMetric) {
         const match = metrics[i].value.match(/([0-9]+(?:\.[0-9]+)?)/);
         if (match && match.length > 1) {
           const parsed = Number(match[1]);
           if (parsed > 0 && isFinite(parsed)) {
-            this.tokenSpeedValue = parsed;
-            this.tokenSpeedExact = metrics[i].value.indexOf('≈') < 0 && metrics[i].value.indexOf('~') < 0;
-            this.tokenSpeedSource = 'metric';
-            this.client.setCachedTokenRate(this.currentAgentId, parsed, this.tokenSpeedExact);
+            const exact = metrics[i].value.indexOf('≈') < 0 && metrics[i].value.indexOf('~') < 0;
+            this.applyTokenSpeed(parsed, exact, 'metric', false, force);
             return;
           }
         }
@@ -425,29 +545,80 @@ export struct NativeChatPage {
     this.tokenSpeedValue = 0;
     this.tokenSpeedExact = false;
     this.tokenSpeedSource = '';
+    this.tokenSpeedArrival = false;
+    this.tokenSpeedUpdatedAt = 0;
     this.currentUsage = null;
     this.currentMetrics = [];
-    this.turnStartMs = 0;
-    this.turnBaselineOutputTokens = 0;
-    this.turnEstimatedTokens = 0;
-    this.streamSamples = [];
-    this.stopObservatoryPolling();
+    this.historySeedTried = false;
+    this.lastMeterUsageSig = '';
+    this.speedMeter.resetAll();
+    this.stopSpeedRefreshLoop();
   }
 
-  private startObservatoryPolling(): void {
-    this.stopObservatoryPolling();
-    this.refreshObservatoryLiveRate();
-    this.observatoryPollTimer = setInterval(() => {
-      if (this.isAgentRunning()) {
-        this.refreshObservatoryLiveRate();
-      }
-    }, 6000);
+  private getTokenSpeedPriority(source: string): number {
+    if (source === 'turn_speed_live') {
+      return 70;
+    }
+    if (source === 'turn_speed_decode') {
+      return 65;
+    }
+    if (source === 'metric') {
+      return 50;
+    }
+    if (source === 'observatory') {
+      return 45;
+    }
+    if (source === 'history') {
+      return 10;
+    }
+    return 0;
   }
 
-  private stopObservatoryPolling(): void {
-    if (this.observatoryPollTimer !== -1) {
-      clearInterval(this.observatoryPollTimer);
-      this.observatoryPollTimer = -1;
+  /**
+   * 按数据源优先级合并速率；TurnSpeedMeter 的 live/decode 为最高优先级（与电脑端 turn-speed pill 同源）。
+   */
+  private applyTokenSpeed(
+    value: number,
+    exact: boolean,
+    source: string,
+    arrival: boolean = false,
+    force: boolean = false
+  ): void {
+    if (value <= 0 || !isFinite(value) || this.currentAgentId.length === 0) {
+      return;
+    }
+    const now = Date.now();
+    const ageMs = this.tokenSpeedUpdatedAt > 0 ? (now - this.tokenSpeedUpdatedAt) : Number.MAX_VALUE;
+    const curPrio = this.getTokenSpeedPriority(this.tokenSpeedSource);
+    const newPrio = this.getTokenSpeedPriority(source);
+    const allow = force || this.tokenSpeedValue <= 0 || newPrio >= curPrio || ageMs > 8000;
+    if (!allow) {
+      return;
+    }
+    this.tokenSpeedValue = value;
+    this.tokenSpeedExact = exact;
+    this.tokenSpeedSource = source;
+    this.tokenSpeedArrival = arrival;
+    this.tokenSpeedUpdatedAt = now;
+    this.client.setCachedTokenRate(this.currentAgentId, value, exact);
+  }
+
+  private startSpeedRefreshLoop(): void {
+    this.stopSpeedRefreshLoop();
+    this.syncSpeedFromTurnMeter();
+    if (this.tokenSpeedValue <= 0) {
+      this.refreshObservatoryLiveRate();
+    }
+    // 与电脑端 turn-speed PILL_REFRESH_MS = 500 一致
+    this.speedRefreshTimer = setInterval(() => {
+      this.syncSpeedFromTurnMeter();
+    }, 500);
+  }
+
+  private stopSpeedRefreshLoop(): void {
+    if (this.speedRefreshTimer !== -1) {
+      clearInterval(this.speedRefreshTimer);
+      this.speedRefreshTimer = -1;
     }
   }
 
@@ -457,16 +628,16 @@ export struct NativeChatPage {
     }
     const targetId = this.currentAgentId;
     this.client.fetchAgentObservatoryLiveRate(targetId)
-      .then((rate: number) => {
-        if (targetId !== this.currentAgentId || rate <= 0) {
+      .then((res: AgentObservatoryRate | null) => {
+        if (targetId !== this.currentAgentId || !res || res.rate <= 0) {
           return;
         }
-        // 流式输出期间若尚未拿到精确值，或当前空闲，使用 Observatory 主机级精确速率
-        if (!this.isAgentRunning() || !this.tokenSpeedExact || this.tokenSpeedValue <= 0) {
-          this.tokenSpeedValue = rate;
-          this.tokenSpeedExact = true;
-          this.tokenSpeedSource = 'observatory';
+        // 仅在没有 Turn Speed 实测数据时作为补充兜底
+        const source = this.tokenSpeedSource;
+        if (source === 'turn_speed_live' || source === 'turn_speed_decode') {
+          return;
         }
+        this.applyTokenSpeed(res.rate, true, 'observatory', res.arrival, false);
       })
       .catch(() => {});
   }
@@ -493,77 +664,6 @@ export struct NativeChatPage {
     return cjk * 0.65 + other * 0.27;
   }
 
-  private recordStreamDeltaTokens(deltaText: string): void {
-    if (deltaText.length === 0) {
-      return;
-    }
-    const est = this.estimateTokensForText(deltaText);
-    if (est <= 0) {
-      return;
-    }
-    const now = Date.now();
-    if (this.turnStartMs <= 0) {
-      this.turnStartMs = now;
-      this.turnEstimatedTokens = 0;
-      this.streamSamples = [];
-    }
-    this.turnEstimatedTokens += est;
-    this.streamSamples.push({ at: now, tokens: est });
-
-    // 保留最近 4 秒滑动窗口，同时避免刚启动时分母过小造成抖动
-    const cutoff = now - 4000;
-    let firstValid = 0;
-    while (firstValid < this.streamSamples.length && this.streamSamples[firstValid].at < cutoff) {
-      firstValid += 1;
-    }
-    if (firstValid > 0) {
-      this.streamSamples = this.streamSamples.slice(firstValid);
-    }
-
-    let windowTokens = 0;
-    for (let i = 0; i < this.streamSamples.length; i++) {
-      windowTokens += this.streamSamples[i].tokens;
-    }
-    const oldestAt = this.streamSamples.length > 0 ? this.streamSamples[0].at : this.turnStartMs;
-    const elapsedMs = Math.max(now - oldestAt, now - this.turnStartMs);
-    if (elapsedMs >= 220 && windowTokens >= 1) {
-      const rawRate = (windowTokens / Math.max(elapsedMs, 350)) * 1000;
-      const clamped = Math.min(2500, Math.max(0.5, rawRate));
-      const smoothed = this.tokenSpeedValue > 0 && !this.tokenSpeedExact
-        ? (this.tokenSpeedValue * 0.35 + clamped * 0.65)
-        : clamped;
-      this.tokenSpeedValue = smoothed;
-      this.tokenSpeedExact = false;
-      this.tokenSpeedSource = 'stream';
-      this.client.setCachedTokenRate(this.currentAgentId, smoothed, false);
-    }
-  }
-
-  private recordExactUsageUpdate(usage: AgentUsageSnapshot, isTurnComplete: boolean): void {
-    this.currentUsage = usage.clone();
-    const now = Date.now();
-    if (this.turnStartMs > 0 && usage.outputTokens > 0) {
-      const deltaOut = usage.outputTokens > this.turnBaselineOutputTokens
-        ? (usage.outputTokens - this.turnBaselineOutputTokens)
-        : usage.outputTokens;
-      const elapsedMs = now - this.turnStartMs;
-      if (deltaOut >= 8 && elapsedMs >= 350) {
-        const exactRate = Math.min(2500, (deltaOut / elapsedMs) * 1000);
-        if (exactRate >= 0.5) {
-          this.tokenSpeedValue = exactRate;
-          this.tokenSpeedExact = true;
-          this.tokenSpeedSource = 'usage';
-          this.client.setCachedTokenRate(this.currentAgentId, exactRate, true);
-        }
-      }
-    }
-    if (isTurnComplete) {
-      this.turnBaselineOutputTokens = usage.outputTokens;
-      this.turnStartMs = 0;
-      this.streamSamples = [];
-    }
-  }
-
   private syncLatestPlanFromTimeline(entries: Array<TimelineMessageItem>): void {
     for (let i = entries.length - 1; i >= 0; i--) {
       if (entries[i].kind === 'todo' && entries[i].todoItems.length > 0) {
@@ -586,6 +686,12 @@ export struct NativeChatPage {
     if (this.tokenSpeedValue > 0 || entries.length === 0) {
       return;
     }
+    // 已有供应商上一轮精确 Speed 指标时不做文本估算（避免估算值比真实值偏低）
+    for (let i = 0; i < this.currentMetrics.length; i++) {
+      if (this.currentMetrics[i].value.toLowerCase().indexOf('tok/s') >= 0) {
+        return;
+      }
+    }
     let lastUserIdx = -1;
     for (let i = entries.length - 1; i >= 0; i--) {
       if (entries[i].kind === 'user') {
@@ -599,13 +705,11 @@ export struct NativeChatPage {
     let lastTs = 0;
     for (let i = startIdx; i < entries.length; i++) {
       const it = entries[i];
-      if (it.kind === 'assistant' || it.kind === 'reasoning') {
-        estTokens += this.estimateTokensForText(it.text);
-      } else if (it.kind === 'tool') {
-        estTokens += this.estimateTokensForText(it.text);
-      } else {
+      // 只统计模型输出（正文 + 思考），不把工具调用 stdout/JSON 当成模型生成 token
+      if (it.kind !== 'assistant' && it.kind !== 'reasoning') {
         continue;
       }
+      estTokens += this.estimateTokensForText(it.text);
       const ts = it.timestamp.length > 0 ? Date.parse(it.timestamp) : 0;
       if (ts > 0 && isFinite(ts)) {
         if (firstTs === 0 || ts < firstTs) {
@@ -623,15 +727,10 @@ export struct NativeChatPage {
         firstTs = uTs;
       }
     }
-    const effectiveTokens = this.currentUsage && this.currentUsage.outputTokens > estTokens
-      ? this.currentUsage.outputTokens
-      : estTokens;
     const spanMs = lastTs - firstTs;
-    if (effectiveTokens >= 12 && spanMs >= 500 && spanMs <= 600000) {
-      const rate = Math.min(1200, Math.max(1.0, (effectiveTokens / spanMs) * 1000));
-      this.tokenSpeedValue = rate;
-      this.tokenSpeedExact = false;
-      this.tokenSpeedSource = 'history';
+    if (estTokens >= 12 && spanMs >= 500 && spanMs <= 300000) {
+      const rate = Math.min(2000, Math.max(0.5, (estTokens / spanMs) * 1000));
+      this.applyTokenSpeed(rate, false, 'history', false, false);
     }
   }
 
@@ -657,9 +756,7 @@ export struct NativeChatPage {
       return this.isAgentRunning() ? '测速中…' : '';
     }
     const prefix = this.tokenSpeedExact ? '' : '≈';
-    const numStr = this.tokenSpeedValue >= 100
-      ? `${Math.round(this.tokenSpeedValue)}`
-      : this.tokenSpeedValue.toFixed(1);
+    const numStr = formatTurnSpeedRate(this.tokenSpeedValue);
     return `${prefix}${numStr} tok/s`;
   }
 
@@ -881,7 +978,7 @@ export struct NativeChatPage {
       hilog.warn(DOMAIN, TAG, 'subscribe new agent timeline warning: %{public}s', err.message);
     });
     this.loadAgentCommands(true);
-    this.startObservatoryPolling();
+    this.startSpeedRefreshLoop();
 
     // 若携带首条初始指令，静默后台同步一次时间线以对齐服务端 seq；空白会话直接跳过冗余拉取
     if (hadInitialPrompt) {
@@ -919,7 +1016,6 @@ export struct NativeChatPage {
       this.queuedPromptText = '';
       this.queuedAttachments = [];
       this.isSending = true;
-      this.turnStartMs = Date.now();
       this.client.sendAgentMessage(resolvedAgentId, promptToSend, filesToSend)
         .then(() => {
           this.isSending = false;
@@ -1378,7 +1474,7 @@ export struct NativeChatPage {
           hilog.warn(DOMAIN, TAG, 'subscribe timeline warning: %{public}s', err.message);
         });
         this.loadAgentCommands();
-        this.startObservatoryPolling();
+        this.startSpeedRefreshLoop();
       })
       .catch((err: Error) => {
         this.isLoading = false;
@@ -1418,36 +1514,29 @@ export struct NativeChatPage {
   }
 
   private applyStreamUpdate(update: TimelineStreamUpdate): void {
+    this.feedTurnSpeedFromStream(update);
     if (update.eventType === 'turn_started') {
       this.clearPromptSuggestion();
-      this.turnStartMs = Date.now();
-      this.turnBaselineOutputTokens = this.currentUsage ? this.currentUsage.outputTokens : 0;
-      this.turnEstimatedTokens = 0;
-      this.streamSamples = [];
+      this.syncSpeedFromTurnMeter();
       return;
     }
     if (update.eventType === 'usage_updated' && update.usage) {
-      this.recordExactUsageUpdate(update.usage, false);
+      this.currentUsage = update.usage.clone();
       return;
     }
     if (update.eventType === 'turn_completed') {
       if (update.usage) {
-        this.recordExactUsageUpdate(update.usage, true);
-      } else {
-        this.turnStartMs = 0;
-        this.streamSamples = [];
+        this.currentUsage = update.usage.clone();
       }
       if (update.metrics.length > 0) {
         this.currentMetrics = update.metrics;
-        this.tryExtractSpeedFromMetrics(update.metrics);
       }
-      this.refreshObservatoryLiveRate();
+      this.syncSpeedFromTurnMeter();
       return;
     }
     if (update.eventType === 'turn_canceled') {
       this.clearPromptSuggestion();
-      this.turnStartMs = 0;
-      this.streamSamples = [];
+      this.syncSpeedFromTurnMeter();
       return;
     }
     if (update.eventType === 'mode_changed' && this.agent) {
@@ -1467,16 +1556,17 @@ export struct NativeChatPage {
     }
     if (update.eventType === 'permission_requested' && update.permissionRequest) {
       this.upsertPermission(update.permissionRequest);
+      this.speedMeter.setWaiting(this.pendingPermissions.length > 0);
       return;
     }
     if (update.eventType === 'permission_resolved' && update.resolvedPermissionId.length > 0) {
       this.removePermission(update.resolvedPermissionId);
+      this.speedMeter.setWaiting(this.pendingPermissions.length > 0);
       return;
     }
     if (update.eventType === 'turn_failed' && update.errorMessage.length > 0) {
       this.clearPromptSuggestion();
-      this.turnStartMs = 0;
-      this.streamSamples = [];
+      this.syncSpeedFromTurnMeter();
       const next = this.copyTimeline();
       next.push(new TimelineMessageItem(
         `err_${Date.now()}`,
@@ -1503,7 +1593,9 @@ export struct NativeChatPage {
     }
     if (update.metrics.length > 0) {
       this.currentMetrics = update.metrics;
-      this.tryExtractSpeedFromMetrics(update.metrics);
+      if (!this.isAgentRunning()) {
+        this.tryExtractSpeedFromMetrics(update.metrics, false);
+      }
     }
 
     const incoming = update.item;
@@ -1516,18 +1608,10 @@ export struct NativeChatPage {
     }
     const next = this.copyTimeline();
     let updatedExisting = false;
-    let deltaTextForRate = '';
 
     if (incoming.kind === 'tool' && incoming.callId.length > 0) {
       for (let i = next.length - 1; i >= 0; i--) {
         if (next[i].kind === 'tool' && next[i].callId === incoming.callId) {
-          const prevLen = next[i].detailText.length + next[i].text.length;
-          const nextLen = incoming.detailText.length + incoming.text.length;
-          if (nextLen > prevLen) {
-            deltaTextForRate = incoming.detailText.length > next[i].detailText.length
-              ? incoming.detailText.substring(next[i].detailText.length)
-              : incoming.text.substring(Math.min(incoming.text.length, next[i].text.length));
-          }
           next[i] = incoming;
           updatedExisting = true;
           break;
@@ -1542,9 +1626,6 @@ export struct NativeChatPage {
           const mergedText = incoming.text.startsWith(cur.text)
             ? incoming.text
             : `${cur.text}${incoming.text}`;
-          if (mergedText.length > cur.text.length) {
-            deltaTextForRate = mergedText.substring(cur.text.length);
-          }
           next[i] = new TimelineMessageItem(
             cur.key,
             cur.seqStart,
@@ -1571,11 +1652,6 @@ export struct NativeChatPage {
     if (!updatedExisting && incoming.seqStart > 0) {
       for (let i = next.length - 1; i >= 0; i--) {
         if (next[i].seqStart === incoming.seqStart && next[i].kind === incoming.kind) {
-          if (incoming.kind === 'assistant' || incoming.kind === 'reasoning') {
-            if (incoming.text.length > next[i].text.length) {
-              deltaTextForRate = incoming.text.substring(next[i].text.length);
-            }
-          }
           next[i] = incoming;
           updatedExisting = true;
           break;
@@ -1603,19 +1679,11 @@ export struct NativeChatPage {
     }
 
     if (!updatedExisting) {
-      if (incoming.kind === 'assistant' || incoming.kind === 'reasoning') {
-        deltaTextForRate = incoming.text;
-      } else if (incoming.kind === 'tool') {
-        deltaTextForRate = incoming.detailText.length > 0 ? incoming.detailText : incoming.text;
-      }
       next.push(incoming);
     }
 
-    if (deltaTextForRate.length > 0) {
-      this.recordStreamDeltaTokens(deltaTextForRate);
-    }
-
     this.timeline = next;
+    this.syncSpeedFromTurnMeter();
     if (incoming.kind === 'todo' && incoming.todoItems.length > 0) {
       this.syncLatestPlanFromTimeline(next);
     }
@@ -2308,10 +2376,6 @@ export struct NativeChatPage {
     }
     this.isSending = true;
     this.clearPromptSuggestion();
-    this.turnStartMs = Date.now();
-    this.turnBaselineOutputTokens = this.currentUsage ? this.currentUsage.outputTokens : 0;
-    this.turnEstimatedTokens = 0;
-    this.streamSamples = [];
     const hasForkCtx = this.hasPendingForkAttachment();
     const promptToSend = trimmed.length > 0
       ? trimmed
@@ -5079,13 +5143,15 @@ export struct NativeChatPage {
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.tokenSpeedValue > 0 ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
               Text(
-                this.tokenSpeedSource === 'observatory'
-                  ? '来源：主机日志实时统计'
-                  : (this.tokenSpeedSource === 'usage'
-                    ? '来源：模型精确输出计数'
-                    : (this.tokenSpeedSource === 'metric'
-                      ? '来源：供应商指标'
-                      : (this.tokenSpeedSource === 'history' ? '来源：最近一轮输出估算' : '来源：流式输出实时估算')))
+                this.tokenSpeedSource === 'turn_speed_live'
+                  ? '来源：Turn Speed 实时流速率（与电脑端同源）'
+                  : (this.tokenSpeedSource === 'turn_speed_decode'
+                    ? '来源：Turn Speed 解码速率（与电脑端同源）'
+                    : (this.tokenSpeedSource === 'observatory'
+                      ? (this.tokenSpeedArrival ? '来源：主机日志到达速率（2分钟均值）' : '来源：主机日志实时统计（2分钟均值）')
+                      : (this.tokenSpeedSource === 'metric'
+                        ? '来源：供应商指标（兜底）'
+                        : '来源：最近一轮输出估算（兜底）')))
               )
                 .fontSize(10)
                 .fontColor(PaseoColors.TEXT_SUBTLE)

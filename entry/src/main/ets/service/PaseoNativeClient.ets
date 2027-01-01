@@ -123,6 +123,11 @@ export interface AgentTokenRateCache {
   updatedAt: number;
 }
 
+export interface AgentObservatoryRate {
+  rate: number;
+  arrival: boolean;
+}
+
 export interface PaseoClientListener {
   onConnectionStateChanged?: (state: NativeConnectionState) => void;
   onLatencyChanged?: (latency: ChannelLatencySnapshot) => void;
@@ -313,6 +318,8 @@ export class PaseoNativeClient {
   private agentsMap: Map<string, AgentSummary> = new Map<string, AgentSummary>();
   private botsCache: Array<BotSummary> = [];
   private botsPluginAvailable: boolean = true;
+  private observatoryRpcAvailable: boolean = true;
+  private observatoryRetryAfterMs: number = 0;
   private botChangeSubId: string = '';
   private botRefreshTimer: number = -1;
   private agentTokenRates: Map<string, AgentTokenRateCache> = new Map<string, AgentTokenRateCache>();
@@ -436,12 +443,16 @@ export class PaseoNativeClient {
   }
 
   /**
-   * 可选调用 agent-observatory 插件的 observatory.tokens.live RPC 获取主机级实时输出速率（tok/s）
-   * 若主机未安装该插件则静默返回 0，不影响本地流式速率统计。
+   * 可选调用 agent-observatory 插件的 observatory.tokens.live RPC 获取当前会话最近 2 分钟的平均输出速率（tok/s）。
+   * arrival=true 表示该来源按整轮记录统计（到达速率，如 dsh/gemini/grok），同样返回供界面标注。
+   * 若主机未安装该插件或当前会话未进入速率榜则返回 null。
    */
-  public async fetchAgentObservatoryLiveRate(agentId: string): Promise<number> {
+  public async fetchAgentObservatoryLiveRate(agentId: string): Promise<AgentObservatoryRate | null> {
     if (agentId.length === 0 || this.connState.status !== 'connected') {
-      return 0;
+      return null;
+    }
+    if (!this.observatoryRpcAvailable || Date.now() < this.observatoryRetryAfterMs) {
+      return null;
     }
     try {
       const reqId = this.nextRequestId('obsv');
@@ -458,10 +469,21 @@ export class PaseoNativeClient {
         'input': inputObj
       };
       const payload = await this.sendRpc(reqId, 'plugin.rpc.invoke.response', reqObj, 6000);
+      const payloadErr = JsonHelper.str(payload, 'error');
+      if (payloadErr.length > 0) {
+        this.handleObservatoryRpcError(payloadErr);
+        return null;
+      }
       const outputRec = JsonHelper.asRecord(payload['output']);
       if (!outputRec) {
-        return 0;
+        return null;
       }
+      const outErr = JsonHelper.str(outputRec, 'error');
+      if (outErr.length > 0) {
+        this.handleObservatoryRpcError(outErr);
+        return null;
+      }
+      this.observatoryRetryAfterMs = 0;
       const agentsArr = JsonHelper.asArray(outputRec['agents']);
       for (let i = 0; i < agentsArr.length; i++) {
         const aRec = JsonHelper.asRecord(agentsArr[i]);
@@ -469,20 +491,39 @@ export class PaseoNativeClient {
           continue;
         }
         const aId = JsonHelper.str(aRec, 'agentId');
-        if (aId === agentId) {
+        if (aId.length > 0 && aId === agentId) {
           const isArrival = JsonHelper.bool(aRec, 'arrival', false);
           const rate = JsonHelper.num(aRec, 'outputPerSec', 0);
-          if (!isArrival && rate > 0) {
-            this.setCachedTokenRate(agentId, rate, true);
-            return rate;
+          if (rate > 0 && isFinite(rate)) {
+            this.setCachedTokenRate(agentId, rate, !isArrival);
+            return { rate: rate, arrival: isArrival } as AgentObservatoryRate;
           }
           break;
         }
       }
-      return 0;
-    } catch (_e) {
-      return 0;
+      return null;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.handleObservatoryRpcError(msg);
+      return null;
     }
+  }
+
+  private handleObservatoryRpcError(msg: string): void {
+    if (
+      msg.indexOf('not available') >= 0 ||
+      msg.indexOf('not installed') >= 0 ||
+      msg.indexOf('does not contribute') >= 0 ||
+      msg.indexOf('disabled') >= 0 ||
+      msg.indexOf('not found') >= 0 ||
+      msg.indexOf('UNKNOWN_PLUGIN') >= 0 ||
+      msg.indexOf('PLUGIN_NOT_FOUND') >= 0
+    ) {
+      // 插件未安装/未启用/无此 RPC：当前连接内永久禁用，避免每几秒刷 rpc_error
+      this.observatoryRpcAvailable = false;
+      return;
+    }
+    this.observatoryRetryAfterMs = Date.now() + 60000;
   }
 
   public getCachedWorkspaceById(workspaceId: string): WorkspaceSummary | null {
@@ -552,6 +593,8 @@ export class PaseoNativeClient {
       this.emitBotsChanged();
     }
     this.botChangeSubId = '';
+    this.observatoryRpcAvailable = true;
+    this.observatoryRetryAfterMs = 0;
     this.isProbingLatency = false;
     this.emitLatencyChanged();
     this.clearReconnectTimer();
