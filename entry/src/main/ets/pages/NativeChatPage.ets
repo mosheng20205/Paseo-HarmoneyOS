@@ -8,6 +8,8 @@ import {
   AgentSummary,
   AgentUsageSnapshot,
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
+  APP_STORAGE_CURRENT_VIEWING_AGENT_ID,
+  APP_STORAGE_ISLAND_INSET_TOP,
   APP_STORAGE_QUICK_BOOKMARKS_JSON,
   BotDelegationTarget,
   DefaultAgentPrefs,
@@ -85,6 +87,7 @@ export struct NativeChatPage {
   onPinnedAgentsChanged: () => void = () => {};
 
   @StorageProp('paseo_safe_top') safeTop: number = 36;
+  @StorageProp(APP_STORAGE_ISLAND_INSET_TOP) islandInsetTop: number = 0;
   @StorageProp('paseo_safe_bottom') safeBottom: number = 28;
   @StorageProp('paseo_keyboard_height') keyboardHeight: number = 0;
   @StorageProp('paseo_breakpoint') breakpoint: string = 'sm';
@@ -217,6 +220,7 @@ export struct NativeChatPage {
   aboutToAppear(): void {
     this.abilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.currentAgentId = this.navParam.agentId;
+    AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, this.currentAgentId);
     this.shouldOpenPermissionSheet = this.navParam.focusPermission;
     this.providers = this.client.getCachedProviders();
     this.connStatus = this.client.getConnectionState().status;
@@ -320,6 +324,9 @@ export struct NativeChatPage {
       this.promptSuggestionCopyTimer = -1;
     }
     this.stopSpeedRefreshLoop();
+    if (AppStorage.get<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID) === this.currentAgentId) {
+      AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, '');
+    }
     if (this.listener) {
       this.client.removeListener(this.listener);
       this.listener = null;
@@ -1059,6 +1066,7 @@ export struct NativeChatPage {
     this.creationStatusLabel = '';
     this.creationErrorText = '';
     this.currentAgentId = agentId;
+    AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, agentId);
     this.timeline = [];
     this.pendingPermissions = [];
     this.availableCommands = [];
@@ -6204,7 +6212,7 @@ export struct NativeChatPage {
             }
           }
           .width('100%')
-          .padding({ left: 12, right: 12, top: this.safeTop + 6, bottom: 8 })
+          .padding({ left: 12, right: 12, top: this.safeTop + this.islandInsetTop + 6, bottom: 8 })
           .backgroundColor(PaseoColors.BG_SURFACE)
           .border({ width: { bottom: 1 }, color: PaseoColors.BORDER_SUBTLE })
 

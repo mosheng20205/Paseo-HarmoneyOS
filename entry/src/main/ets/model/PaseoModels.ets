@@ -20,10 +20,15 @@ const KEY_PINNED_AGENTS = 'pinned_agent_ids_json';
 const KEY_ALWAYS_EXPAND_REASONING = 'always_expand_reasoning';
 const KEY_QUICK_BOOKMARKS = 'quick_bookmarks_json';
 const KEY_DEFAULT_AGENT_PREFS = 'default_agent_prefs_json';
+const KEY_DYNAMIC_ISLAND_ENABLED = 'dynamic_island_enabled';
 
 export const APP_STORAGE_ALWAYS_EXPAND_REASONING = 'paseo_always_expand_reasoning';
 export const APP_STORAGE_QUICK_BOOKMARKS_JSON = 'paseo_quick_bookmarks_json';
 export const APP_STORAGE_DEFAULT_AGENT_PREFS_JSON = 'paseo_default_agent_prefs_json';
+export const APP_STORAGE_DYNAMIC_ISLAND_ENABLED = 'paseo_dynamic_island_enabled';
+export const APP_STORAGE_ISLAND_INSET_TOP = 'paseo_island_inset_top';
+export const APP_STORAGE_OPEN_ISLAND_SEQ = 'paseo_open_island_seq';
+export const APP_STORAGE_CURRENT_VIEWING_AGENT_ID = 'paseo_current_viewing_agent_id';
 
 export const PERSONAL_ASSISTANTS_PLUGIN_ID = 'personal-assistants';
 export const BOT_METADATA_KEY = 'personal-assistants.bot-id';
@@ -922,6 +927,78 @@ export class WorkspaceSummary {
   }
 }
 
+export class ArchivedWorkspaceAgentItem {
+  id: string = '';
+  title: string = '';
+  provider: string = '';
+
+  constructor(id: string, title: string = '', provider: string = '') {
+    this.id = id;
+    this.title = title;
+    this.provider = provider;
+  }
+
+  public clone(): ArchivedWorkspaceAgentItem {
+    return new ArchivedWorkspaceAgentItem(this.id, this.title, this.provider);
+  }
+}
+
+export class ArchivedWorkspaceSummary {
+  workspaceId: string = '';
+  projectId: string = '';
+  projectName: string = '';
+  name: string = '';
+  branch: string = '';
+  archivedAt: string = '';
+  agents: Array<ArchivedWorkspaceAgentItem> = [];
+
+  public getDisplayName(): string {
+    if (this.name.trim().length > 0) {
+      return this.name.trim();
+    }
+    if (this.agents.length > 0 && this.agents[0].title.trim().length > 0) {
+      return this.agents[0].title.trim();
+    }
+    if (this.projectName.trim().length > 0) {
+      return this.projectName.trim();
+    }
+    return this.workspaceId.length > 10 ? `会话 ${this.workspaceId.substring(0, 8)}` : this.workspaceId;
+  }
+
+  public getPrimaryAgentId(): string {
+    return this.agents.length > 0 ? this.agents[0].id : '';
+  }
+
+  public getPrimaryAgentTitle(): string {
+    if (this.agents.length === 0) {
+      return '';
+    }
+    const t = this.agents[0].title.trim();
+    if (t.length > 0 && t !== this.getDisplayName()) {
+      return t;
+    }
+    return '';
+  }
+
+  public getPrimaryProvider(): string {
+    return this.agents.length > 0 ? this.agents[0].provider : '';
+  }
+
+  public clone(): ArchivedWorkspaceSummary {
+    const copy = new ArchivedWorkspaceSummary();
+    copy.workspaceId = this.workspaceId;
+    copy.projectId = this.projectId;
+    copy.projectName = this.projectName;
+    copy.name = this.name;
+    copy.branch = this.branch;
+    copy.archivedAt = this.archivedAt;
+    for (let i = 0; i < this.agents.length; i++) {
+      copy.agents.push(this.agents[i].clone());
+    }
+    return copy;
+  }
+}
+
 export class ProjectWorkspaceGroup {
   projectId: string = '';
   projectName: string = '';
@@ -1390,6 +1467,30 @@ export class NativeProfileStore {
     try {
       const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
       pref.putSync(KEY_ALWAYS_EXPAND_REASONING, enabled);
+      pref.flush().catch(() => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  public static loadDynamicIslandEnabled(context: common.Context): boolean {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      const val = pref.getSync(KEY_DYNAMIC_ISLAND_ENABLED, true) as boolean;
+      const enabled = val !== false;
+      AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, enabled);
+      return enabled;
+    } catch (_e) {
+      AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, true);
+      return true;
+    }
+  }
+
+  public static saveDynamicIslandEnabled(context: common.Context, enabled: boolean): void {
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, enabled);
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_DYNAMIC_ISLAND_ENABLED, enabled);
       pref.flush().catch(() => {});
     } catch (_e) {
       // ignore

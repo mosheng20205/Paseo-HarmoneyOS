@@ -10,6 +10,8 @@ import {
   AgentSlashCommandItem,
   AgentSummary,
   AgentUsageSnapshot,
+  ArchivedWorkspaceAgentItem,
+  ArchivedWorkspaceSummary,
   BOT_DELEGATION_ATTACHMENT_TYPE,
   BOT_DELEGATION_LABEL_PREFIX,
   BOT_METADATA_KEY,
@@ -39,6 +41,7 @@ import {
   WorkspaceSummary
 } from '../model/PaseoModels';
 import { NotificationAlertKind, NotificationService } from './NotificationService';
+import { DynamicIslandLiveSync, IslandLiveSessionItem } from './LiveViewService';
 import { LanTcpWebSocket } from './LanTcpWebSocket';
 
 const DOMAIN = 0x0000;
@@ -87,6 +90,16 @@ export interface WorkspaceArchiveResult {
   canceled: boolean;
   removedDirectory: boolean;
   directoryLeftBehindReason: string;
+}
+
+export interface BatchRestoreFailure {
+  workspaceId: string;
+  error: string;
+}
+
+export interface BatchRestoreResult {
+  succeededIds: Array<string>;
+  failedItems: Array<BatchRestoreFailure>;
 }
 
 export interface TimelineFetchResult {
@@ -142,6 +155,11 @@ export interface PaseoClientListener {
   onConnectionStateChanged?: (state: NativeConnectionState) => void;
   onLatencyChanged?: (latency: ChannelLatencySnapshot) => void;
   onWorkspacesChanged?: (workspaces: Array<WorkspaceSummary>) => void;
+  onArchivedWorkspacesChanged?: (
+    archived: Array<ArchivedWorkspaceSummary>,
+    hasMore: boolean,
+    supported: boolean
+  ) => void;
   onAgentsChanged?: (agents: Array<AgentSummary>) => void;
   onBotsChanged?: (bots: Array<BotSummary>, pluginAvailable: boolean) => void;
   onProvidersChanged?: (providers: Array<ProviderSnapshotItem>) => void;
@@ -325,6 +343,10 @@ export class PaseoNativeClient {
   private notifiedPermissionIds: Set<string> = new Set<string>();
   private workspacesMap: Map<string, WorkspaceSummary> = new Map<string, WorkspaceSummary>();
   private archivedWorkspaceSnapshots: Map<string, WorkspaceSummary> = new Map<string, WorkspaceSummary>();
+  private archivedWorkspacesCache: Array<ArchivedWorkspaceSummary> = [];
+  private archivedWorkspacesHasMore: boolean = false;
+  private archivedWorkspacesSupported: boolean = true;
+  private archivedWorkspacesQuery: string = '';
   private pendingUndoWorkspaceIds: Set<string> = new Set<string>();
   private emptyProjectsMap: Map<string, ProjectWorkspaceGroup> = new Map<string, ProjectWorkspaceGroup>();
   private agentsMap: Map<string, AgentSummary> = new Map<string, AgentSummary>();
@@ -366,6 +388,8 @@ export class PaseoNativeClient {
 
   public attachContext(ctx: common.UIAbilityContext): void {
     this.context = ctx;
+    // 开发测试签名暂不启用系统实况窗：
+    // DynamicIslandLiveSync.attachContext(ctx);
   }
 
   public getContext(): common.UIAbilityContext | null {
@@ -603,6 +627,11 @@ export class PaseoNativeClient {
       this.botsCache = [];
       this.botsPluginAvailable = true;
       this.emitBotsChanged();
+      this.archivedWorkspacesCache = [];
+      this.archivedWorkspacesHasMore = false;
+      this.archivedWorkspacesSupported = true;
+      this.archivedWorkspacesQuery = '';
+      this.emitArchivedWorkspacesChanged();
     }
     this.botChangeSubId = '';
     this.observatoryRpcAvailable = true;
@@ -1435,9 +1464,258 @@ export class PaseoNativeClient {
     await Promise.all([
       this.fetchWorkspaces(subscribe),
       this.fetchAgents(subscribe),
-      this.fetchBots()
+      this.fetchBots(),
+      this.fetchArchivedWorkspaces(this.archivedWorkspacesQuery, false).catch(() => [])
     ]);
     this.emitAllDirectoryChanged();
+  }
+
+  public getCachedArchivedWorkspaces(): Array<ArchivedWorkspaceSummary> {
+    const out: Array<ArchivedWorkspaceSummary> = [];
+    for (let i = 0; i < this.archivedWorkspacesCache.length; i++) {
+      out.push(this.archivedWorkspacesCache[i].clone());
+    }
+    return out;
+  }
+
+  public hasMoreArchivedWorkspaces(): boolean {
+    return this.archivedWorkspacesHasMore;
+  }
+
+  public isArchivedWorkspacesSupported(): boolean {
+    return this.archivedWorkspacesSupported;
+  }
+
+  private parseArchivedWorkspace(rec: Record<string, Object>): ArchivedWorkspaceSummary {
+    const item = new ArchivedWorkspaceSummary();
+    item.workspaceId = JsonHelper.str(rec, 'workspaceId');
+    item.projectId = JsonHelper.str(rec, 'projectId');
+    item.projectName = JsonHelper.str(rec, 'projectName');
+    item.name = JsonHelper.str(rec, 'name');
+    item.branch = JsonHelper.str(rec, 'branch');
+    item.archivedAt = JsonHelper.str(rec, 'archivedAt');
+    const rawAgents = JsonHelper.asArray(rec['agents']);
+    for (let i = 0; i < rawAgents.length; i++) {
+      const aRec = JsonHelper.asRecord(rawAgents[i]);
+      if (!aRec) {
+        continue;
+      }
+      const aId = JsonHelper.str(aRec, 'id');
+      if (aId.length > 0) {
+        item.agents.push(new ArchivedWorkspaceAgentItem(
+          aId,
+          JsonHelper.str(aRec, 'title'),
+          JsonHelper.str(aRec, 'provider')
+        ));
+      }
+    }
+    return item;
+  }
+
+  /**
+   * 拉取主机上的已归档会话列表（走 Paseo 官方 workspace.archive.list.request 协议，支持搜索与分页）
+   */
+  public async fetchArchivedWorkspaces(
+    query: string = '',
+    loadMore: boolean = false
+  ): Promise<Array<ArchivedWorkspaceSummary>> {
+    if (this.connState.status !== 'connected') {
+      return this.getCachedArchivedWorkspaces();
+    }
+    const normalizedQuery = query.trim();
+    const isAppend = loadMore && normalizedQuery === this.archivedWorkspacesQuery && this.archivedWorkspacesCache.length > 0;
+    const reqId = this.nextRequestId('wsarclist');
+    const reqObj: Record<string, Object> = {
+      'type': 'workspace.archive.list.request',
+      'requestId': reqId,
+      'limit': 50,
+      'includeBackground': false
+    };
+    if (normalizedQuery.length > 0) {
+      reqObj['query'] = normalizedQuery;
+    }
+    if (isAppend) {
+      const last = this.archivedWorkspacesCache[this.archivedWorkspacesCache.length - 1];
+      const cursorObj: Record<string, Object> = {
+        'archivedAt': last.archivedAt,
+        'workspaceId': last.workspaceId
+      };
+      reqObj['before'] = cursorObj;
+    }
+    try {
+      const payload = await this.sendRpc(reqId, 'workspace.archive.list.response', reqObj, 15000);
+      const rawList = JsonHelper.asArray(payload['workspaces']);
+      const fetched: Array<ArchivedWorkspaceSummary> = [];
+      for (let i = 0; i < rawList.length; i++) {
+        const rec = JsonHelper.asRecord(rawList[i]);
+        if (!rec) {
+          continue;
+        }
+        const parsed = this.parseArchivedWorkspace(rec);
+        if (parsed.workspaceId.length > 0) {
+          fetched.push(parsed);
+        }
+      }
+      const hasMore = JsonHelper.bool(payload, 'hasMore', false);
+      this.archivedWorkspacesSupported = true;
+      this.archivedWorkspacesQuery = normalizedQuery;
+      if (isAppend) {
+        const seen: Set<string> = new Set<string>();
+        const merged: Array<ArchivedWorkspaceSummary> = [];
+        for (let i = 0; i < this.archivedWorkspacesCache.length; i++) {
+          const cur = this.archivedWorkspacesCache[i];
+          if (!seen.has(cur.workspaceId)) {
+            seen.add(cur.workspaceId);
+            merged.push(cur);
+          }
+        }
+        let added = 0;
+        for (let i = 0; i < fetched.length; i++) {
+          const next = fetched[i];
+          if (!seen.has(next.workspaceId)) {
+            seen.add(next.workspaceId);
+            merged.push(next);
+            added += 1;
+          }
+        }
+        this.archivedWorkspacesCache = merged;
+        this.archivedWorkspacesHasMore = added > 0 && hasMore;
+      } else {
+        this.archivedWorkspacesCache = fetched;
+        this.archivedWorkspacesHasMore = hasMore;
+      }
+      this.emitArchivedWorkspacesChanged();
+      return this.getCachedArchivedWorkspaces();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      hilog.warn(DOMAIN, TAG, 'fetchArchivedWorkspaces warning: %{public}s', msg);
+      if (
+        msg.indexOf('Unknown') >= 0 ||
+        msg.indexOf('Unsupported') >= 0 ||
+        msg.indexOf('not supported') >= 0
+      ) {
+        this.archivedWorkspacesSupported = false;
+        this.archivedWorkspacesHasMore = false;
+        this.emitArchivedWorkspacesChanged();
+      }
+      throw e instanceof Error ? e : new Error(msg);
+    }
+  }
+
+  private removeFromArchivedCache(workspaceId: string): void {
+    let changed = false;
+    const kept: Array<ArchivedWorkspaceSummary> = [];
+    for (let i = 0; i < this.archivedWorkspacesCache.length; i++) {
+      if (this.archivedWorkspacesCache[i].workspaceId === workspaceId) {
+        changed = true;
+      } else {
+        kept.push(this.archivedWorkspacesCache[i]);
+      }
+    }
+    if (changed) {
+      this.archivedWorkspacesCache = kept;
+      this.emitArchivedWorkspacesChanged();
+    }
+  }
+
+  private async sendRestoreWorkspaceRpc(workspaceId: string): Promise<void> {
+    const reqId = this.nextRequestId('wsrec');
+    const reqObj: Record<string, Object> = {
+      'type': 'workspace.recovery.restore.request',
+      'workspaceId': workspaceId,
+      'requestId': reqId
+    };
+    try {
+      const payload = await this.sendRpc(reqId, 'workspace.recovery.restore.response', reqObj, 180000);
+      if (!JsonHelper.bool(payload, 'accepted', false)) {
+        throw new Error(JsonHelper.str(payload, 'error', '恢复会话失败'));
+      }
+      return;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // 兼容旧版 Daemon：若不支持 workspace.recovery.restore.request，降级走 workspace.archive.undo.request
+      if (msg.indexOf('Unknown') >= 0 || msg.indexOf('Unsupported') >= 0 || msg.indexOf('not supported') >= 0) {
+        const fallbackId = this.nextRequestId('wsunarc');
+        const fallbackObj: Record<string, Object> = {
+          'type': 'workspace.archive.undo.request',
+          'workspaceId': workspaceId,
+          'requestId': fallbackId
+        };
+        const fbPayload = await this.sendRpc(fallbackId, 'workspace.archive.undo.response', fallbackObj, 180000);
+        if (!JsonHelper.bool(fbPayload, 'accepted', false)) {
+          throw new Error(JsonHelper.str(fbPayload, 'error', '恢复会话失败'));
+        }
+        return;
+      }
+      throw e instanceof Error ? e : new Error(msg);
+    }
+  }
+
+  /**
+   * 恢复单个已归档会话（走 Paseo 官方 workspace.recovery.restore.request 协议）
+   */
+  public async restoreArchivedWorkspace(workspaceId: string): Promise<void> {
+    if (workspaceId.trim().length === 0) {
+      throw new Error('无效的会话 ID');
+    }
+    await this.sendRestoreWorkspaceRpc(workspaceId);
+    this.archivedWorkspaceSnapshots.delete(workspaceId);
+    this.removeFromArchivedCache(workspaceId);
+    try {
+      await Promise.all([
+        this.fetchWorkspaces(false),
+        this.fetchAgents(false)
+      ]);
+      this.emitAllDirectoryChanged();
+    } catch (_syncErr) {
+      // 后台对账失败不阻断已确认的恢复
+    }
+  }
+
+  /**
+   * 批量恢复多个已归档会话（串行执行避免宿主 Git Worktree 锁竞争，结束后统一对账工作区列表）
+   */
+  public async restoreArchivedWorkspacesBatch(workspaceIds: Array<string>): Promise<BatchRestoreResult> {
+    const succeededIds: Array<string> = [];
+    const failedItems: Array<BatchRestoreFailure> = [];
+    const deduped: Array<string> = [];
+    const seen: Set<string> = new Set<string>();
+    for (let i = 0; i < workspaceIds.length; i++) {
+      const id = workspaceIds[i].trim();
+      if (id.length > 0 && !seen.has(id)) {
+        seen.add(id);
+        deduped.push(id);
+      }
+    }
+
+    for (let i = 0; i < deduped.length; i++) {
+      const wsId = deduped[i];
+      try {
+        await this.sendRestoreWorkspaceRpc(wsId);
+        succeededIds.push(wsId);
+        this.archivedWorkspaceSnapshots.delete(wsId);
+        this.removeFromArchivedCache(wsId);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : '恢复失败';
+        failedItems.push({ workspaceId: wsId, error: msg });
+      }
+    }
+
+    if (succeededIds.length > 0) {
+      try {
+        await Promise.all([
+          this.fetchWorkspaces(false),
+          this.fetchAgents(false)
+        ]);
+        this.emitAllDirectoryChanged();
+      } catch (_syncErr) {
+        // ignore
+      }
+    }
+    return {
+      succeededIds: succeededIds,
+      failedItems: failedItems
+    };
   }
 
   public getCachedBots(): Array<BotSummary> {
@@ -2106,6 +2384,7 @@ export class PaseoNativeClient {
       }
       this.workspacesMap.delete(workspaceId);
       this.emitAllDirectoryChanged();
+      this.fetchArchivedWorkspaces(this.archivedWorkspacesQuery, false).catch(() => {});
     }
     return result;
   }
@@ -2134,6 +2413,7 @@ export class PaseoNativeClient {
         throw new Error(JsonHelper.str(payload, 'error', '撤销归档失败'));
       }
       this.archivedWorkspaceSnapshots.delete(workspaceId);
+      this.removeFromArchivedCache(workspaceId);
       // 服务端确认后再后台对账；对账请求失败不影响已恢复的行展示
       try {
         await Promise.all([
@@ -5140,9 +5420,54 @@ export class PaseoNativeClient {
 
   private emitAgentsChanged(list?: Array<AgentSummary>): void {
     const data = list ? list : this.buildSortedAgents();
+    // 开发测试签名暂注释系统实况窗同步调用，仅保留应用内灵动岛：
+    // this.syncDynamicIslandLiveViewFromAgents(data);
     this.listeners.forEach((l: PaseoClientListener) => {
       if (l.onAgentsChanged) {
         l.onAgentsChanged(data);
+      }
+    });
+  }
+
+  public syncDynamicIslandLiveView(): void {
+    // 开发测试签名暂注释系统实况窗同步调用：
+    // this.syncDynamicIslandLiveViewFromAgents(this.buildSortedAgents());
+  }
+
+  private syncDynamicIslandLiveViewFromAgents(agents: Array<AgentSummary>): void {
+    const activeItems: Array<IslandLiveSessionItem> = [];
+    for (let i = 0; i < agents.length; i++) {
+      const ag = agents[i];
+      if (ag.archivedAt.length > 0 || ag.background) {
+        continue;
+      }
+      const bucket = ag.deriveStateBucket();
+      // 灵动岛与系统实况窗仅显示进行中会话（needs_input / running / waiting），已完成的不显示
+      if (bucket !== 'needs_input' && bucket !== 'running' && bucket !== 'waiting') {
+        continue;
+      }
+      activeItems.push({
+        agentId: ag.id,
+        title: this.getAgentSessionDisplayName(ag),
+        subtitle: ag.getDisplayTitle(),
+        bucket: bucket,
+        provider: ag.provider,
+        pendingPermissionsCount: ag.pendingPermissions.length
+      });
+    }
+    activeItems.sort((a: IslandLiveSessionItem, b: IslandLiveSessionItem) => {
+      return getStateBucketPriority(a.bucket) - getStateBucketPriority(b.bucket);
+    });
+    DynamicIslandLiveSync.syncActiveSessions(this.context, activeItems);
+  }
+
+  private emitArchivedWorkspacesChanged(): void {
+    const data = this.getCachedArchivedWorkspaces();
+    const hasMore = this.archivedWorkspacesHasMore;
+    const supported = this.archivedWorkspacesSupported;
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onArchivedWorkspacesChanged) {
+        l.onArchivedWorkspacesChanged(data, hasMore, supported);
       }
     });
   }

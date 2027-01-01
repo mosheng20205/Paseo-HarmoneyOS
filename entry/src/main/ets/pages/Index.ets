@@ -8,8 +8,13 @@ import {
   AgentModeItem,
   AgentSummary,
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
+  APP_STORAGE_CURRENT_VIEWING_AGENT_ID,
   APP_STORAGE_DEFAULT_AGENT_PREFS_JSON,
+  APP_STORAGE_DYNAMIC_ISLAND_ENABLED,
+  APP_STORAGE_ISLAND_INSET_TOP,
+  APP_STORAGE_OPEN_ISLAND_SEQ,
   APP_STORAGE_QUICK_BOOKMARKS_JSON,
+  ArchivedWorkspaceSummary,
   BotSummary,
   DefaultAgentPrefs,
   formatRelativeTime,
@@ -27,10 +32,12 @@ import {
   TransportChannel,
   WorkspaceSummary
 } from '../model/PaseoModels';
+import { DynamicIslandOverlay } from '../components/DynamicIslandOverlay';
 import { SessionStatusIndicator } from '../components/SessionStatusIndicator';
 import { WorkspaceSwipeArchiveRow } from '../components/WorkspaceSwipeArchiveRow';
 import { OFFLINE_VIRTUAL_ORIGIN } from '../service/OfflineAssetService';
 import {
+  BatchRestoreResult,
   ChannelLatencySnapshot,
   NativeConnectionState,
   PaseoClientListener,
@@ -50,7 +57,7 @@ const DOMAIN = 0x0000;
 const TAG = 'PaseoNativeHome';
 const CHANNEL_LATENCY_REFRESH_MS = 10000;
 
-type HomeTab = 'workspaces' | 'pinned' | 'attention' | 'running' | 'recent' | 'bots';
+type HomeTab = 'workspaces' | 'pinned' | 'attention' | 'running' | 'recent' | 'bots' | 'archived';
 
 @Entry
 @Component
@@ -60,15 +67,21 @@ struct Index {
   private listener: PaseoClientListener | null = null;
 
   @StorageProp('paseo_safe_top') safeTop: number = 36;
+  @StorageProp(APP_STORAGE_ISLAND_INSET_TOP) islandInsetTop: number = 0;
   @StorageProp('paseo_safe_bottom') safeBottom: number = 28;
   @StorageProp('paseo_breakpoint') breakpoint: string = 'sm';
   @StorageProp('paseo_foreground_seq') @Watch('onForegroundResumed') foregroundSeq: number = 0;
   @StorageProp('paseo_last_bg_duration_ms') lastBgDurationMs: number = 0;
   @StorageProp('paseo_network_change_seq') @Watch('onNetworkChanged') networkChangeSeq: number = 0;
   @StorageProp('paseo_nav_target_seq') @Watch('onNotificationDeepLink') navTargetSeq: number = 0;
+  @StorageProp(APP_STORAGE_OPEN_ISLAND_SEQ) @Watch('onSystemIslandOpenRequest') openIslandSeq: number = 0;
+  @StorageProp(APP_STORAGE_DYNAMIC_ISLAND_ENABLED) dynamicIslandEnabled: boolean = true;
+  @StorageProp(APP_STORAGE_CURRENT_VIEWING_AGENT_ID) currentViewingAgentId: string = '';
   @StorageProp(APP_STORAGE_KEEP_ALIVE_ENABLED) keepAliveEnabled: boolean = true;
   @StorageProp(APP_STORAGE_ALWAYS_EXPAND_REASONING) alwaysExpandReasoning: boolean = false;
   @StorageProp(APP_STORAGE_DEFAULT_AGENT_PREFS_JSON) defaultAgentPrefsJson: string = '';
+
+  @State isDynamicIslandExpanded: boolean = false;
 
   @State notificationEnabled: boolean = true;
   @State showChannelBar: boolean = false;
@@ -97,6 +110,17 @@ struct Index {
   @State botsPluginAvailable: boolean = true;
   @State isLoadingBots: boolean = false;
   @State openingBotId: string = '';
+
+  // 已归档会话管理与多选恢复状态
+  @State archivedWorkspaces: Array<ArchivedWorkspaceSummary> = [];
+  @State archivedWorkspacesHasMore: boolean = false;
+  @State archivedWorkspacesSupported: boolean = true;
+  @State isLoadingArchived: boolean = false;
+  @State isLoadingMoreArchived: boolean = false;
+  @State isArchivedMultiSelect: boolean = false;
+  @State selectedArchivedIds: Array<string> = [];
+  @State restoringArchivedIds: Array<string> = [];
+  @State isBatchRestoringArchived: boolean = false;
 
   @State activeTab: HomeTab = 'workspaces';
   @State searchQuery: string = '';
@@ -168,7 +192,11 @@ struct Index {
     this.pinnedAgentIds = NativeProfileStore.loadPinnedAgentIds(ctx);
     this.bots = this.client.getCachedBots();
     this.botsPluginAvailable = this.client.isBotsPluginAvailable();
+    this.archivedWorkspaces = this.client.getCachedArchivedWorkspaces();
+    this.archivedWorkspacesHasMore = this.client.hasMoreArchivedWorkspaces();
+    this.archivedWorkspacesSupported = this.client.isArchivedWorkspacesSupported();
     NativeProfileStore.loadAlwaysExpandReasoning(ctx);
+    NativeProfileStore.loadDynamicIslandEnabled(ctx);
     this.quickBookmarks = NativeProfileStore.loadQuickBookmarks(ctx);
     NativeProfileStore.loadDefaultAgentPrefs(ctx);
 
@@ -229,6 +257,18 @@ struct Index {
         this.bots = list;
         this.botsPluginAvailable = pluginAvailable;
         this.isLoadingBots = false;
+      },
+      onArchivedWorkspacesChanged: (
+        list: Array<ArchivedWorkspaceSummary>,
+        hasMore: boolean,
+        supported: boolean
+      ) => {
+        this.archivedWorkspaces = list;
+        this.archivedWorkspacesHasMore = hasMore;
+        this.archivedWorkspacesSupported = supported;
+        this.isLoadingArchived = false;
+        this.isLoadingMoreArchived = false;
+        this.pruneStaleArchivedSelections(list);
       }
     };
     this.client.addListener(this.listener);
@@ -308,6 +348,33 @@ struct Index {
 
   private onNotificationDeepLink(): void {
     this.consumePendingDeepLinkIfNeeded();
+  }
+
+  private onSystemIslandOpenRequest(): void {
+    if (this.openIslandSeq > 0) {
+      this.closeHomeSheet();
+      this.isDynamicIslandExpanded = true;
+    }
+  }
+
+  private navigateFromDynamicIsland(agentId: string, title: string, focusPermission: boolean): void {
+    if (agentId.length === 0) {
+      return;
+    }
+    this.closeHomeSheet();
+    const names = this.pathStack.getAllPathName();
+    if (names.length > 0 && names[names.length - 1] === 'NativeChatPage') {
+      AppStorage.setOrCreate<string>('paseo_nav_target_agent_id', agentId);
+      AppStorage.setOrCreate<string>('paseo_nav_target_title', title);
+      AppStorage.setOrCreate<string>('paseo_nav_target_kind', focusPermission ? 'permission' : 'completed');
+      const prevSeq = AppStorage.get<number>('paseo_nav_target_seq') ?? 0;
+      AppStorage.setOrCreate<number>('paseo_nav_target_seq', prevSeq + 1);
+      return;
+    }
+    if (names.length > 0) {
+      this.pathStack.pop();
+    }
+    this.openChatById(agentId, title, focusPermission);
   }
 
   private consumePendingDeepLinkIfNeeded(): void {
@@ -658,6 +725,10 @@ struct Index {
     this.bots = [];
     this.botsPluginAvailable = true;
     this.openingBotId = '';
+    this.archivedWorkspaces = [];
+    this.archivedWorkspacesHasMore = false;
+    this.archivedWorkspacesSupported = true;
+    this.exitArchivedMultiSelect();
     this.hasAutoExpandedFirst = false;
     this.expandedProjectIds = [];
     this.client.connect(profile);
@@ -1906,6 +1977,404 @@ struct Index {
     })
   }
 
+  private pruneStaleArchivedSelections(list: Array<ArchivedWorkspaceSummary>): void {
+    if (this.selectedArchivedIds.length === 0) {
+      return;
+    }
+    const validSet: Set<string> = new Set<string>();
+    for (let i = 0; i < list.length; i++) {
+      validSet.add(list[i].workspaceId);
+    }
+    const next: Array<string> = [];
+    for (let i = 0; i < this.selectedArchivedIds.length; i++) {
+      if (validSet.has(this.selectedArchivedIds[i])) {
+        next.push(this.selectedArchivedIds[i]);
+      }
+    }
+    this.selectedArchivedIds = next;
+    if (list.length === 0 && this.isArchivedMultiSelect) {
+      this.isArchivedMultiSelect = false;
+    }
+  }
+
+  private refreshArchivedWorkspaces(loadMore: boolean = false): void {
+    if (this.connStatus !== 'connected') {
+      return;
+    }
+    if (loadMore) {
+      if (this.isLoadingMoreArchived || !this.archivedWorkspacesHasMore) {
+        return;
+      }
+      this.isLoadingMoreArchived = true;
+    } else {
+      this.isLoadingArchived = true;
+    }
+    this.client.fetchArchivedWorkspaces('', loadMore)
+      .then(() => {
+        this.isLoadingArchived = false;
+        this.isLoadingMoreArchived = false;
+      })
+      .catch((err: Error) => {
+        this.isLoadingArchived = false;
+        this.isLoadingMoreArchived = false;
+        if (!loadMore && this.archivedWorkspacesSupported) {
+          this.showToast(`加载已归档失败：${err.message}`);
+        }
+      });
+  }
+
+  private getFilteredArchivedWorkspaces(): Array<ArchivedWorkspaceSummary> {
+    const q = this.searchQuery.trim().toLowerCase();
+    if (q.length === 0) {
+      return this.archivedWorkspaces;
+    }
+    const out: Array<ArchivedWorkspaceSummary> = [];
+    for (let i = 0; i < this.archivedWorkspaces.length; i++) {
+      const item = this.archivedWorkspaces[i];
+      const agentTitles: Array<string> = [];
+      for (let j = 0; j < item.agents.length; j++) {
+        agentTitles.push(`${item.agents[j].title} ${item.agents[j].provider}`);
+      }
+      const hay = `${item.getDisplayName()} ${item.projectName} ${item.branch} ${agentTitles.join(' ')}`.toLowerCase();
+      if (hay.indexOf(q) >= 0) {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  private isArchivedSelected(wsId: string): boolean {
+    return this.selectedArchivedIds.indexOf(wsId) >= 0;
+  }
+
+  private toggleArchivedSelection(wsId: string): void {
+    const idx = this.selectedArchivedIds.indexOf(wsId);
+    const next: Array<string> = [];
+    for (let i = 0; i < this.selectedArchivedIds.length; i++) {
+      if (i !== idx) {
+        next.push(this.selectedArchivedIds[i]);
+      }
+    }
+    if (idx < 0) {
+      next.push(wsId);
+    }
+    this.selectedArchivedIds = next;
+  }
+
+  private enterArchivedMultiSelect(initialId: string = ''): void {
+    this.isArchivedMultiSelect = true;
+    if (initialId.length > 0 && !this.isArchivedSelected(initialId)) {
+      const next = this.selectedArchivedIds.slice();
+      next.push(initialId);
+      this.selectedArchivedIds = next;
+    }
+  }
+
+  private exitArchivedMultiSelect(): void {
+    this.isArchivedMultiSelect = false;
+    this.selectedArchivedIds = [];
+  }
+
+  private isAllFilteredArchivedSelected(): boolean {
+    const filtered = this.getFilteredArchivedWorkspaces();
+    if (filtered.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < filtered.length; i++) {
+      if (!this.isArchivedSelected(filtered[i].workspaceId)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private toggleSelectAllArchived(): void {
+    const filtered = this.getFilteredArchivedWorkspaces();
+    if (filtered.length === 0) {
+      return;
+    }
+    if (this.isAllFilteredArchivedSelected()) {
+      const filteredSet: Set<string> = new Set<string>();
+      for (let i = 0; i < filtered.length; i++) {
+        filteredSet.add(filtered[i].workspaceId);
+      }
+      const kept: Array<string> = [];
+      for (let i = 0; i < this.selectedArchivedIds.length; i++) {
+        if (!filteredSet.has(this.selectedArchivedIds[i])) {
+          kept.push(this.selectedArchivedIds[i]);
+        }
+      }
+      this.selectedArchivedIds = kept;
+    } else {
+      const next = this.selectedArchivedIds.slice();
+      for (let i = 0; i < filtered.length; i++) {
+        const id = filtered[i].workspaceId;
+        if (next.indexOf(id) < 0) {
+          next.push(id);
+        }
+      }
+      this.selectedArchivedIds = next;
+    }
+  }
+
+  private isArchivedRestoring(wsId: string): boolean {
+    return this.restoringArchivedIds.indexOf(wsId) >= 0;
+  }
+
+  private markArchivedRestoring(wsId: string, restoring: boolean): void {
+    const next: Array<string> = [];
+    for (let i = 0; i < this.restoringArchivedIds.length; i++) {
+      if (this.restoringArchivedIds[i] !== wsId) {
+        next.push(this.restoringArchivedIds[i]);
+      }
+    }
+    if (restoring) {
+      next.push(wsId);
+    }
+    this.restoringArchivedIds = next;
+  }
+
+  private restoreSingleArchivedWorkspace(item: ArchivedWorkspaceSummary): void {
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    if (this.isArchivedRestoring(item.workspaceId) || this.isBatchRestoringArchived) {
+      return;
+    }
+    this.markArchivedRestoring(item.workspaceId, true);
+    this.client.restoreArchivedWorkspace(item.workspaceId)
+      .then(() => {
+        this.markArchivedRestoring(item.workspaceId, false);
+        this.showToast(`已恢复「${item.getDisplayName()}」`);
+      })
+      .catch((err: Error) => {
+        this.markArchivedRestoring(item.workspaceId, false);
+        this.showToast(`恢复失败：${err.message}`);
+      });
+  }
+
+  private restoreSelectedArchivedWorkspaces(): void {
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    if (this.selectedArchivedIds.length === 0 || this.isBatchRestoringArchived) {
+      return;
+    }
+    const targetIds = this.selectedArchivedIds.slice();
+    this.isBatchRestoringArchived = true;
+    for (let i = 0; i < targetIds.length; i++) {
+      this.markArchivedRestoring(targetIds[i], true);
+    }
+    this.client.restoreArchivedWorkspacesBatch(targetIds)
+      .then((res: BatchRestoreResult) => {
+        this.isBatchRestoringArchived = false;
+        for (let i = 0; i < targetIds.length; i++) {
+          this.markArchivedRestoring(targetIds[i], false);
+        }
+        if (res.failedItems.length === 0) {
+          this.exitArchivedMultiSelect();
+          this.showToast(`已成功恢复 ${res.succeededIds.length} 个会话`);
+        } else {
+          // 保留失败项选中状态以便重试
+          const failedIds: Array<string> = [];
+          for (let i = 0; i < res.failedItems.length; i++) {
+            failedIds.push(res.failedItems[i].workspaceId);
+          }
+          this.selectedArchivedIds = failedIds;
+          const firstErr = res.failedItems[0].error;
+          this.showToast(
+            res.succeededIds.length > 0
+              ? `已恢复 ${res.succeededIds.length} 个，${res.failedItems.length} 个失败：${firstErr}`
+              : `批量恢复失败：${firstErr}`
+          );
+        }
+      })
+      .catch((err: Error) => {
+        this.isBatchRestoringArchived = false;
+        for (let i = 0; i < targetIds.length; i++) {
+          this.markArchivedRestoring(targetIds[i], false);
+        }
+        this.showToast(`批量恢复失败：${err.message}`);
+      });
+  }
+
+  private openArchivedWorkspacePreview(item: ArchivedWorkspaceSummary): void {
+    const primaryAgentId = item.getPrimaryAgentId();
+    if (primaryAgentId.length > 0) {
+      this.openChatById(primaryAgentId, item.getDisplayName());
+      return;
+    }
+    this.showToast('该归档会话暂无对话记录，可直接点击恢复');
+  }
+
+  @Builder
+  private archivedWorkspaceCard(item: ArchivedWorkspaceSummary) {
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        if (this.isArchivedMultiSelect) {
+          Row() {
+            if (this.isArchivedSelected(item.workspaceId)) {
+              SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                .fontSize(22)
+                .fontColor([PaseoColors.ACCENT])
+            } else {
+              Row()
+                .width(20)
+                .height(20)
+                .borderRadius(10)
+                .border({ width: 1.5, color: PaseoColors.BORDER_STRONG })
+            }
+          }
+          .width(26)
+          .height(26)
+          .justifyContent(FlexAlign.Center)
+          .flexShrink(0)
+        } else {
+          Row() {
+            SymbolGlyph($r('sys.symbol.archivebox_fill'))
+              .fontSize(16)
+              .fontColor([PaseoColors.TEXT_MUTED])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(10)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .flexShrink(0)
+        }
+
+        Column({ space: 3 }) {
+          Text(item.getDisplayName())
+            .fontSize(PaseoType.BODY)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          if (item.getPrimaryAgentTitle().length > 0) {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.rectangle_stack'))
+                .fontSize(11)
+                .fontColor([PaseoColors.TEXT_SUBTLE])
+              Text(
+                item.agents.length > 1
+                  ? `${item.getPrimaryAgentTitle()}（共 ${item.agents.length} 个标签）`
+                  : item.getPrimaryAgentTitle()
+              )
+                .fontSize(PaseoType.CAPTION)
+                .fontColor(PaseoColors.TEXT_SECONDARY)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+            .width('100%')
+          }
+
+          Row({ space: 6 }) {
+            if (item.projectName.length > 0) {
+              Text(item.projectName)
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_MUTED)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 120 })
+            }
+
+            if (item.branch.length > 0) {
+              Text(item.branch)
+                .fontSize(10)
+                .fontColor(PaseoColors.TEAL_TEXT)
+                .backgroundColor(PaseoColors.TEAL_BG)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .maxLines(1)
+                .constraintSize({ maxWidth: 96 })
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+
+            if (item.getPrimaryProvider().length > 0) {
+              Text(item.getPrimaryProvider())
+                .fontSize(10)
+                .fontColor(PaseoColors.TEXT_SUBTLE)
+                .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+            }
+
+            Blank()
+
+            Text(`归档于 ${formatRelativeTime(item.archivedAt)}`)
+              .fontSize(10)
+              .fontColor(PaseoColors.TEXT_SUBTLE)
+          }
+          .width('100%')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        if (!this.isArchivedMultiSelect) {
+          if (this.isArchivedRestoring(item.workspaceId)) {
+            Row() {
+              LoadingProgress()
+                .width(18)
+                .height(18)
+                .color(PaseoColors.ACCENT)
+            }
+            .width(56)
+            .height(32)
+            .justifyContent(FlexAlign.Center)
+          } else {
+            Button('恢复')
+              .height(32)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+              .backgroundColor(PaseoColors.ACCENT_SOFT)
+              .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+              .borderRadius(PaseoRadius.SM)
+              .padding({ left: 11, right: 11 })
+              .onClick(() => {
+                this.restoreSingleArchivedWorkspace(item);
+              })
+          }
+        }
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PaseoRadius.LG)
+    .backgroundColor(
+      this.isArchivedMultiSelect && this.isArchivedSelected(item.workspaceId)
+        ? PaseoColors.ACCENT_SOFT
+        : PaseoColors.BG_CARD
+    )
+    .border({
+      width: 1,
+      color: this.isArchivedMultiSelect && this.isArchivedSelected(item.workspaceId)
+        ? PaseoColors.ACCENT
+        : PaseoColors.BORDER_SUBTLE
+    })
+    .onClick(() => {
+      if (this.isArchivedMultiSelect) {
+        this.toggleArchivedSelection(item.workspaceId);
+      } else {
+        this.openArchivedWorkspacePreview(item);
+      }
+    })
+    .gesture(
+      LongPressGesture({ repeat: false })
+        .onAction(() => {
+          if (!this.isArchivedMultiSelect) {
+            this.enterArchivedMultiSelect(item.workspaceId);
+          }
+        })
+    )
+  }
+
   private getGridColumns(): number {
     if (this.breakpoint === 'lg') {
       return 3;
@@ -2961,6 +3430,49 @@ struct Index {
               if (this.abilityContext) {
                 BackgroundKeepAliveService.setEnabled(this.abilityContext, isOn);
               }
+            })
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.BG_CARD)
+        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+
+        Row({ space: 10 }) {
+          Column({ space: 3 }) {
+            Text('应用内灵动岛')
+              .fontSize(PaseoType.BODY_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('仅显示进行中会话，点击灵动岛查看进行中与已完成列表并直达')
+              .fontSize(PaseoType.MICRO)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Button('面板')
+            .height(30)
+            .fontSize(11)
+            .fontColor(PaseoColors.ACCENT_TEXT)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+            .borderRadius(PaseoRadius.SM)
+            .padding({ left: 9, right: 9 })
+            .onClick(() => {
+              this.closeHomeSheet();
+              this.isDynamicIslandExpanded = true;
+            })
+
+          Toggle({ type: ToggleType.Switch, isOn: this.dynamicIslandEnabled })
+            .selectedColor(PaseoColors.SUCCESS)
+            .onChange((isOn: boolean) => {
+              if (this.abilityContext) {
+                NativeProfileStore.saveDynamicIslandEnabled(this.abilityContext, isOn);
+              } else {
+                AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, isOn);
+              }
+              this.client.syncDynamicIslandLiveView();
             })
         }
         .width('100%')
@@ -4631,7 +5143,7 @@ struct Index {
         .padding({
           left: this.getHorizontalPadding(),
           right: this.getHorizontalPadding(),
-          top: this.safeTop + 8,
+          top: this.safeTop + this.islandInsetTop + 8,
           bottom: 8
         })
 
@@ -5001,6 +5513,33 @@ struct Index {
                 this.refreshBotsNow();
               }
             })
+
+            Row({ space: 5 }) {
+              Text('已归档')
+                .fontSize(13)
+                .fontWeight(this.activeTab === 'archived' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeTab === 'archived' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              if (this.archivedWorkspaces.length > 0) {
+                Text(`${this.archivedWorkspaces.length}`)
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.activeTab === 'archived' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                  .backgroundColor(this.activeTab === 'archived' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
+                  .borderRadius(8)
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              }
+            }
+            .height(36)
+            .padding({ left: 13, right: 13 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(this.activeTab === 'archived' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({ width: 1, color: this.activeTab === 'archived' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              this.activeTab = 'archived';
+              if (this.archivedWorkspaces.length === 0 && this.connStatus === 'connected' && this.archivedWorkspacesSupported) {
+                this.refreshArchivedWorkspaces(false);
+              }
+            })
           }
           .padding({ left: this.getHorizontalPadding(), right: this.getHorizontalPadding() })
         }
@@ -5008,6 +5547,69 @@ struct Index {
         .scrollBar(BarState.Off)
         .width('100%')
         .padding({ bottom: 10 })
+
+        // 已归档分类管理工具栏（支持多选、全选、批量恢复）
+        if (this.activeTab === 'archived' && this.archivedWorkspacesSupported && this.archivedWorkspaces.length > 0) {
+          Row({ space: 8 }) {
+            Text(
+              this.isArchivedMultiSelect
+                ? `已选 ${this.selectedArchivedIds.length} / ${this.getFilteredArchivedWorkspaces().length} 个已归档会话`
+                : `共 ${this.getFilteredArchivedWorkspaces().length}${this.archivedWorkspacesHasMore ? '+' : ''} 个已归档会话 · 长按可多选`
+            )
+              .fontSize(11)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            if (this.isArchivedMultiSelect) {
+              Text(this.isAllFilteredArchivedSelected() ? '取消全选' : '全选')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+                .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(PaseoColors.ACCENT_SOFT)
+                .onClick(() => {
+                  this.toggleSelectAllArchived();
+                })
+
+              Text('完成')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                .onClick(() => {
+                  this.exitArchivedMultiSelect();
+                })
+            } else {
+              Row({ space: 4 }) {
+                SymbolGlyph($r('sys.symbol.checkmark_square_on_square'))
+                  .fontSize(13)
+                  .fontColor([PaseoColors.ACCENT_TEXT])
+                Text('多选恢复')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.ACCENT_TEXT)
+              }
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .borderRadius(PaseoRadius.SM)
+              .backgroundColor(PaseoColors.ACCENT_SOFT)
+              .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+              .onClick(() => {
+                this.enterArchivedMultiSelect();
+              })
+            }
+          }
+          .width('100%')
+          .padding({
+            left: this.getHorizontalPadding(),
+            right: this.getHorizontalPadding(),
+            bottom: 8
+          })
+        }
 
         // 最近标签过滤提示条
         if (this.activeTab === 'recent') {
@@ -5200,6 +5802,119 @@ struct Index {
               })
               .edgeEffect(EdgeEffect.Spring)
             }
+          } else if (this.activeTab === 'archived') {
+            if (this.isLoadingArchived && this.archivedWorkspaces.length === 0) {
+              Column({ space: 10 }) {
+                LoadingProgress()
+                  .width(32)
+                  .height(32)
+                  .color(PaseoColors.ACCENT)
+                Text('正在加载已归档会话...')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else if (!this.archivedWorkspacesSupported) {
+              Column({ space: 8 }) {
+                SymbolGlyph($r('sys.symbol.archivebox'))
+                  .fontSize(30)
+                  .fontColor([PaseoColors.TEXT_SUBTLE])
+                Text('当前主机版本暂不支持已归档列表')
+                  .fontSize(PaseoType.BODY)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_SECONDARY)
+                Text('请升级 PC 端 Paseo Daemon 到最新版本后下拉刷新')
+                  .fontSize(PaseoType.CAPTION)
+                  .fontColor(PaseoColors.TEXT_SUBTLE)
+                  .textAlign(TextAlign.Center)
+                  .padding({ left: 28, right: 28 })
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else if (this.getFilteredArchivedWorkspaces().length === 0) {
+              Column({ space: 10 }) {
+                SymbolGlyph($r('sys.symbol.archivebox'))
+                  .fontSize(28)
+                  .fontColor([PaseoColors.TEXT_SUBTLE])
+                Text(
+                  this.searchQuery.trim().length > 0
+                    ? '未找到匹配的已归档会话'
+                    : (this.connStatus === 'connected' ? '当前暂无已归档会话' : this.getConnectionStatusText())
+                )
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+                if (this.connStatus === 'connected' && this.searchQuery.trim().length === 0) {
+                  Button('刷新已归档列表')
+                    .height(38)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(PaseoColors.ACCENT_BG)
+                    .borderRadius(PaseoRadius.MD)
+                    .onClick(() => {
+                      this.refreshArchivedWorkspaces(false);
+                    })
+                }
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else {
+              List({ space: 10 }) {
+                ForEach(
+                  this.getFilteredArchivedWorkspaces(),
+                  (item: ArchivedWorkspaceSummary) => {
+                    ListItem() {
+                      this.archivedWorkspaceCard(item)
+                    }
+                  },
+                  (item: ArchivedWorkspaceSummary) =>
+                    `arc_${item.workspaceId}_${item.archivedAt}_${this.isArchivedMultiSelect}_${this.isArchivedSelected(item.workspaceId)}_${this.isArchivedRestoring(item.workspaceId)}`
+                )
+
+                if (this.archivedWorkspacesHasMore && this.searchQuery.trim().length === 0) {
+                  ListItem() {
+                    Row({ space: 8 }) {
+                      if (this.isLoadingMoreArchived) {
+                        LoadingProgress()
+                          .width(16)
+                          .height(16)
+                          .color(PaseoColors.ACCENT)
+                        Text('正在加载更多...')
+                          .fontSize(13)
+                          .fontColor(PaseoColors.TEXT_MUTED)
+                      } else {
+                        Text('加载更多已归档会话')
+                          .fontSize(13)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(PaseoColors.ACCENT_TEXT)
+                      }
+                    }
+                    .width('100%')
+                    .height(42)
+                    .justifyContent(FlexAlign.Center)
+                    .borderRadius(PaseoRadius.MD)
+                    .backgroundColor(PaseoColors.BG_CARD)
+                    .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+                    .onClick(() => {
+                      this.refreshArchivedWorkspaces(true);
+                    })
+                  }
+                }
+              }
+              .lanes(this.getGridColumns(), 10)
+              .width('100%')
+              .height('100%')
+              .padding({
+                left: this.getHorizontalPadding(),
+                right: this.getHorizontalPadding(),
+                bottom: this.safeBottom + (this.isArchivedMultiSelect ? 88 : 20)
+              })
+              .edgeEffect(EdgeEffect.Spring)
+            }
           } else {
             if ((this.activeTab === 'attention'
               ? this.getAttentionAgents()
@@ -5268,6 +5983,62 @@ struct Index {
     .mode(NavigationMode.Stack)
     .navDestination(this.pageMap)
 
+    if (this.activeTab === 'archived' && this.isArchivedMultiSelect && this.pathStack.size() === 0) {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text(`已选择 ${this.selectedArchivedIds.length} 个会话`)
+            .fontSize(PaseoType.BODY_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(this.selectedArchivedIds.length > 0 ? '将还原至工作区并恢复历史标签' : '请点选需要恢复的已归档会话')
+            .fontSize(11)
+            .fontColor(PaseoColors.TEXT_MUTED)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Button('取消')
+          .height(38)
+          .fontSize(13)
+          .fontColor(PaseoColors.TEXT_SECONDARY)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+          .borderRadius(PaseoRadius.MD)
+          .enabled(!this.isBatchRestoringArchived)
+          .onClick(() => {
+            this.exitArchivedMultiSelect();
+          })
+
+        Button(
+          this.isBatchRestoringArchived
+            ? '恢复中...'
+            : `批量恢复 (${this.selectedArchivedIds.length})`
+        )
+          .height(38)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(
+            this.selectedArchivedIds.length > 0 && !this.isBatchRestoringArchived
+              ? PaseoColors.ACCENT_BG
+              : PaseoColors.BG_COMPOSER_DISABLED
+          )
+          .borderRadius(PaseoRadius.MD)
+          .enabled(this.selectedArchivedIds.length > 0 && !this.isBatchRestoringArchived)
+          .onClick(() => {
+            this.restoreSelectedArchivedWorkspaces();
+          })
+      }
+      .width('94%')
+      .constraintSize({ maxWidth: 520 })
+      .margin({ bottom: this.safeBottom + 12 })
+      .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+      .borderRadius(PaseoRadius.LG)
+      .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+      .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+      .shadow({ radius: 18, color: 'rgba(0,0,0,0.45)', offsetY: 6 })
+    }
+
     if (this.archiveUndoWorkspaceId.length > 0) {
       Row({ space: 10 }) {
         SymbolGlyph($r('sys.symbol.archivebox_fill'))
@@ -5299,6 +6070,23 @@ struct Index {
       .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
       .shadow({ radius: 14, color: 'rgba(0,0,0,0.35)', offsetY: 4 })
     }
+
+    // 全局灵动岛浮窗（覆盖首页与聊天页：收起态仅展示进行中会话，展开态展示全部进行中与已完成会话并直达）
+    DynamicIslandOverlay({
+      agents: this.agents,
+      workspaces: this.workspaces,
+      currentViewingAgentId: this.currentViewingAgentId,
+      islandEnabled: this.dynamicIslandEnabled,
+      expanded: $isDynamicIslandExpanded,
+      onSelectAgent: (agentId: string, title: string, focusPermission: boolean) => {
+        this.navigateFromDynamicIsland(agentId, title, focusPermission);
+      }
+    })
+      .position({ x: 0, y: 0 })
+      .width('100%')
+      .height(this.isDynamicIslandExpanded ? '100%' : 'auto')
+      .hitTestBehavior(this.isDynamicIslandExpanded ? HitTestMode.Default : HitTestMode.Transparent)
+      .zIndex(950)
     }
   }
 }

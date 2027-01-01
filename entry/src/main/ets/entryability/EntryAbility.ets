@@ -9,6 +9,13 @@ import {
   WANT_PARAM_TARGET_KIND,
   WANT_PARAM_TARGET_TITLE
 } from '../service/NotificationService';
+import {
+  APP_STORAGE_CURRENT_VIEWING_AGENT_ID,
+  APP_STORAGE_DYNAMIC_ISLAND_ENABLED,
+  APP_STORAGE_ISLAND_INSET_TOP,
+  APP_STORAGE_OPEN_ISLAND_SEQ
+} from '../model/PaseoModels';
+import { DynamicIslandLiveSync } from '../service/LiveViewService';
 import { BackgroundKeepAliveService } from '../service/BackgroundKeepAliveService';
 import { SystemBarService } from '../service/SystemBarService';
 
@@ -43,6 +50,10 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<string>('paseo_nav_target_title', '');
     AppStorage.setOrCreate<string>('paseo_nav_target_kind', '');
     AppStorage.setOrCreate<number>('paseo_nav_target_seq', 0);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, true);
+    AppStorage.setOrCreate<number>(APP_STORAGE_ISLAND_INSET_TOP, 0);
+    AppStorage.setOrCreate<number>(APP_STORAGE_OPEN_ISLAND_SEQ, 0);
+    AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, '');
 
     this.handleNotificationWant(want);
     BackgroundKeepAliveService.init(this.context);
@@ -59,6 +70,15 @@ export default class EntryAbility extends UIAbility {
       if (!want || !want.parameters) {
         return;
       }
+      const rawKind = want.parameters[WANT_PARAM_TARGET_KIND];
+      const kind = typeof rawKind === 'string' ? rawKind.trim() : 'completed';
+      if (kind === 'island') {
+        hilog.info(DOMAIN, TAG, 'LiveView deep-link target: open Dynamic Island panel');
+        const prevIslandSeq = AppStorage.get<number>(APP_STORAGE_OPEN_ISLAND_SEQ) ?? 0;
+        AppStorage.setOrCreate<number>(APP_STORAGE_OPEN_ISLAND_SEQ, prevIslandSeq + 1);
+        return;
+      }
+
       const rawAgentId = want.parameters[WANT_PARAM_TARGET_AGENT_ID];
       const agentId = typeof rawAgentId === 'string' ? rawAgentId.trim() : '';
       if (agentId.length === 0) {
@@ -66,8 +86,6 @@ export default class EntryAbility extends UIAbility {
       }
       const rawTitle = want.parameters[WANT_PARAM_TARGET_TITLE];
       const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
-      const rawKind = want.parameters[WANT_PARAM_TARGET_KIND];
-      const kind = typeof rawKind === 'string' ? rawKind.trim() : 'completed';
 
       hilog.info(DOMAIN, TAG, 'Notification deep-link target: agentId=%{public}s kind=%{public}s', agentId, kind);
       AppStorage.setOrCreate<string>('paseo_nav_target_agent_id', agentId);
@@ -113,6 +131,8 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onDestroy');
+    // 开发测试签名暂注释系统实况窗停止调用：
+    // void DynamicIslandLiveSync.stopSystemLiveView();
     BackgroundKeepAliveService.onDestroy(this.context);
     this.unregisterNetworkObserver();
   }

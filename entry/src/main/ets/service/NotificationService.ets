@@ -6,7 +6,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 const DOMAIN = 0x0000;
 const TAG = 'PaseoNotify';
 
-export type NotificationAlertKind = 'completed' | 'permission' | 'error' | 'info';
+export type NotificationAlertKind = 'completed' | 'permission' | 'error' | 'info' | 'island';
 
 export interface NotificationAlertTarget {
   agentId: string;
