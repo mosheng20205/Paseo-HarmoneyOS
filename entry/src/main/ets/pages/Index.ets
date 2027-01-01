@@ -5674,9 +5674,9 @@ struct Index {
               .height('100%')
               .padding({
                 left: this.getHorizontalPadding(),
-                right: this.getHorizontalPadding(),
-                bottom: this.safeBottom + 20
+                right: this.getHorizontalPadding()
               })
+              .contentEndOffset(this.safeBottom + 20)
               .edgeEffect(EdgeEffect.Spring)
             }
           } else if (this.activeTab === 'pinned') {
@@ -5715,9 +5715,9 @@ struct Index {
               .height('100%')
               .padding({
                 left: this.getHorizontalPadding(),
-                right: this.getHorizontalPadding(),
-                bottom: this.safeBottom + 20
+                right: this.getHorizontalPadding()
               })
+              .contentEndOffset(this.safeBottom + 20)
               .edgeEffect(EdgeEffect.Spring)
             }
           } else if (this.activeTab === 'bots') {
@@ -5794,9 +5794,9 @@ struct Index {
               .height('100%')
               .padding({
                 left: this.getHorizontalPadding(),
-                right: this.getHorizontalPadding(),
-                bottom: this.safeBottom + 20
+                right: this.getHorizontalPadding()
               })
+              .contentEndOffset(this.safeBottom + 20)
               .edgeEffect(EdgeEffect.Spring)
             }
           } else if (this.activeTab === 'archived') {
@@ -5907,9 +5907,9 @@ struct Index {
               .height('100%')
               .padding({
                 left: this.getHorizontalPadding(),
-                right: this.getHorizontalPadding(),
-                bottom: this.safeBottom + (this.isArchivedMultiSelect ? 88 : 20)
+                right: this.getHorizontalPadding()
               })
+              .contentEndOffset(this.safeBottom + (this.isArchivedMultiSelect ? 88 : 20))
               .edgeEffect(EdgeEffect.Spring)
             }
           } else {
@@ -5947,9 +5947,9 @@ struct Index {
               .height('100%')
               .padding({
                 left: this.getHorizontalPadding(),
-                right: this.getHorizontalPadding(),
-                bottom: this.safeBottom + 20
+                right: this.getHorizontalPadding()
               })
+              .contentEndOffset(this.safeBottom + 20)
               .edgeEffect(EdgeEffect.Spring)
             }
           }
@@ -6012,6 +6012,7 @@ struct Index {
     .width('100%')
     .height('100%')
     .hideTitleBar(true)
+    .hideToolBar(true)
     .mode(NavigationMode.Stack)
     .navDestination(this.pageMap)
 
@@ -6088,5 +6089,8 @@ struct Index {
     //   .hitTestBehavior(this.isDynamicIslandExpanded ? HitTestMode.Default : HitTestMode.Transparent)
     //   .zIndex(950)
     }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(PaseoColors.BG_CANVAS)
   }
 }
