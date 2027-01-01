@@ -1025,6 +1025,7 @@ export class PaseoNativeClient {
     const capsObj: Record<string, Object> = {
       'all_providers': true,
       'timeline_notifications': true,
+      'plugin_timeline_items': true,
       'timeline_provider_switches': true,
       'projectless_workspaces': true
     };
@@ -4224,6 +4225,49 @@ export class PaseoNativeClient {
     if (t === 'plugin') {
       const pKind = JsonHelper.str(rec, 'kind');
       const dataRec = JsonHelper.asRecord(rec['data']);
+      if (pKind === 'prompt-suggestion' && dataRec) {
+        const status = JsonHelper.str(dataRec, 'status');
+        const suggestionText = JsonHelper.str(dataRec, 'text').trim();
+        const rowId = JsonHelper.str(rec, 'id', `ps_${seqStart}`);
+        if (status === 'ready' && suggestionText.length > 0) {
+          return new TimelineMessageItem(
+            `ps_${rowId}`,
+            seqStart,
+            seqEnd,
+            'prompt_suggestion',
+            suggestionText,
+            '提示词建议',
+            '',
+            '',
+            'ready',
+            '',
+            timestamp,
+            [],
+            [],
+            rowId,
+            epoch
+          );
+        }
+        if (status === 'dismissed') {
+          return new TimelineMessageItem(
+            `ps_${rowId}`,
+            seqStart,
+            seqEnd,
+            'prompt_suggestion',
+            '',
+            '提示词建议',
+            '',
+            '',
+            'dismissed',
+            '',
+            timestamp,
+            [],
+            [],
+            rowId,
+            epoch
+          );
+        }
+      }
       if (pKind === 'bot-delegation-started' && dataRec) {
         const targetName = JsonHelper.str(dataRec, 'name', 'Bot');
         const runAgentId = JsonHelper.str(dataRec, 'agentId');

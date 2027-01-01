@@ -139,6 +139,13 @@ export struct NativeChatPage {
   @State connStatus: string = 'connected';
   @State showChatControls: boolean = false;
 
+  // 提示词建议（Prompt Suggestions 插件）状态
+  @State promptSuggestionText: string = '';
+  @State promptSuggestionRowId: string = '';
+  @State promptSuggestionAt: number = 0;
+  @State promptSuggestionCopied: boolean = false;
+  private promptSuggestionCopyTimer: number = -1;
+
   // 新建会话/标签即时乐观进入与阶段状态
   @State pendingCreationTaskId: string = '';
   @State creationPhase: string = '';
@@ -222,6 +229,9 @@ export struct NativeChatPage {
             if (wasRunning && agents[i].status !== 'running') {
               this.refreshObservatoryLiveRate();
             }
+            if (agents[i].status !== 'idle') {
+              this.clearPromptSuggestion();
+            }
             const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
             if (inForeground) {
               this.clearCurrentAgentAttentionIfNeeded(agents[i]);
@@ -286,6 +296,10 @@ export struct NativeChatPage {
     if (this.botSearchTimer !== -1) {
       clearTimeout(this.botSearchTimer);
       this.botSearchTimer = -1;
+    }
+    if (this.promptSuggestionCopyTimer !== -1) {
+      clearTimeout(this.promptSuggestionCopyTimer);
+      this.promptSuggestionCopyTimer = -1;
     }
     this.stopObservatoryPolling();
     if (this.listener) {
@@ -741,6 +755,7 @@ export struct NativeChatPage {
     this.currentTimelineEpoch = '';
     this.queuedPromptText = '';
     this.queuedAttachments = [];
+    this.clearPromptSuggestion();
     this.resetRateTrackingForAgentSwitch();
 
     if (!task) {
@@ -907,6 +922,7 @@ export struct NativeChatPage {
     this.olderSeq = -1;
     this.currentTimelineEpoch = '';
     this.forkingItemKey = '';
+    this.clearPromptSuggestion();
     this.resetRateTrackingForAgentSwitch();
     this.refreshPinState();
     this.syncCurrentAgentFromCache();
@@ -1230,9 +1246,13 @@ export struct NativeChatPage {
           this.clearCurrentAgentAttentionIfNeeded(res.agent);
           this.maybeAutoOpenPermissionSheet();
         }
-        this.timeline = res.entries;
-        this.syncLatestPlanFromTimeline(res.entries);
-        this.seedEstimatedSpeedFromTimeline(res.entries);
+        const effectiveStatus = res.agent
+          ? res.agent.status
+          : (this.agent ? this.agent.status : 'idle');
+        const visibleEntries = this.extractVisibleTimelineAndSuggestion(res.entries, effectiveStatus);
+        this.timeline = visibleEntries;
+        this.syncLatestPlanFromTimeline(visibleEntries);
+        this.seedEstimatedSpeedFromTimeline(visibleEntries);
         this.hasOlder = res.hasOlder;
         this.olderEpoch = res.startCursorEpoch;
         this.olderSeq = res.startCursorSeq;
@@ -1262,7 +1282,9 @@ export struct NativeChatPage {
       .then((res) => {
         const merged: Array<TimelineMessageItem> = [];
         for (let i = 0; i < res.entries.length; i++) {
-          merged.push(res.entries[i]);
+          if (res.entries[i].kind !== 'prompt_suggestion') {
+            merged.push(res.entries[i]);
+          }
         }
         for (let i = 0; i < this.timeline.length; i++) {
           merged.push(this.timeline[i]);
@@ -1284,6 +1306,7 @@ export struct NativeChatPage {
 
   private applyStreamUpdate(update: TimelineStreamUpdate): void {
     if (update.eventType === 'turn_started') {
+      this.clearPromptSuggestion();
       this.turnStartMs = Date.now();
       this.turnBaselineOutputTokens = this.currentUsage ? this.currentUsage.outputTokens : 0;
       this.turnEstimatedTokens = 0;
@@ -1309,6 +1332,7 @@ export struct NativeChatPage {
       return;
     }
     if (update.eventType === 'turn_canceled') {
+      this.clearPromptSuggestion();
       this.turnStartMs = 0;
       this.streamSamples = [];
       return;
@@ -1337,6 +1361,7 @@ export struct NativeChatPage {
       return;
     }
     if (update.eventType === 'turn_failed' && update.errorMessage.length > 0) {
+      this.clearPromptSuggestion();
       this.turnStartMs = 0;
       this.streamSamples = [];
       const next = this.copyTimeline();
@@ -1369,6 +1394,13 @@ export struct NativeChatPage {
     }
 
     const incoming = update.item;
+    if (incoming.kind === 'prompt_suggestion') {
+      this.handleIncomingPromptSuggestion(incoming);
+      return;
+    }
+    if (incoming.kind === 'user') {
+      this.clearPromptSuggestion();
+    }
     const next = this.copyTimeline();
     let updatedExisting = false;
     let deltaTextForRate = '';
@@ -1483,6 +1515,142 @@ export struct NativeChatPage {
       out.push(this.timeline[i]);
     }
     return out;
+  }
+
+  private parseSuggestionTimestampMs(ts: string): number {
+    if (ts.length === 0) {
+      return 0;
+    }
+    const parsed = Date.parse(ts);
+    return isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+
+  private clearPromptSuggestion(): void {
+    if (this.promptSuggestionCopyTimer !== -1) {
+      clearTimeout(this.promptSuggestionCopyTimer);
+      this.promptSuggestionCopyTimer = -1;
+    }
+    this.promptSuggestionText = '';
+    this.promptSuggestionRowId = '';
+    this.promptSuggestionAt = 0;
+    this.promptSuggestionCopied = false;
+  }
+
+  private extractVisibleTimelineAndSuggestion(
+    entries: Array<TimelineMessageItem>,
+    agentStatus: string
+  ): Array<TimelineMessageItem> {
+    const visible: Array<TimelineMessageItem> = [];
+    let bestText = '';
+    let bestRowId = '';
+    let bestAt = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const item = entries[i];
+      if (item.kind === 'prompt_suggestion') {
+        const at = this.parseSuggestionTimestampMs(item.timestamp);
+        const orderKey = at > 0 ? at : item.seqStart;
+        if (item.status === 'ready' && item.text.length > 0) {
+          if (orderKey >= bestAt) {
+            bestText = item.text;
+            bestRowId = item.messageId;
+            bestAt = orderKey;
+          }
+        } else if (item.status === 'dismissed') {
+          if (item.messageId === bestRowId || orderKey >= bestAt) {
+            bestText = '';
+            bestRowId = '';
+            bestAt = orderKey;
+          }
+        }
+        continue;
+      }
+      if (item.kind === 'user') {
+        bestText = '';
+        bestRowId = '';
+      }
+      visible.push(item);
+    }
+
+    const canShow = bestText.length > 0 && (agentStatus === 'idle' || agentStatus.length === 0);
+    if (canShow) {
+      this.promptSuggestionText = bestText;
+      this.promptSuggestionRowId = bestRowId;
+      this.promptSuggestionAt = bestAt;
+      this.promptSuggestionCopied = false;
+    } else {
+      this.clearPromptSuggestion();
+    }
+    return visible;
+  }
+
+  private handleIncomingPromptSuggestion(item: TimelineMessageItem): void {
+    const parsedTs = this.parseSuggestionTimestampMs(item.timestamp);
+    const at = parsedTs > 0 ? parsedTs : Date.now();
+    if (item.status === 'dismissed') {
+      if (
+        this.promptSuggestionRowId === item.messageId ||
+        (this.promptSuggestionAt > 0 && at >= this.promptSuggestionAt)
+      ) {
+        this.clearPromptSuggestion();
+      }
+      return;
+    }
+    if (item.status === 'ready' && item.text.length > 0) {
+      if (this.isAgentRunning() || (this.agent !== null && this.agent.status !== 'idle')) {
+        return;
+      }
+      if (this.promptSuggestionAt > 0 && at < this.promptSuggestionAt) {
+        return;
+      }
+      this.promptSuggestionText = item.text;
+      this.promptSuggestionRowId = item.messageId;
+      this.promptSuggestionAt = at;
+      this.promptSuggestionCopied = false;
+      this.scrollToBottom();
+    }
+  }
+
+  private fillPromptSuggestion(): void {
+    const text = this.promptSuggestionText.trim();
+    if (text.length === 0) {
+      return;
+    }
+    this.clearPromptSuggestion();
+    this.handleInputChanged(text);
+    this.showToast('已填入输入框');
+  }
+
+  private sendPromptSuggestion(): void {
+    const text = this.promptSuggestionText.trim();
+    if (text.length === 0 || this.isSending) {
+      return;
+    }
+    this.clearPromptSuggestion();
+    this.inputText = text;
+    this.sendCurrentPrompt();
+  }
+
+  private copyPromptSuggestion(): void {
+    const text = this.promptSuggestionText.trim();
+    if (text.length === 0) {
+      return;
+    }
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.promptSuggestionCopied = true;
+        if (this.promptSuggestionCopyTimer !== -1) {
+          clearTimeout(this.promptSuggestionCopyTimer);
+        }
+        this.promptSuggestionCopyTimer = setTimeout(() => {
+          this.promptSuggestionCopied = false;
+          this.promptSuggestionCopyTimer = -1;
+        }, 1500);
+        this.showToast('已复制到剪贴板');
+      });
+    } catch (_e) {
+      this.showToast('复制失败');
+    }
   }
 
   private scrollToBottom(): void {
@@ -2026,6 +2194,7 @@ export struct NativeChatPage {
       return;
     }
     this.isSending = true;
+    this.clearPromptSuggestion();
     this.turnStartMs = Date.now();
     this.turnBaselineOutputTokens = this.currentUsage ? this.currentUsage.outputTokens : 0;
     this.turnEstimatedTokens = 0;
@@ -4105,6 +4274,127 @@ export struct NativeChatPage {
   }
 
   @Builder
+  private promptSuggestionCard() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.wand_and_stars'))
+            .fontSize(13)
+            .fontColor([PaseoColors.ACCENT_TEXT])
+        }
+        .width(24)
+        .height(24)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(8)
+        .backgroundColor(PaseoColors.ACCENT_SOFT)
+
+        Text('下一条建议')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PaseoColors.ACCENT_TEXT)
+
+        Blank()
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(11)
+            .fontColor([PaseoColors.TEXT_MUTED])
+        }
+        .width(24)
+        .height(24)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.clearPromptSuggestion();
+        })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(this.promptSuggestionText)
+        .fontSize(PaseoType.BODY_SM)
+        .lineHeight(21)
+        .fontColor(PaseoColors.TEXT_PRIMARY)
+        .maxLines(3)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+        .onClick(() => {
+          this.fillPromptSuggestion();
+        })
+
+      Row({ space: 8 }) {
+        Row({ space: 4 }) {
+          SymbolGlyph($r('sys.symbol.square_and_pencil'))
+            .fontSize(12)
+            .fontColor([PaseoColors.ACCENT_TEXT])
+          Text('填入')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.ACCENT_TEXT)
+        }
+        .height(34)
+        .padding({ left: 12, right: 12 })
+        .borderRadius(PaseoRadius.SM)
+        .backgroundColor(PaseoColors.ACCENT_SOFT)
+        .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+        .onClick(() => {
+          this.fillPromptSuggestion();
+        })
+
+        Row({ space: 4 }) {
+          SymbolGlyph(this.promptSuggestionCopied ? $r('sys.symbol.checkmark') : $r('sys.symbol.rectangle_on_rectangle'))
+            .fontSize(12)
+            .fontColor([this.promptSuggestionCopied ? PaseoColors.SUCCESS_TEXT : PaseoColors.TEXT_SECONDARY])
+          Text(this.promptSuggestionCopied ? '已复制' : '复制')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.promptSuggestionCopied ? PaseoColors.SUCCESS_TEXT : PaseoColors.TEXT_PRIMARY)
+        }
+        .height(34)
+        .padding({ left: 12, right: 12 })
+        .borderRadius(PaseoRadius.SM)
+        .backgroundColor(this.promptSuggestionCopied ? PaseoColors.SUCCESS_BG : PaseoColors.BG_CARD_ELEVATED)
+        .border({
+          width: 1,
+          color: this.promptSuggestionCopied ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_DEFAULT
+        })
+        .onClick(() => {
+          this.copyPromptSuggestion();
+        })
+
+        Row({ space: 4 }) {
+          SymbolGlyph($r('sys.symbol.arrow_up'))
+            .fontSize(12)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(['#FFFFFF'])
+          Text(this.isSending ? '发送中' : '发送')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+        }
+        .height(34)
+        .padding({ left: 14, right: 14 })
+        .borderRadius(PaseoRadius.SM)
+        .backgroundColor(this.isSending ? PaseoColors.BG_COMPOSER_DISABLED : PaseoColors.ACCENT_BG)
+        .enabled(!this.isSending)
+        .onClick(() => {
+          this.sendPromptSuggestion();
+        })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.End)
+      .alignItems(VerticalAlign.Center)
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(12)
+    .borderRadius(PaseoRadius.MD)
+    .backgroundColor(PaseoColors.BG_CARD)
+    .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+  }
+
+  @Builder
   private timelineRow(item: TimelineMessageItem) {
     if (item.kind === 'user') {
       Row() {
@@ -5861,6 +6151,12 @@ export struct NativeChatPage {
                   this.timelineRow(item)
                 }
               }, (item: TimelineMessageItem) => `${item.key}_${item.text.length}_${item.status}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.forkingItemKey === item.key}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}`)
+
+              if (this.promptSuggestionText.length > 0 && !this.isAgentRunning()) {
+                ListItem() {
+                  this.promptSuggestionCard()
+                }
+              }
             }
             .width('100%')
             .layoutWeight(1)
@@ -6208,6 +6504,17 @@ export struct NativeChatPage {
                 })
                 .onChange((val: string) => {
                   this.handleInputChanged(val);
+                })
+                .onKeyEvent((event: KeyEvent) => {
+                  if (
+                    event.type === KeyType.Down &&
+                    event.keyCode === 2049 &&
+                    this.inputText.length === 0 &&
+                    this.promptSuggestionText.length > 0
+                  ) {
+                    event.stopPropagation();
+                    this.fillPromptSuggestion();
+                  }
                 })
 
               // 卡片内底部集成工具栏：左侧 + / @ / /指令，右侧同心圆形主操作钮（发送 / 停止）

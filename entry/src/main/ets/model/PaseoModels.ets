@@ -999,6 +999,7 @@ export type TimelineKind =
   | 'tool'
   | 'todo'
   | 'bot_delegation'
+  | 'prompt_suggestion'
   | 'error'
   | 'notification'
   | 'system';
