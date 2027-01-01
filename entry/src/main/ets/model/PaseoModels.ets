@@ -302,6 +302,83 @@ export function formatThinkingOptionIdLabel(optionId: string): string {
   return tmp.getFriendlyLabel();
 }
 
+export function getStandardThinkingPresets(): Array<ThinkingOptionItem> {
+  return [
+    new ThinkingOptionItem('off', 'Off'),
+    new ThinkingOptionItem('low', 'Low'),
+    new ThinkingOptionItem('medium', 'Medium'),
+    new ThinkingOptionItem('high', 'High'),
+    new ThinkingOptionItem('xhigh', 'Extra High'),
+    new ThinkingOptionItem('max', 'Max')
+  ];
+}
+
+function normalizeThinkingFamily(id: string): string {
+  const c = id.trim().replace(/[\s_-]+/g, '').toLowerCase();
+  if (c === 'off' || c === 'none' || c === 'disabled') {
+    return 'off';
+  }
+  if (c === 'minimal') {
+    return 'minimal';
+  }
+  if (c === 'low') {
+    return 'low';
+  }
+  if (c === 'medium' || c === 'med') {
+    return 'medium';
+  }
+  if (c === 'high') {
+    return 'high';
+  }
+  if (c === 'xhigh' || c === 'extrahigh') {
+    return 'xhigh';
+  }
+  if (c === 'max') {
+    return 'max';
+  }
+  return c;
+}
+
+export function matchThinkingOptionForModel(
+  model: ProviderModelInfo | null,
+  preferredId: string
+): string {
+  if (!model || model.thinkingOptions.length === 0) {
+    return '';
+  }
+  const trimmed = preferredId.trim();
+  if (trimmed.length === 0) {
+    return model.getDefaultThinkingId();
+  }
+  for (let i = 0; i < model.thinkingOptions.length; i++) {
+    if (model.thinkingOptions[i].id === trimmed) {
+      return model.thinkingOptions[i].id;
+    }
+  }
+  const wantFam = normalizeThinkingFamily(trimmed);
+  for (let i = 0; i < model.thinkingOptions.length; i++) {
+    if (normalizeThinkingFamily(model.thinkingOptions[i].id) === wantFam) {
+      return model.thinkingOptions[i].id;
+    }
+  }
+  // 跨模型降级匹配：xhigh <-> max，minimal <-> low
+  if (wantFam === 'xhigh' || wantFam === 'max') {
+    const alt = wantFam === 'xhigh' ? 'max' : 'xhigh';
+    for (let i = 0; i < model.thinkingOptions.length; i++) {
+      if (normalizeThinkingFamily(model.thinkingOptions[i].id) === alt) {
+        return model.thinkingOptions[i].id;
+      }
+    }
+  } else if (wantFam === 'minimal') {
+    for (let i = 0; i < model.thinkingOptions.length; i++) {
+      if (normalizeThinkingFamily(model.thinkingOptions[i].id) === 'low') {
+        return model.thinkingOptions[i].id;
+      }
+    }
+  }
+  return model.getDefaultThinkingId();
+}
+
 export class AgentOptionChoiceItem {
   value: string = '';
   label: string = '';
@@ -1734,17 +1811,10 @@ export function resolveDefaultAgentSelection(
   }
 
   const resolvedModelObj = matched.findModel(result.model);
-  const wantThinking = matchedPrefsProvider ? prefs.thinkingOptionId : '';
-  if (wantThinking.length > 0 && resolvedModelObj) {
-    for (let i = 0; i < resolvedModelObj.thinkingOptions.length; i++) {
-      if (resolvedModelObj.thinkingOptions[i].id === wantThinking) {
-        result.thinkingOptionId = wantThinking;
-        break;
-      }
-    }
-  }
-  if (result.thinkingOptionId.length === 0 && resolvedModelObj) {
-    result.thinkingOptionId = resolvedModelObj.getDefaultThinkingId();
+  if (resolvedModelObj) {
+    result.thinkingOptionId = matchThinkingOptionForModel(resolvedModelObj, prefs.thinkingOptionId);
+  } else if (prefs.thinkingOptionId.length > 0) {
+    result.thinkingOptionId = prefs.thinkingOptionId;
   }
 
   const wantMode = matchedPrefsProvider ? prefs.mode : '';

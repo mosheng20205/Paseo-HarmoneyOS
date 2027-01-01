@@ -23,6 +23,8 @@ import {
   DraftOptionEntry,
   formatRelativeTime,
   formatThinkingOptionIdLabel,
+  getStandardThinkingPresets,
+  matchThinkingOptionForModel,
   NativeHostProfile,
   NativeProfileStore,
   ProjectWorkspaceGroup,
@@ -1540,15 +1542,8 @@ struct Index {
       this.selectedThinkingOptionId = '';
       return;
     }
-    if (preferredId.length > 0) {
-      for (let i = 0; i < modelObj.thinkingOptions.length; i++) {
-        if (modelObj.thinkingOptions[i].id === preferredId) {
-          this.selectedThinkingOptionId = preferredId;
-          return;
-        }
-      }
-    }
-    this.selectedThinkingOptionId = modelObj.getDefaultThinkingId();
+    const want = preferredId.length > 0 ? preferredId : this.getDefaultAgentPrefs().thinkingOptionId;
+    this.selectedThinkingOptionId = matchThinkingOptionForModel(modelObj, want);
   }
 
   private getSelectedThinkingOptions(): Array<ThinkingOptionItem> {
@@ -1562,11 +1557,74 @@ struct Index {
 
   private getDefaultDraftThinkingOptions(): Array<ThinkingOptionItem> {
     const prov = this.getDefaultDraftProviderObj();
-    if (!prov) {
-      return [];
+    if (prov) {
+      const modelObj = prov.findModel(this.defaultDraftModel);
+      if (modelObj && modelObj.thinkingOptions.length > 0) {
+        return modelObj.thinkingOptions;
+      }
     }
-    const modelObj = prov.findModel(this.defaultDraftModel);
-    return modelObj ? modelObj.thinkingOptions : [];
+    return getStandardThinkingPresets();
+  }
+
+  private getSettingsThinkingPresets(): Array<ThinkingOptionItem> {
+    const prefs = this.getDefaultAgentPrefs();
+    if (prefs.provider.length > 0) {
+      for (let i = 0; i < this.providers.length; i++) {
+        if (this.providers[i].provider === prefs.provider) {
+          const modelObj = this.providers[i].findModel(prefs.model);
+          if (modelObj && modelObj.thinkingOptions.length > 0) {
+            return modelObj.thinkingOptions;
+          }
+          break;
+        }
+      }
+    }
+    return getStandardThinkingPresets();
+  }
+
+  private setQuickDefaultThinking(thinkingId: string): void {
+    const cur = this.getDefaultAgentPrefs();
+    const next = new DefaultAgentPrefs(
+      cur.provider,
+      cur.model,
+      cur.mode,
+      thinkingId.trim(),
+      cur.autoAccept
+    );
+    const json = NativeProfileStore.serializeDefaultAgentPrefs(next);
+    AppStorage.setOrCreate<string>(APP_STORAGE_DEFAULT_AGENT_PREFS_JSON, json);
+    this.defaultAgentPrefsJson = json;
+    this.defaultDraftThinking = next.thinkingOptionId;
+    if (this.abilityContext) {
+      NativeProfileStore.saveDefaultAgentPrefs(this.abilityContext, next);
+    }
+    this.showToast(
+      next.thinkingOptionId.length > 0
+        ? `默认思考模式已设为：${formatThinkingOptionIdLabel(next.thinkingOptionId)}`
+        : '默认思考模式已恢复为模型默认'
+    );
+  }
+
+  private setQuickDefaultAutoAccept(enabled: boolean): void {
+    const cur = this.getDefaultAgentPrefs();
+    if (cur.autoAccept === enabled) {
+      return;
+    }
+    const next = new DefaultAgentPrefs(
+      cur.provider,
+      cur.model,
+      cur.mode,
+      cur.thinkingOptionId,
+      enabled
+    );
+    const json = NativeProfileStore.serializeDefaultAgentPrefs(next);
+    AppStorage.setOrCreate<string>(APP_STORAGE_DEFAULT_AGENT_PREFS_JSON, json);
+    this.defaultAgentPrefsJson = json;
+    this.defaultDraftAutoAccept = enabled;
+    if (this.abilityContext) {
+      NativeProfileStore.saveDefaultAgentPrefs(this.abilityContext, next);
+    }
+    this.showToast(enabled ? '已开启默认自动批准权限 (Auto accept)' : '已关闭默认自动批准权限');
   }
 
   private getEffectiveHomeDraftOptions(): Array<DraftOptionEntry> {
@@ -1724,12 +1782,12 @@ struct Index {
         this.selectedProvider = prefs.provider;
         this.selectedModel = prefs.model;
         this.selectedMode = prefs.mode;
-        this.selectedThinkingOptionId = prefs.thinkingOptionId;
       }
+      this.selectedThinkingOptionId = prefs.thinkingOptionId;
       this.refreshHomeDraftControls();
       return;
     }
-    if (prefs.isSet()) {
+    if (prefs.isSet() || prefs.thinkingOptionId.length > 0) {
       const resolved: ResolvedAgentSelection =
         resolveDefaultAgentSelection(prefs, this.providers, this.selectedProvider);
       this.selectedProvider = resolved.provider;
@@ -1790,12 +1848,12 @@ struct Index {
   }
 
   private saveDefaultAgentPrefsSettings(clearAll: boolean): void {
-    const prefs = (clearAll || this.defaultDraftProvider.trim().length === 0)
-      ? new DefaultAgentPrefs('', '', '', '', clearAll ? false : this.defaultDraftAutoAccept)
+    const prefs = clearAll
+      ? new DefaultAgentPrefs()
       : new DefaultAgentPrefs(
         this.defaultDraftProvider.trim(),
-        this.defaultDraftModel.trim(),
-        this.defaultDraftMode.trim(),
+        this.defaultDraftProvider.trim().length > 0 ? this.defaultDraftModel.trim() : '',
+        this.defaultDraftProvider.trim().length > 0 ? this.defaultDraftMode.trim() : '',
         this.defaultDraftThinking.trim(),
         this.defaultDraftAutoAccept
       );
@@ -1805,16 +1863,28 @@ struct Index {
     if (this.abilityContext) {
       NativeProfileStore.saveDefaultAgentPrefs(this.abilityContext, prefs);
     }
-    this.showToast(prefs.isSet() || prefs.autoAccept ? '已保存默认配置，新建会话/标签将自动引用' : '已恢复为默认自动选择');
+    this.showToast(
+      (prefs.isSet() || prefs.thinkingOptionId.length > 0 || prefs.autoAccept)
+        ? '已保存默认配置，新建会话/标签将自动引用'
+        : '已恢复为默认自动选择'
+    );
     this.activeSheetType = 'host';
   }
 
   private getDefaultAgentPrefsSummary(): string {
     const prefs = this.getDefaultAgentPrefs();
     if (!prefs.isSet()) {
-      return prefs.autoAccept
-        ? '自动选择供应商 · 默认开启自动批准权限'
-        : '未设置 · 新建时默认跟随当前/首个可用供应商';
+      const autoParts: Array<string> = [];
+      if (prefs.thinkingOptionId.length > 0) {
+        autoParts.push(`思考:${formatThinkingOptionIdLabel(prefs.thinkingOptionId)}`);
+      }
+      if (prefs.autoAccept) {
+        autoParts.push('自动批准权限');
+      }
+      if (autoParts.length > 0) {
+        return `自动选择供应商 · ${autoParts.join(' · ')}`;
+      }
+      return '未设置 · 新建时默认跟随当前/首个可用供应商';
     }
     let providerLabel = prefs.provider;
     let modelLabel = prefs.model.length > 0 ? prefs.model : '默认模型';
@@ -3909,7 +3979,7 @@ struct Index {
         }
         .width('100%')
 
-        // 默认 Agent 新建配置（供应商 / 模型 / 权限模式，新建会话与新建标签自动引用）
+        // 默认 Agent 新建配置（供应商 / 模型 / 思考模式 / 权限模式 / 自动批准，新建会话与新建标签自动引用）
         Column({ space: 8 }) {
           Text('默认新建配置')
             .fontSize(PaseoType.CAPTION)
@@ -3955,6 +4025,130 @@ struct Index {
           .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
           .onClick(() => {
             this.openDefaultAgentPrefsEditor();
+          })
+
+          // 设置页直达：默认思考模式
+          Column({ space: 10 }) {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text('默认思考模式')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                Text('新建会话或标签时默认选用的思考强度（不支持的档位将自动匹配相近档位）')
+                  .fontSize(PaseoType.MICRO)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Text(
+                this.getDefaultAgentPrefs().thinkingOptionId.length > 0
+                  ? formatThinkingOptionIdLabel(this.getDefaultAgentPrefs().thinkingOptionId)
+                  : '模型默认'
+              )
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(
+                  this.getDefaultAgentPrefs().thinkingOptionId.length > 0
+                    ? PaseoColors.INDIGO_TEXT
+                    : PaseoColors.TEXT_MUTED
+                )
+                .backgroundColor(
+                  this.getDefaultAgentPrefs().thinkingOptionId.length > 0
+                    ? PaseoColors.INDIGO_BG
+                    : PaseoColors.BG_CARD_ELEVATED
+                )
+                .border({
+                  width: 1,
+                  color: this.getDefaultAgentPrefs().thinkingOptionId.length > 0
+                    ? PaseoColors.INDIGO_BORDER
+                    : PaseoColors.BORDER_SUBTLE
+                })
+                .borderRadius(PaseoRadius.PILL)
+                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            }
+            .width('100%')
+
+            Scroll() {
+              Row({ space: 8 }) {
+                Row() {
+                  Text('模型默认')
+                    .fontSize(12)
+                    .fontWeight(this.getDefaultAgentPrefs().thinkingOptionId.length === 0 ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.getDefaultAgentPrefs().thinkingOptionId.length === 0 ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
+                }
+                .height(32)
+                .padding({ left: 11, right: 11 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(this.getDefaultAgentPrefs().thinkingOptionId.length === 0 ? PaseoColors.INDIGO_BG : PaseoColors.BG_SURFACE)
+                .border({
+                  width: 1,
+                  color: this.getDefaultAgentPrefs().thinkingOptionId.length === 0 ? PaseoColors.INDIGO : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.setQuickDefaultThinking('');
+                })
+
+                ForEach(this.getSettingsThinkingPresets(), (opt: ThinkingOptionItem) => {
+                  Row() {
+                    Text(opt.getFriendlyLabel())
+                      .fontSize(12)
+                      .fontWeight(this.getDefaultAgentPrefs().thinkingOptionId === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                      .fontColor(this.getDefaultAgentPrefs().thinkingOptionId === opt.id ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
+                  }
+                  .height(32)
+                  .padding({ left: 11, right: 11 })
+                  .borderRadius(PaseoRadius.SM)
+                  .backgroundColor(this.getDefaultAgentPrefs().thinkingOptionId === opt.id ? PaseoColors.INDIGO_BG : PaseoColors.BG_SURFACE)
+                  .border({
+                    width: 1,
+                    color: this.getDefaultAgentPrefs().thinkingOptionId === opt.id ? PaseoColors.INDIGO : PaseoColors.BORDER_DEFAULT
+                  })
+                  .onClick(() => {
+                    this.setQuickDefaultThinking(opt.id);
+                  })
+                }, (opt: ThinkingOptionItem) => `quick_think_${opt.id}_${this.defaultAgentPrefsJson}`)
+              }
+            }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .align(Alignment.Start)
+            .width('100%')
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+
+          // 设置页直达：默认自动批准权限开关（Auto accept permission prompts）
+          Row({ space: 12 }) {
+            Column({ space: 3 }) {
+              Text('默认自动批准权限请求')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+              Text('Auto accept permission prompts（新建会话时默认开启）')
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_MUTED)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Toggle({ type: ToggleType.Switch, isOn: this.getDefaultAgentPrefs().autoAccept })
+              .selectedColor(PaseoColors.SUCCESS)
+              .onChange((isOn: boolean) => {
+                this.setQuickDefaultAutoAccept(isOn);
+              })
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(this.getDefaultAgentPrefs().autoAccept ? PaseoColors.SUCCESS_BG : PaseoColors.BG_CARD)
+          .border({
+            width: 1,
+            color: this.getDefaultAgentPrefs().autoAccept ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_SUBTLE
           })
         }
         .width('100%')
@@ -5589,8 +5783,8 @@ struct Index {
           .width('100%')
         }
 
-        // 2.5 默认思考模式
-        if (this.defaultDraftProvider.length > 0 && this.getDefaultDraftThinkingOptions().length > 0) {
+        // 2.5 默认思考模式（未固定供应商时同样支持配置全局默认思考档位）
+        if (this.getDefaultDraftThinkingOptions().length > 0) {
           Column({ space: 8 }) {
             Text('默认思考模式')
               .fontSize(PaseoType.CAPTION)

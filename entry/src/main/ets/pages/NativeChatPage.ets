@@ -18,6 +18,7 @@ import {
   DraftOptionEntry,
   formatRelativeTime,
   formatThinkingOptionIdLabel,
+  matchThinkingOptionForModel,
   NativeProfileStore,
   PendingComposerAttachment,
   PermissionActionOption,
@@ -1211,7 +1212,7 @@ export struct NativeChatPage {
     } else {
       this.pendingCreateDefaultPrefs = null;
       this.createProviderId = (this.agent && this.agent.provider.length > 0) ? this.agent.provider : 'claude';
-      this.createThinkingOptionId = '';
+      this.createThinkingOptionId = prefs.thinkingOptionId;
       if (prefs.autoAccept) {
         this.createDraftOptionEdits = [new DraftOptionEntry('auto_accept', 'boolean', true, '')];
       }
@@ -1256,15 +1257,11 @@ export struct NativeChatPage {
       this.createThinkingOptionId = '';
       return;
     }
-    if (preferredId.length > 0) {
-      for (let i = 0; i < modelObj.thinkingOptions.length; i++) {
-        if (modelObj.thinkingOptions[i].id === preferredId) {
-          this.createThinkingOptionId = preferredId;
-          return;
-        }
-      }
-    }
-    this.createThinkingOptionId = modelObj.getDefaultThinkingId();
+    const fallbackPref = this.abilityContext
+      ? NativeProfileStore.loadDefaultAgentPrefs(this.abilityContext).thinkingOptionId
+      : '';
+    const want = preferredId.length > 0 ? preferredId : fallbackPref;
+    this.createThinkingOptionId = matchThinkingOptionForModel(modelObj, want);
   }
 
   private getCreateThinkingOptions(): Array<ThinkingOptionItem> {
