@@ -8,6 +8,7 @@ import {
   AgentSummary,
   AgentUsageSnapshot,
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
+  BotDelegationTarget,
   formatRelativeTime,
   NativeProfileStore,
   PendingComposerAttachment,
@@ -98,11 +99,17 @@ export struct NativeChatPage {
   @State isLoadingCommands: boolean = false;
   @State fileSuggestions: Array<WorkspaceFileSuggestion> = [];
   @State isSearchingFiles: boolean = false;
-  @State composerPopupMode: string = ''; // '' | 'files' | 'slash_all' | 'commands' | 'skills' | 'plan' | 'metrics'
+  @State botDelegationTargets: Array<BotDelegationTarget> = [];
+  @State isSearchingBots: boolean = false;
+  @State botSearchQuery: string = '';
+  @State botSearchError: string = '';
+  @State composerPopupMode: string = ''; // '' | 'files' | 'bots' | 'slash_all' | 'commands' | 'skills' | 'plan' | 'metrics'
   @State composerQuery: string = '';
   @State activeTokenStart: number = -1;
   private fileSearchTimer: number = -1;
   private fileSearchSeq: number = 0;
+  private botSearchTimer: number = -1;
+  private botSearchSeq: number = 0;
   private shouldOpenPermissionSheet: boolean = false;
 
   // 计划清单（Plan / Todo）与 Tokens 实时速率状态
@@ -275,6 +282,10 @@ export struct NativeChatPage {
     if (this.fileSearchTimer !== -1) {
       clearTimeout(this.fileSearchTimer);
       this.fileSearchTimer = -1;
+    }
+    if (this.botSearchTimer !== -1) {
+      clearTimeout(this.botSearchTimer);
+      this.botSearchTimer = -1;
     }
     this.stopObservatoryPolling();
     if (this.listener) {
@@ -1630,10 +1641,16 @@ export struct NativeChatPage {
   private closeComposerPopup(): void {
     this.composerPopupMode = '';
     this.composerQuery = '';
+    this.botSearchQuery = '';
+    this.botSearchError = '';
     this.activeTokenStart = -1;
     if (this.fileSearchTimer !== -1) {
       clearTimeout(this.fileSearchTimer);
       this.fileSearchTimer = -1;
+    }
+    if (this.botSearchTimer !== -1) {
+      clearTimeout(this.botSearchTimer);
+      this.botSearchTimer = -1;
     }
   }
 
@@ -1880,6 +1897,107 @@ export struct NativeChatPage {
     this.pendingAttachments = next;
   }
 
+  private openBotDelegationPicker(): void {
+    this.showAttachMenu = false;
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    if (this.currentAgentId.length === 0) {
+      this.showToast('请先打开已有会话再委派');
+      return;
+    }
+    this.composerPopupMode = 'bots';
+    this.composerQuery = '';
+    this.activeTokenStart = -1;
+    this.botSearchQuery = '';
+    this.botSearchError = '';
+    this.loadBotDelegationTargets('');
+  }
+
+  private onBotSearchQueryChanged(query: string): void {
+    this.botSearchQuery = query;
+    if (this.botSearchTimer !== -1) {
+      clearTimeout(this.botSearchTimer);
+      this.botSearchTimer = -1;
+    }
+    this.botSearchTimer = setTimeout(() => {
+      this.botSearchTimer = -1;
+      if (this.composerPopupMode === 'bots') {
+        this.loadBotDelegationTargets(this.botSearchQuery);
+      }
+    }, 180);
+  }
+
+  private loadBotDelegationTargets(query: string): void {
+    const seq = ++this.botSearchSeq;
+    this.isSearchingBots = true;
+    this.botSearchError = '';
+    this.client.searchBotDelegationTargets(query.trim())
+      .then((items: Array<BotDelegationTarget>) => {
+        if (seq !== this.botSearchSeq) {
+          return;
+        }
+        this.botDelegationTargets = items;
+        this.isSearchingBots = false;
+      })
+      .catch((err: Error) => {
+        if (seq !== this.botSearchSeq) {
+          return;
+        }
+        this.botDelegationTargets = [];
+        this.isSearchingBots = false;
+        const msg = err.message;
+        if (
+          msg.indexOf('not installed') >= 0 ||
+          msg.indexOf('not found') >= 0 ||
+          msg.indexOf('UNKNOWN_PLUGIN') >= 0 ||
+          msg.indexOf('disabled') >= 0
+        ) {
+          this.botSearchError = '当前主机未启用 Paseo Bots 插件';
+        } else {
+          this.botSearchError = msg.length > 0 ? msg : '获取 Bot 列表失败';
+        }
+      });
+  }
+
+  private getSelectedBotDelegationId(): string {
+    for (let i = 0; i < this.pendingAttachments.length; i++) {
+      if (this.pendingAttachments[i].isBotDelegation()) {
+        return this.pendingAttachments[i].botId;
+      }
+    }
+    return '';
+  }
+
+  private selectBotDelegationTarget(target: BotDelegationTarget): void {
+    if (this.currentAgentId.length === 0) {
+      this.showToast('请先打开已有会话再委派');
+      return;
+    }
+    const ownerBotId = this.agent ? this.agent.getOwnerBotId() : '';
+    if (ownerBotId.length > 0 && ownerBotId === target.id) {
+      this.showToast('请选择其他 Bot');
+      return;
+    }
+    const wasSelected = this.getSelectedBotDelegationId() === target.id;
+    const next: Array<PendingComposerAttachment> = [];
+    for (let i = 0; i < this.pendingAttachments.length; i++) {
+      if (!this.pendingAttachments[i].isBotDelegation()) {
+        next.push(this.pendingAttachments[i]);
+      }
+    }
+    if (!wasSelected) {
+      next.push(PendingComposerAttachment.createBotDelegation(target));
+      this.client.setBotDelegationSelection(this.currentAgentId, target.id, target.botName)
+        .catch(() => {
+          // 发送消息时会再次重试写入委派元数据
+        });
+    }
+    this.pendingAttachments = next;
+    this.closeComposerPopup();
+  }
+
   private removeAttachment(id: string): void {
     const next: Array<PendingComposerAttachment> = [];
     for (let i = 0; i < this.pendingAttachments.length; i++) {
@@ -1894,6 +2012,17 @@ export struct NativeChatPage {
     const trimmed = this.inputText.trim();
     const hasFiles = this.pendingAttachments.length > 0;
     if ((trimmed.length === 0 && !hasFiles) || this.isSending) {
+      return;
+    }
+    let hasOnlyBotDelegation = hasFiles;
+    for (let i = 0; i < this.pendingAttachments.length; i++) {
+      if (!this.pendingAttachments[i].isBotDelegation()) {
+        hasOnlyBotDelegation = false;
+        break;
+      }
+    }
+    if (trimmed.length === 0 && hasOnlyBotDelegation) {
+      this.showToast('请输入要委派给 Bot 的任务内容');
       return;
     }
     this.isSending = true;
@@ -1915,10 +2044,15 @@ export struct NativeChatPage {
     this.closeComposerPopup();
 
     const optimisticImages: Array<TimelineImageItem> = [];
+    const delegatedBotLabels: Array<string> = [];
     let normalFileCount = 0;
     for (let i = 0; i < filesToSend.length; i++) {
       const f = filesToSend[i];
       if (f.isForkContext()) {
+        continue;
+      }
+      if (f.isBotDelegation()) {
+        delegatedBotLabels.push(f.fileName);
         continue;
       }
       normalFileCount += 1;
@@ -1934,6 +2068,9 @@ export struct NativeChatPage {
       }
     }
     const subParts: Array<string> = [];
+    if (delegatedBotLabels.length > 0) {
+      subParts.push(`委派给 ${delegatedBotLabels.join('、')}`);
+    }
     if (hasForkCtx) {
       subParts.push('附带分叉上下文');
     }
@@ -4329,6 +4466,63 @@ export struct NativeChatPage {
       .borderRadius(PaseoRadius.MD)
       .backgroundColor(PaseoColors.BG_CARD)
       .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+    } else if (item.kind === 'bot_delegation') {
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.person_crop_circle_fill'))
+              .fontSize(15)
+              .fontColor([PaseoColors.INDIGO_TEXT])
+          }
+          .width(26)
+          .height(26)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(8)
+          .backgroundColor(PaseoColors.INDIGO_BG)
+
+          Column({ space: 2 }) {
+            if (item.title.length > 0) {
+              Text(item.title)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.INDIGO_TEXT)
+            }
+            Text(item.text)
+              .fontSize(13)
+              .lineHeight(20)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          if (item.actionAgentId.length > 0) {
+            Row({ space: 4 }) {
+              Text(item.subtitle.length > 0 ? item.subtitle : '查看运行')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(12)
+                .fontColor(['#FFFFFF'])
+            }
+            .height(30)
+            .padding({ left: 10, right: 8 })
+            .borderRadius(PaseoRadius.SM)
+            .backgroundColor(PaseoColors.INDIGO_BORDER)
+            .onClick(() => {
+              this.switchToAgentId(item.actionAgentId);
+            })
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .padding(12)
+      .borderRadius(PaseoRadius.MD)
+      .backgroundColor(PaseoColors.BG_CARD)
+      .border({ width: 1, color: PaseoColors.INDIGO_BORDER })
     } else if (item.kind === 'error') {
       Column({ space: 4 }) {
         Text('执行错误')
@@ -4612,6 +4806,160 @@ export struct NativeChatPage {
         }
         .width('100%')
         .padding({ left: 12, right: 12, top: 4, bottom: 12 })
+      } else if (this.composerPopupMode === 'bots') {
+        // 添加 Bot 委派目标浮层（对齐 PC Paseo addAttachmentSource: bot-delegation）
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.person_crop_circle_fill'))
+            .fontSize(15)
+            .fontColor([PaseoColors.INDIGO_TEXT])
+          Text('添加 Bot')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .layoutWeight(1)
+
+          if (this.isSearchingBots) {
+            LoadingProgress()
+              .width(16)
+              .height(16)
+              .color(PaseoColors.INDIGO)
+          }
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(12)
+              .fontColor([PaseoColors.TEXT_MUTED])
+          }
+          .width(26)
+          .height(26)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(6)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeComposerPopup();
+          })
+        }
+        .width('100%')
+        .padding({ left: 10, right: 8, top: 8, bottom: 2 })
+
+        Row() {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.magnifyingglass'))
+              .fontSize(14)
+              .fontColor([PaseoColors.TEXT_SUBTLE])
+            TextInput({ placeholder: '搜索 Bot', text: this.botSearchQuery })
+              .layoutWeight(1)
+              .height(34)
+              .fontSize(13)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(Color.Transparent)
+              .padding({ left: 0, right: 0 })
+              .onChange((val: string) => {
+                this.onBotSearchQueryChanged(val);
+              })
+            if (this.botSearchQuery.length > 0) {
+              Row() {
+                SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                  .fontSize(14)
+                  .fontColor([PaseoColors.TEXT_SUBTLE])
+              }
+              .width(24)
+              .height(24)
+              .justifyContent(FlexAlign.Center)
+              .onClick(() => {
+                this.onBotSearchQueryChanged('');
+              })
+            }
+          }
+          .width('100%')
+          .height(36)
+          .padding({ left: 10, right: 8 })
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_INPUT)
+          .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+        }
+        .width('100%')
+        .padding({ left: 8, right: 8, bottom: 2 })
+
+        if (this.botSearchError.length > 0) {
+          Text(this.botSearchError)
+            .fontSize(12)
+            .fontColor(PaseoColors.DANGER_TEXT)
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 8, bottom: 12 })
+        } else if (!this.isSearchingBots && this.botDelegationTargets.length === 0) {
+          Text(this.botSearchQuery.trim().length > 0 ? '未找到匹配的 Bot' : '当前主机暂无可委派的 Bot')
+            .fontSize(12)
+            .fontColor(PaseoColors.TEXT_SUBTLE)
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 8, bottom: 12 })
+        } else {
+          List({ space: 4 }) {
+            ForEach(this.botDelegationTargets, (target: BotDelegationTarget) => {
+              ListItem() {
+                Row({ space: 10 }) {
+                  Row() {
+                    Text(target.getBadgeLetter())
+                      .fontSize(13)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#0F172A')
+                  }
+                  .width(30)
+                  .height(30)
+                  .justifyContent(FlexAlign.Center)
+                  .borderRadius(9)
+                  .backgroundColor(target.color)
+
+                  Column({ space: 2 }) {
+                    Text(target.title)
+                      .fontSize(13)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(PaseoColors.TEXT_PRIMARY)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (target.subtitle.length > 0) {
+                      Text(target.subtitle)
+                        .fontSize(11)
+                        .fontColor(PaseoColors.TEXT_MUTED)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  if (this.getSelectedBotDelegationId() === target.id) {
+                    SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                      .fontSize(16)
+                      .fontColor([PaseoColors.INDIGO])
+                  }
+                }
+                .width('100%')
+                .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(
+                  this.getSelectedBotDelegationId() === target.id
+                    ? PaseoColors.INDIGO_BG
+                    : PaseoColors.BG_CARD_SUBTLE
+                )
+                .border({
+                  width: 1,
+                  color: this.getSelectedBotDelegationId() === target.id
+                    ? PaseoColors.INDIGO_BORDER
+                    : Color.Transparent
+                })
+                .onClick(() => {
+                  this.selectBotDelegationTarget(target);
+                })
+              }
+            }, (target: BotDelegationTarget) => `bdel_opt_${target.id}_${target.title}_${this.getSelectedBotDelegationId() === target.id}`)
+          }
+          .constraintSize({ maxHeight: 204 })
+          .width('100%')
+          .padding({ left: 8, right: 8, bottom: 8 })
+          .edgeEffect(EdgeEffect.Spring)
+        }
       } else if (this.composerPopupMode === 'files') {
         Row({ space: 8 }) {
           SymbolGlyph($r('sys.symbol.folder_fill'))
@@ -5567,6 +5915,34 @@ export struct NativeChatPage {
                 .onClick(() => {
                   this.pickDocuments();
                 })
+
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.person_crop_circle_fill'))
+                    .fontSize(16)
+                    .fontColor([PaseoColors.INDIGO_TEXT])
+                  Text('添加 Bot')
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(PaseoColors.TEXT_PRIMARY)
+                }
+                .layoutWeight(1)
+                .height(42)
+                .justifyContent(FlexAlign.Center)
+                .borderRadius(PaseoRadius.LG)
+                .backgroundColor(
+                  this.getSelectedBotDelegationId().length > 0
+                    ? PaseoColors.INDIGO_BG
+                    : PaseoColors.BG_COMPOSER
+                )
+                .border({
+                  width: 1,
+                  color: this.getSelectedBotDelegationId().length > 0
+                    ? PaseoColors.INDIGO_BORDER
+                    : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.openBotDelegationPicker();
+                })
               }
               .width('100%')
             }
@@ -5701,7 +6077,19 @@ export struct NativeChatPage {
                   Row({ space: 8 }) {
                     ForEach(this.pendingAttachments, (att: PendingComposerAttachment) => {
                       Row({ space: 8 }) {
-                        if (att.isForkContext()) {
+                        if (att.isBotDelegation()) {
+                          Row() {
+                            Text(att.botName.length > 0 ? att.botName.substring(0, 1).toUpperCase() : 'B')
+                              .fontSize(14)
+                              .fontWeight(FontWeight.Bold)
+                              .fontColor('#0F172A')
+                          }
+                          .width(32)
+                          .height(32)
+                          .justifyContent(FlexAlign.Center)
+                          .borderRadius(9)
+                          .backgroundColor(att.botColor)
+                        } else if (att.isForkContext()) {
                           Row() {
                             SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
                               .fontSize(16)
@@ -5736,13 +6124,21 @@ export struct NativeChatPage {
                         Column({ space: 1 }) {
                           Text(att.fileName)
                             .fontSize(12)
+                            .fontWeight(att.isBotDelegation() ? FontWeight.Medium : FontWeight.Normal)
                             .fontColor(PaseoColors.TEXT_PRIMARY)
                             .maxLines(1)
-                            .constraintSize({ maxWidth: att.isForkContext() ? 148 : 112 })
+                            .constraintSize({ maxWidth: (att.isForkContext() || att.isBotDelegation()) ? 148 : 112 })
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                           Text(att.getSizeLabel())
                             .fontSize(10)
-                            .fontColor(att.isForkContext() ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_MUTED)
+                            .maxLines(1)
+                            .constraintSize({ maxWidth: 148 })
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .fontColor(
+                              att.isBotDelegation()
+                                ? PaseoColors.INDIGO_TEXT
+                                : (att.isForkContext() ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_MUTED)
+                            )
                         }
                         .alignItems(HorizontalAlign.Start)
 
@@ -5762,10 +6158,16 @@ export struct NativeChatPage {
                       }
                       .padding({ left: 6, right: 6, top: 5, bottom: 5 })
                       .borderRadius(PaseoRadius.MD)
-                      .backgroundColor(att.isForkContext() ? PaseoColors.TEAL_BG : PaseoColors.BG_SURFACE)
+                      .backgroundColor(
+                        att.isBotDelegation()
+                          ? PaseoColors.INDIGO_BG
+                          : (att.isForkContext() ? PaseoColors.TEAL_BG : PaseoColors.BG_SURFACE)
+                      )
                       .border({
                         width: 1,
-                        color: att.isForkContext() ? PaseoColors.TEAL_BORDER : PaseoColors.BORDER_SUBTLE
+                        color: att.isBotDelegation()
+                          ? PaseoColors.INDIGO_BORDER
+                          : (att.isForkContext() ? PaseoColors.TEAL_BORDER : PaseoColors.BORDER_SUBTLE)
                       })
                     }, (att: PendingComposerAttachment) => att.id)
                   }

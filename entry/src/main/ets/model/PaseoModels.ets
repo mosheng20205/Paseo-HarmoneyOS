@@ -21,6 +21,15 @@ const KEY_ALWAYS_EXPAND_REASONING = 'always_expand_reasoning';
 
 export const APP_STORAGE_ALWAYS_EXPAND_REASONING = 'paseo_always_expand_reasoning';
 
+export const PERSONAL_ASSISTANTS_PLUGIN_ID = 'personal-assistants';
+export const BOT_METADATA_KEY = 'personal-assistants.bot-id';
+export const DELEGATION_BOT_KEY = 'personal-assistants.delegated-bot-id';
+export const DELEGATION_SELECTION_KEY = 'personal-assistants.delegation-selection';
+export const TEAM_METADATA_KEY = 'personal-assistants.team';
+export const BOT_DELEGATION_ATTACHMENT_TYPE = 'bot-delegation';
+export const BOT_DELEGATION_LABEL_PREFIX = 'Paseo Bots delegation target:';
+export const DEFAULT_BOT_COLOR = '#83CBAC';
+
 export type TransportChannel = 'auto' | 'direct' | 'relay';
 export type SessionIsolationMode = 'directory' | 'worktree' | 'managed_directory';
 export type SessionStateBucket = 'needs_input' | 'failed' | 'running' | 'waiting' | 'attention' | 'done';
@@ -303,6 +312,164 @@ export class UploadedFileRecord {
   }
 }
 
+export class BotDelegationTarget {
+  id: string = '';
+  identifier: string = '';
+  title: string = '';
+  botName: string = '';
+  subtitle: string = '';
+  url: string = '';
+  text: string = '';
+  resourceType: string = BOT_DELEGATION_ATTACHMENT_TYPE;
+  color: string = DEFAULT_BOT_COLOR;
+
+  constructor(
+    id: string,
+    title: string,
+    subtitle: string,
+    url: string,
+    text: string,
+    identifier: string = '',
+    resourceType: string = BOT_DELEGATION_ATTACHMENT_TYPE,
+    color: string = DEFAULT_BOT_COLOR
+  ) {
+    this.id = id;
+    this.identifier = identifier;
+    this.title = title;
+    this.botName = title.startsWith('@') ? title.substring(1).trim() : title.trim();
+    this.subtitle = subtitle;
+    this.url = url;
+    this.text = text;
+    this.resourceType = resourceType.length > 0 ? resourceType : BOT_DELEGATION_ATTACHMENT_TYPE;
+    this.color = /^#[0-9A-Fa-f]{6}$/.test(color) ? color : DEFAULT_BOT_COLOR;
+  }
+
+  public getBadgeLetter(): string {
+    const src = this.botName.length > 0 ? this.botName : this.title;
+    return src.length > 0 ? src.substring(0, 1).toUpperCase() : 'B';
+  }
+}
+
+export class BotSummary {
+  id: string = '';
+  name: string = '';
+  role: string = '';
+  delegationNote: string = '';
+  color: string = DEFAULT_BOT_COLOR;
+  portrait: string = 'bean';
+  primary: boolean = false;
+  agentId: string = '';
+  hostId: string = '';
+  hostLabel: string = '';
+  running: boolean = false;
+  waiting: boolean = false;
+  offline: boolean = false;
+  unreadId: string = '';
+  unreadFailed: boolean = false;
+  unreadPermission: boolean = false;
+  unreadAgentId: string = '';
+  archivedAt: string = '';
+  isTeam: boolean = false;
+  memberIds: Array<string> = [];
+  memberNames: Array<string> = [];
+
+  public isArchived(): boolean {
+    return this.archivedAt.trim().length > 0;
+  }
+
+  public hasUnread(): boolean {
+    return this.unreadId.trim().length > 0;
+  }
+
+  public getBadgeLetter(): string {
+    const trimmed = this.name.trim();
+    if (trimmed.length === 0) {
+      return this.isTeam ? 'T' : 'B';
+    }
+    return trimmed.substring(0, 1).toUpperCase();
+  }
+
+  public getAccentColor(): string {
+    return /^#[0-9A-Fa-f]{6}$/.test(this.color) ? this.color : DEFAULT_BOT_COLOR;
+  }
+
+  public getRolePreview(): string {
+    if (this.isTeam) {
+      if (this.memberNames.length > 0) {
+        return `团队 · ${this.memberNames.join('、')}`;
+      }
+      return this.memberIds.length > 0 ? `团队 · ${this.memberIds.length} 位成员` : 'Bot 团队';
+    }
+    if (this.delegationNote.trim().length > 0) {
+      return this.delegationNote.trim();
+    }
+    const cleanRole = this.role.replace(/\s+/g, ' ').trim();
+    if (cleanRole.length > 0) {
+      return cleanRole;
+    }
+    return this.primary ? '主个人助手' : '个人助手 Bot';
+  }
+
+  public deriveStateBucket(linkedAgent: AgentSummary | null): SessionStateBucket {
+    const agentNeedsPermission = linkedAgent !== null &&
+      (linkedAgent.pendingPermissions.length > 0 || linkedAgent.attentionReason === 'permission');
+    if (!this.offline && (this.waiting || this.unreadPermission || agentNeedsPermission)) {
+      return 'needs_input';
+    }
+    const agentFailed = linkedAgent !== null &&
+      !linkedAgent.background &&
+      linkedAgent.requiresAttention &&
+      linkedAgent.attentionReason === 'error';
+    if (this.unreadFailed || agentFailed) {
+      return 'failed';
+    }
+    const agentRunning = linkedAgent !== null &&
+      (linkedAgent.status === 'running' || linkedAgent.status === 'initializing' || linkedAgent.waitingOn > 0);
+    if (!this.offline && (this.running || agentRunning)) {
+      return 'running';
+    }
+    const agentAttention = linkedAgent !== null &&
+      !linkedAgent.background &&
+      linkedAgent.requiresAttention &&
+      linkedAgent.status !== 'closed';
+    if (this.hasUnread() || agentAttention) {
+      return 'attention';
+    }
+    return 'done';
+  }
+
+  public getRenderKey(linkedAgent: AgentSummary | null): string {
+    const bucket = this.deriveStateBucket(linkedAgent);
+    return `${this.isTeam ? 'team' : 'bot'}_${this.hostId}_${this.id}_${this.name}_${this.color}_${this.agentId}_${bucket}_${this.offline}_${this.unreadId}_${this.memberIds.length}`;
+  }
+
+  public clone(): BotSummary {
+    const c = new BotSummary();
+    c.id = this.id;
+    c.name = this.name;
+    c.role = this.role;
+    c.delegationNote = this.delegationNote;
+    c.color = this.color;
+    c.portrait = this.portrait;
+    c.primary = this.primary;
+    c.agentId = this.agentId;
+    c.hostId = this.hostId;
+    c.hostLabel = this.hostLabel;
+    c.running = this.running;
+    c.waiting = this.waiting;
+    c.offline = this.offline;
+    c.unreadId = this.unreadId;
+    c.unreadFailed = this.unreadFailed;
+    c.unreadPermission = this.unreadPermission;
+    c.unreadAgentId = this.unreadAgentId;
+    c.archivedAt = this.archivedAt;
+    c.isTeam = this.isTeam;
+    c.memberIds = this.memberIds.slice();
+    c.memberNames = this.memberNames.slice();
+    return c;
+  }
+}
+
 export class PendingComposerAttachment {
   id: string = '';
   uri: string = '';
@@ -312,10 +479,16 @@ export class PendingComposerAttachment {
   isImage: boolean = false;
   bytes: Uint8Array = new Uint8Array(0);
   base64Data: string = '';
-  kind: string = 'file'; // 'file' | 'chat_history'
+  kind: string = 'file'; // 'file' | 'chat_history' | 'bot_delegation'
   contextTitle: string = '';
   contextText: string = '';
   contextItemCount: number = 0;
+  botId: string = '';
+  botName: string = '';
+  botSubtitle: string = '';
+  externalUrl: string = '';
+  resourceType: string = '';
+  botColor: string = DEFAULT_BOT_COLOR;
 
   constructor(
     id: string,
@@ -329,7 +502,13 @@ export class PendingComposerAttachment {
     kind: string = 'file',
     contextTitle: string = '',
     contextText: string = '',
-    contextItemCount: number = 0
+    contextItemCount: number = 0,
+    botId: string = '',
+    botName: string = '',
+    botSubtitle: string = '',
+    externalUrl: string = '',
+    resourceType: string = '',
+    botColor: string = DEFAULT_BOT_COLOR
   ) {
     this.id = id;
     this.uri = uri;
@@ -343,6 +522,12 @@ export class PendingComposerAttachment {
     this.contextTitle = contextTitle;
     this.contextText = contextText;
     this.contextItemCount = contextItemCount;
+    this.botId = botId;
+    this.botName = botName;
+    this.botSubtitle = botSubtitle;
+    this.externalUrl = externalUrl;
+    this.resourceType = resourceType;
+    this.botColor = botColor;
   }
 
   public static createForkContext(
@@ -368,11 +553,46 @@ export class PendingComposerAttachment {
     );
   }
 
+  public static createBotDelegation(target: BotDelegationTarget): PendingComposerAttachment {
+    const displayTitle = target.title.trim().length > 0 ? target.title.trim() : `@${target.botName}`;
+    const text = target.text.trim().length > 0
+      ? target.text.trim()
+      : `${BOT_DELEGATION_LABEL_PREFIX} @${target.botName}.bot`;
+    const url = target.url.trim().length > 0 ? target.url.trim() : `paseo-bot:${target.id}`;
+    return new PendingComposerAttachment(
+      `bot_del_${target.id}`,
+      '',
+      displayTitle,
+      'text/plain',
+      text.length,
+      false,
+      new Uint8Array(0),
+      '',
+      'bot_delegation',
+      displayTitle,
+      text,
+      0,
+      target.id,
+      target.botName,
+      target.subtitle,
+      url,
+      target.resourceType.length > 0 ? target.resourceType : BOT_DELEGATION_ATTACHMENT_TYPE,
+      target.color
+    );
+  }
+
   public isForkContext(): boolean {
     return this.kind === 'chat_history';
   }
 
+  public isBotDelegation(): boolean {
+    return this.kind === 'bot_delegation';
+  }
+
   public getSizeLabel(): string {
+    if (this.kind === 'bot_delegation') {
+      return this.botSubtitle.trim().length > 0 ? this.botSubtitle.trim() : 'Bot 委派目标';
+    }
     if (this.kind === 'chat_history') {
       return this.contextItemCount > 0 ? `${this.contextItemCount} 条上下文` : '分叉上下文';
     }
@@ -491,6 +711,13 @@ export class AgentSummary {
   waitingOn: number = 0;
   lastUsage: AgentUsageSnapshot | null = null;
   sessionMetrics: Array<AgentMetricItem> = [];
+  botId: string = '';
+  delegatedBotId: string = '';
+  teamId: string = '';
+
+  public getOwnerBotId(): string {
+    return this.delegatedBotId.length > 0 ? this.delegatedBotId : this.botId;
+  }
 
   /**
    * 推导单个 Agent 的 6 态状态桶（与 Paseo 电脑端 deriveAgentStateBucket 完全对齐）
@@ -583,6 +810,9 @@ export class AgentSummary {
     copy.waitingOn = this.waitingOn;
     copy.lastUsage = this.lastUsage;
     copy.sessionMetrics = this.sessionMetrics.slice();
+    copy.botId = this.botId;
+    copy.delegatedBotId = this.delegatedBotId;
+    copy.teamId = this.teamId;
     return copy;
   }
 }
@@ -768,6 +998,7 @@ export type TimelineKind =
   | 'reasoning'
   | 'tool'
   | 'todo'
+  | 'bot_delegation'
   | 'error'
   | 'notification'
   | 'system';
@@ -814,6 +1045,7 @@ export class TimelineMessageItem {
   todoItems: Array<PlanStepItem> = [];
   messageId: string = '';
   epoch: string = '';
+  actionAgentId: string = '';
 
   constructor(
     key: string,
@@ -830,7 +1062,8 @@ export class TimelineMessageItem {
     images: Array<TimelineImageItem> = [],
     todoItems: Array<PlanStepItem> = [],
     messageId: string = '',
-    epoch: string = ''
+    epoch: string = '',
+    actionAgentId: string = ''
   ) {
     this.key = key;
     this.seqStart = seqStart;
@@ -847,6 +1080,7 @@ export class TimelineMessageItem {
     this.todoItems = todoItems;
     this.messageId = messageId;
     this.epoch = epoch;
+    this.actionAgentId = actionAgentId;
   }
 }
 

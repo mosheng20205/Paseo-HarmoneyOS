@@ -7,6 +7,7 @@ import {
   AgentModeItem,
   AgentSummary,
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
+  BotSummary,
   formatRelativeTime,
   formatShortDate,
   NativeHostProfile,
@@ -40,7 +41,7 @@ const DOMAIN = 0x0000;
 const TAG = 'PaseoNativeHome';
 const CHANNEL_LATENCY_REFRESH_MS = 10000;
 
-type HomeTab = 'workspaces' | 'pinned' | 'attention' | 'running' | 'recent';
+type HomeTab = 'workspaces' | 'pinned' | 'attention' | 'running' | 'recent' | 'bots';
 
 @Entry
 @Component
@@ -82,6 +83,10 @@ struct Index {
   @State expandedProjectIds: Array<string> = [];
   @State providers: Array<ProviderSnapshotItem> = [];
   @State pinnedAgentIds: Array<string> = [];
+  @State bots: Array<BotSummary> = [];
+  @State botsPluginAvailable: boolean = true;
+  @State isLoadingBots: boolean = false;
+  @State openingBotId: string = '';
 
   @State activeTab: HomeTab = 'workspaces';
   @State searchQuery: string = '';
@@ -132,6 +137,8 @@ struct Index {
     this.profiles = NativeProfileStore.loadProfiles(ctx);
     this.activeProfileId = NativeProfileStore.loadActiveProfileId(ctx);
     this.pinnedAgentIds = NativeProfileStore.loadPinnedAgentIds(ctx);
+    this.bots = this.client.getCachedBots();
+    this.botsPluginAvailable = this.client.isBotsPluginAvailable();
     NativeProfileStore.loadAlwaysExpandReasoning(ctx);
 
     const active = this.getActiveProfile();
@@ -182,6 +189,11 @@ struct Index {
       onProvidersChanged: (list: Array<ProviderSnapshotItem>) => {
         this.providers = list;
         this.syncDefaultProviderSelection();
+      },
+      onBotsChanged: (list: Array<BotSummary>, pluginAvailable: boolean) => {
+        this.bots = list;
+        this.botsPluginAvailable = pluginAvailable;
+        this.isLoadingBots = false;
       }
     };
     this.client.addListener(this.listener);
@@ -445,6 +457,9 @@ struct Index {
     this.agents = [];
     this.workspaces = [];
     this.projectGroups = [];
+    this.bots = [];
+    this.botsPluginAvailable = true;
+    this.openingBotId = '';
     this.hasAutoExpandedFirst = false;
     this.expandedProjectIds = [];
     this.client.connect(profile);
@@ -1196,6 +1211,241 @@ struct Index {
   private matchesWorkspaceQuery(ws: WorkspaceSummary, q: string): boolean {
     const hay = `${ws.getDisplayName()} ${ws.projectDisplayName} ${ws.branch} ${ws.workspaceDirectory} ${ws.primaryAgentTitle}`.toLowerCase();
     return hay.indexOf(q) >= 0;
+  }
+
+  private getLinkedAgentForBot(bot: BotSummary): AgentSummary | null {
+    const targetId = bot.unreadAgentId.length > 0 ? bot.unreadAgentId : bot.agentId;
+    if (targetId.length === 0) {
+      return null;
+    }
+    for (let i = 0; i < this.agents.length; i++) {
+      if (this.agents[i].id === targetId) {
+        return this.agents[i];
+      }
+    }
+    return this.client.getCachedAgentById(targetId);
+  }
+
+  private getFilteredBots(): Array<BotSummary> {
+    const q = this.searchQuery.trim().toLowerCase();
+    if (q.length === 0) {
+      return this.bots;
+    }
+    const out: Array<BotSummary> = [];
+    for (let i = 0; i < this.bots.length; i++) {
+      const bot = this.bots[i];
+      const hay = `${bot.name} ${bot.role} ${bot.delegationNote} ${bot.memberNames.join(' ')} ${bot.isTeam ? 'team 团队' : 'bot 机器人'}`.toLowerCase();
+      if (hay.indexOf(q) >= 0) {
+        out.push(bot);
+      }
+    }
+    return out;
+  }
+
+  private getBotAttentionCount(): number {
+    let count = 0;
+    for (let i = 0; i < this.bots.length; i++) {
+      const bucket = this.bots[i].deriveStateBucket(this.getLinkedAgentForBot(this.bots[i]));
+      if (bucket === 'needs_input' || bucket === 'failed' || bucket === 'attention') {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private refreshBotsNow(): void {
+    if (this.connStatus !== 'connected') {
+      return;
+    }
+    this.isLoadingBots = true;
+    this.client.fetchBots()
+      .then(() => {
+        this.isLoadingBots = false;
+      })
+      .catch(() => {
+        this.isLoadingBots = false;
+      });
+  }
+
+  private openBotItem(bot: BotSummary): void {
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    if (bot.offline) {
+      this.showToast('该 Bot 所在主机当前离线');
+      return;
+    }
+    if (this.openingBotId.length > 0) {
+      return;
+    }
+    this.openingBotId = bot.id;
+    const linked = this.getLinkedAgentForBot(bot);
+    const focusPermission = bot.waiting || bot.unreadPermission ||
+      (linked !== null && (linked.pendingPermissions.length > 0 || linked.attentionReason === 'permission'));
+    this.client.openBotChat(bot)
+      .then((agentId: string) => {
+        this.openingBotId = '';
+        this.openChatById(agentId, bot.name, focusPermission);
+      })
+      .catch((err: Error) => {
+        this.openingBotId = '';
+        this.showToast(`打开 Bot 失败：${err.message}`);
+      });
+  }
+
+  @Builder
+  private botCard(bot: BotSummary) {
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          Row() {
+            if (bot.isTeam) {
+              SymbolGlyph($r('sys.symbol.person_2_fill'))
+                .fontSize(17)
+                .fontColor(['#FFFFFF'])
+            } else {
+              Text(bot.getBadgeLetter())
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#0F172A')
+            }
+          }
+          .width(38)
+          .height(38)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(12)
+          .backgroundColor(bot.isTeam ? PaseoColors.INDIGO_BORDER : bot.getAccentColor())
+
+          if (bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) !== 'done') {
+            Row() {
+              SessionStatusIndicator({
+                bucket: bot.deriveStateBucket(this.getLinkedAgentForBot(bot)),
+                indicatorSize: 12
+              })
+            }
+            .padding(2)
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .translate({ x: 3, y: 3 })
+          }
+        }
+        .width(38)
+        .height(38)
+
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            Text(bot.name)
+              .fontSize(PaseoType.BODY)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            if (bot.isTeam) {
+              Text('TEAM')
+                .fontSize(9)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(PaseoColors.INDIGO_TEXT)
+                .backgroundColor(PaseoColors.INDIGO_BG)
+                .border({ width: 1, color: PaseoColors.INDIGO_BORDER })
+                .borderRadius(5)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+            } else if (bot.primary) {
+              Text('主助手')
+                .fontSize(9)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEAL_TEXT)
+                .backgroundColor(PaseoColors.TEAL_BG)
+                .border({ width: 1, color: PaseoColors.TEAL_BORDER })
+                .borderRadius(5)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+            }
+          }
+          .width('100%')
+
+          Text(bot.getRolePreview())
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        if (this.openingBotId === bot.id) {
+          LoadingProgress()
+            .width(18)
+            .height(18)
+            .color(PaseoColors.ACCENT)
+        } else if (bot.offline) {
+          Text('离线')
+            .fontSize(PaseoType.MICRO)
+            .fontColor(PaseoColors.TEXT_SUBTLE)
+            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        } else if (bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'needs_input') {
+          Text('待处理')
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+            .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        } else if (bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'failed') {
+          Text('出错')
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.DANGER_TEXT)
+            .backgroundColor(PaseoColors.DANGER_BG)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        } else if (bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'running') {
+          Text('运行中')
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.ACCENT_TEXT)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        } else if (bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'attention') {
+          Text('新消息')
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.SUCCESS_TEXT)
+            .backgroundColor(PaseoColors.SUCCESS_BG)
+            .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+        } else {
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(14)
+            .fontColor([PaseoColors.TEXT_SUBTLE])
+        }
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PaseoRadius.LG)
+    .opacity(bot.offline ? 0.55 : 1)
+    .backgroundColor(
+      bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'needs_input'
+        ? PaseoColors.WARNING_BG
+        : PaseoColors.BG_CARD
+    )
+    .border({
+      width: 1,
+      color: bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'needs_input'
+        ? PaseoColors.WARNING_BORDER
+        : (bot.hasUnread() ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_SUBTLE)
+    })
+    .onClick(() => {
+      this.openBotItem(bot);
+    })
   }
 
   private getGridColumns(): number {
@@ -3488,6 +3738,41 @@ struct Index {
             .onClick(() => {
               this.activeTab = 'recent';
             })
+
+            Row({ space: 5 }) {
+              Text('Bot')
+                .fontSize(13)
+                .fontWeight(this.activeTab === 'bots' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeTab === 'bots' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              if (this.bots.length > 0) {
+                Text(`${this.bots.length}`)
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(
+                    this.getBotAttentionCount() > 0 && this.activeTab !== 'bots'
+                      ? PaseoColors.WARNING_CHIP_TEXT
+                      : (this.activeTab === 'bots' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                  )
+                  .backgroundColor(
+                    this.getBotAttentionCount() > 0 && this.activeTab !== 'bots'
+                      ? PaseoColors.WARNING_CHIP_BG
+                      : (this.activeTab === 'bots' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
+                  )
+                  .borderRadius(8)
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              }
+            }
+            .height(36)
+            .padding({ left: 13, right: 13 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(this.activeTab === 'bots' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({ width: 1, color: this.activeTab === 'bots' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              this.activeTab = 'bots';
+              if (this.bots.length === 0 && this.connStatus === 'connected' && this.botsPluginAvailable) {
+                this.refreshBotsNow();
+              }
+            })
           }
           .padding({ left: this.getHorizontalPadding(), right: this.getHorizontalPadding() })
         }
@@ -3597,6 +3882,85 @@ struct Index {
                     this.agentCard(ag)
                   }
                 }, (ag: AgentSummary) => `pin_ag_${ag.id}_${this.getAgentWorkspaceName(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.updatedAt}`)
+              }
+              .lanes(this.getGridColumns(), 10)
+              .width('100%')
+              .height('100%')
+              .padding({
+                left: this.getHorizontalPadding(),
+                right: this.getHorizontalPadding(),
+                bottom: this.safeBottom + 20
+              })
+              .edgeEffect(EdgeEffect.Spring)
+            }
+          } else if (this.activeTab === 'bots') {
+            if (this.isLoadingBots && this.bots.length === 0) {
+              Column({ space: 10 }) {
+                LoadingProgress()
+                  .width(32)
+                  .height(32)
+                  .color(PaseoColors.ACCENT)
+                Text('正在加载 Bot 列表...')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else if (!this.botsPluginAvailable) {
+              Column({ space: 8 }) {
+                SymbolGlyph($r('sys.symbol.person_crop_circle_fill'))
+                  .fontSize(30)
+                  .fontColor([PaseoColors.TEXT_SUBTLE])
+                Text('当前主机未启用 Paseo Bots 插件')
+                  .fontSize(PaseoType.BODY)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_SECONDARY)
+                Text('在 PC 端 Paseo 安装并启用 personal-assistants 插件后下拉刷新')
+                  .fontSize(PaseoType.CAPTION)
+                  .fontColor(PaseoColors.TEXT_SUBTLE)
+                  .textAlign(TextAlign.Center)
+                  .padding({ left: 28, right: 28 })
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else if (this.getFilteredBots().length === 0) {
+              Column({ space: 10 }) {
+                Text(
+                  this.searchQuery.trim().length > 0
+                    ? '未找到匹配的 Bot'
+                    : (this.connStatus === 'connected' ? '当前暂无 Bot 机器人' : this.getConnectionStatusText())
+                )
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+                if (this.connStatus === 'connected' && this.searchQuery.trim().length === 0) {
+                  Button('刷新 Bot 列表')
+                    .height(38)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(PaseoColors.ACCENT_BG)
+                    .borderRadius(PaseoRadius.MD)
+                    .onClick(() => {
+                      this.refreshBotsNow();
+                    })
+                }
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.Center)
+            } else {
+              List({ space: 10 }) {
+                ForEach(
+                  this.getFilteredBots(),
+                  (bot: BotSummary) => {
+                    ListItem() {
+                      this.botCard(bot)
+                    }
+                  },
+                  (bot: BotSummary) => bot.getRenderKey(this.getLinkedAgentForBot(bot))
+                )
               }
               .lanes(this.getGridColumns(), 10)
               .width('100%')

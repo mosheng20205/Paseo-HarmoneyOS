@@ -10,18 +10,28 @@ import {
   AgentSlashCommandItem,
   AgentSummary,
   AgentUsageSnapshot,
+  BOT_DELEGATION_ATTACHMENT_TYPE,
+  BOT_DELEGATION_LABEL_PREFIX,
+  BOT_METADATA_KEY,
+  BotDelegationTarget,
+  BotSummary,
+  DEFAULT_BOT_COLOR,
+  DELEGATION_BOT_KEY,
+  DELEGATION_SELECTION_KEY,
   getStateBucketPriority,
   NativeHostProfile,
   normalizeStateBucket,
   PendingComposerAttachment,
   PermissionActionOption,
   PermissionRequestItem,
+  PERSONAL_ASSISTANTS_PLUGIN_ID,
   PlanStepItem,
   ProjectWorkspaceGroup,
   ProviderModelInfo,
   ProviderSnapshotItem,
   SessionIsolationMode,
   SessionStateBucket,
+  TEAM_METADATA_KEY,
   TimelineImageItem,
   TimelineMessageItem,
   UploadedFileRecord,
@@ -118,6 +128,7 @@ export interface PaseoClientListener {
   onLatencyChanged?: (latency: ChannelLatencySnapshot) => void;
   onWorkspacesChanged?: (workspaces: Array<WorkspaceSummary>) => void;
   onAgentsChanged?: (agents: Array<AgentSummary>) => void;
+  onBotsChanged?: (bots: Array<BotSummary>, pluginAvailable: boolean) => void;
   onProvidersChanged?: (providers: Array<ProviderSnapshotItem>) => void;
   onTimelineStream?: (update: TimelineStreamUpdate) => void;
   onPermissionRequested?: (agentId: string, req: PermissionRequestItem) => void;
@@ -300,6 +311,10 @@ export class PaseoNativeClient {
   private workspacesMap: Map<string, WorkspaceSummary> = new Map<string, WorkspaceSummary>();
   private emptyProjectsMap: Map<string, ProjectWorkspaceGroup> = new Map<string, ProjectWorkspaceGroup>();
   private agentsMap: Map<string, AgentSummary> = new Map<string, AgentSummary>();
+  private botsCache: Array<BotSummary> = [];
+  private botsPluginAvailable: boolean = true;
+  private botChangeSubId: string = '';
+  private botRefreshTimer: number = -1;
   private agentTokenRates: Map<string, AgentTokenRateCache> = new Map<string, AgentTokenRateCache>();
   private providersCache: Array<ProviderSnapshotItem> = [];
   private creationTasks: Map<string, CreationTaskSnapshot> = new Map<string, CreationTaskSnapshot>();
@@ -532,7 +547,11 @@ export class PaseoNativeClient {
       this.lastAutoSwitchAt = 0;
       this.lastDirectWsFailAt = 0;
       this.lastRelayWsFailAt = 0;
+      this.botsCache = [];
+      this.botsPluginAvailable = true;
+      this.emitBotsChanged();
     }
+    this.botChangeSubId = '';
     this.isProbingLatency = false;
     this.emitLatencyChanged();
     this.clearReconnectTimer();
@@ -1327,6 +1346,20 @@ export class PaseoNativeClient {
       this.handleAgentStreamPush(payload);
       return;
     }
+    if (msgType === 'plugin.rpc.event' && payload) {
+      const subId = JsonHelper.str(payload, 'subscriptionId');
+      if (subId.length > 0 && subId === this.botChangeSubId) {
+        this.scheduleBotsRefresh();
+      }
+      return;
+    }
+    if (msgType === 'plugin.rpc.closed' && payload) {
+      const subId = JsonHelper.str(payload, 'subscriptionId');
+      if (subId.length > 0 && subId === this.botChangeSubId) {
+        this.botChangeSubId = '';
+      }
+      return;
+    }
   }
 
   private bootstrapSubscriptions(): void {
@@ -1336,6 +1369,7 @@ export class PaseoNativeClient {
     this.fetchProvidersSnapshot().catch((err: Error) => {
       hilog.warn(DOMAIN, TAG, 'fetchProvidersSnapshot warning: %{public}s', err.message);
     });
+    this.subscribeBotChanges().catch(() => {});
     if (this.activeSubscribedAgentId.length > 0) {
       this.setTimelineSubscription([this.activeSubscribedAgentId]).catch(() => {});
     }
@@ -1344,9 +1378,421 @@ export class PaseoNativeClient {
   public async refreshWorkspacesAndAgents(subscribe: boolean = true): Promise<void> {
     await Promise.all([
       this.fetchWorkspaces(subscribe),
-      this.fetchAgents(subscribe)
+      this.fetchAgents(subscribe),
+      this.fetchBots()
     ]);
     this.emitAllDirectoryChanged();
+  }
+
+  public getCachedBots(): Array<BotSummary> {
+    const out: Array<BotSummary> = [];
+    for (let i = 0; i < this.botsCache.length; i++) {
+      out.push(this.botsCache[i].clone());
+    }
+    return out;
+  }
+
+  public isBotsPluginAvailable(): boolean {
+    return this.botsPluginAvailable;
+  }
+
+  private async invokePluginRpc(
+    pluginId: string,
+    method: string,
+    inputObj: Record<string, Object>,
+    timeoutMs: number = 12000
+  ): Promise<Record<string, Object>> {
+    const reqId = this.nextRequestId('plg');
+    const reqObj: Record<string, Object> = {
+      'type': 'plugin.rpc.invoke.request',
+      'requestId': reqId,
+      'pluginId': pluginId,
+      'method': method,
+      'input': inputObj
+    };
+    const payload = await this.sendRpc(reqId, 'plugin.rpc.invoke.response', reqObj, timeoutMs);
+    const rpcErr = JsonHelper.str(payload, 'error');
+    if (rpcErr.length > 0) {
+      throw new Error(rpcErr);
+    }
+    const outputRec = JsonHelper.asRecord(payload['output']);
+    if (!outputRec) {
+      return {};
+    }
+    const outErr = JsonHelper.str(outputRec, 'error');
+    if (outErr.length > 0) {
+      throw new Error(outErr);
+    }
+    return outputRec;
+  }
+
+  private async subscribeBotChanges(): Promise<void> {
+    if (this.connState.status !== 'connected') {
+      return;
+    }
+    try {
+      const reqId = this.nextRequestId('bsub');
+      const emptyInput: Record<string, Object> = {};
+      const reqObj: Record<string, Object> = {
+        'type': 'plugin.rpc.subscribe.request',
+        'requestId': reqId,
+        'pluginId': PERSONAL_ASSISTANTS_PLUGIN_ID,
+        'method': 'assistant-changes',
+        'input': emptyInput
+      };
+      const payload = await this.sendRpc(reqId, 'plugin.rpc.subscribe.response', reqObj, 8000);
+      const subId = JsonHelper.str(payload, 'subscriptionId');
+      if (subId.length > 0) {
+        this.botChangeSubId = subId;
+      }
+    } catch (_e) {
+      // 主机未安装 personal-assistants 插件时静默忽略
+    }
+  }
+
+  private scheduleBotsRefresh(): void {
+    if (this.botRefreshTimer >= 0) {
+      return;
+    }
+    this.botRefreshTimer = setTimeout(() => {
+      this.botRefreshTimer = -1;
+      if (this.connState.status === 'connected') {
+        this.fetchBots().catch(() => {});
+      }
+    }, 250);
+  }
+
+  private parseBotSummary(rec: Record<string, Object>, fallbackHostId: string): BotSummary {
+    const bot = new BotSummary();
+    bot.id = JsonHelper.str(rec, 'id');
+    bot.name = JsonHelper.str(rec, 'name', bot.id);
+    bot.role = JsonHelper.str(rec, 'role');
+    bot.delegationNote = JsonHelper.str(rec, 'delegationNote');
+    bot.color = JsonHelper.str(rec, 'color', DEFAULT_BOT_COLOR);
+    bot.portrait = JsonHelper.str(rec, 'portrait', 'bean');
+    bot.primary = JsonHelper.bool(rec, 'primary', false);
+    bot.agentId = JsonHelper.str(rec, 'agentId');
+    bot.hostId = JsonHelper.str(rec, 'hostId', fallbackHostId);
+    bot.hostLabel = JsonHelper.str(rec, 'hostLabel');
+    bot.running = JsonHelper.bool(rec, 'running', false);
+    bot.waiting = JsonHelper.bool(rec, 'waiting', false);
+    bot.offline = JsonHelper.bool(rec, 'offline', false);
+    bot.archivedAt = JsonHelper.str(rec, 'archivedAt');
+    bot.isTeam = false;
+    const unreadRec = JsonHelper.asRecord(rec['unread']);
+    if (unreadRec) {
+      bot.unreadId = JsonHelper.str(unreadRec, 'id');
+      bot.unreadFailed = JsonHelper.bool(unreadRec, 'failed', false);
+      bot.unreadPermission = JsonHelper.bool(unreadRec, 'permission', false);
+      bot.unreadAgentId = JsonHelper.str(unreadRec, 'agentId');
+    }
+    return bot;
+  }
+
+  /**
+   * 拉取 Windows/PC Paseo 宿主 personal-assistants 插件中的 Bot 与 Team 列表
+   */
+  public async fetchBots(): Promise<Array<BotSummary>> {
+    if (this.connState.status !== 'connected') {
+      return this.getCachedBots();
+    }
+    try {
+      const listInput: Record<string, Object> = { 'op': 'list' };
+      const outputRec = await this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'assistants', listInput, 10000);
+      const rawBots = JsonHelper.asArray(outputRec['bots']);
+      const fallbackHostId = this.connState.serverId;
+      const botById: Map<string, BotSummary> = new Map<string, BotSummary>();
+      const activeBots: Array<BotSummary> = [];
+
+      for (let i = 0; i < rawBots.length; i++) {
+        const rec = JsonHelper.asRecord(rawBots[i]);
+        if (!rec) {
+          continue;
+        }
+        const parsed = this.parseBotSummary(rec, fallbackHostId);
+        if (parsed.id.length === 0) {
+          continue;
+        }
+        botById.set(parsed.id, parsed);
+        if (!parsed.isArchived()) {
+          activeBots.push(parsed);
+        }
+      }
+
+      // 同步拉取 Teams（可选，支持多 Bot 协作团队直接进入聊天）
+      const activeTeams: Array<BotSummary> = [];
+      const seenTeamIds: Set<string> = new Set<string>();
+      try {
+        const teamInput: Record<string, Object> = { 'op': 'list' };
+        const teamOutput = await this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'teams', teamInput, 8000);
+        const rawSessions = JsonHelper.asArray(teamOutput['sessions']);
+        const sessionByTeamId: Map<string, Record<string, Object>> = new Map<string, Record<string, Object>>();
+        for (let i = 0; i < rawSessions.length; i++) {
+          const sRec = JsonHelper.asRecord(rawSessions[i]);
+          if (sRec) {
+            const tid = JsonHelper.str(sRec, 'team');
+            if (tid.length > 0) {
+              sessionByTeamId.set(tid, sRec);
+            }
+          }
+        }
+        const rawTeams = JsonHelper.asArray(teamOutput['teams']);
+        for (let i = 0; i < rawTeams.length; i++) {
+          const tRec = JsonHelper.asRecord(rawTeams[i]);
+          if (!tRec) {
+            continue;
+          }
+          const tId = JsonHelper.str(tRec, 'id');
+          const archivedAt = JsonHelper.str(tRec, 'archivedAt');
+          if (tId.length === 0 || archivedAt.length > 0 || seenTeamIds.has(tId)) {
+            continue;
+          }
+          seenTeamIds.add(tId);
+          const team = new BotSummary();
+          team.id = tId;
+          team.name = JsonHelper.str(tRec, 'name', 'Bot 团队');
+          team.role = JsonHelper.str(tRec, 'instructions');
+          team.color = '#6366F1';
+          team.agentId = JsonHelper.str(tRec, 'agentId');
+          team.hostId = fallbackHostId;
+          team.isTeam = true;
+          const rawMembers = JsonHelper.asArray(tRec['members']);
+          for (let m = 0; m < rawMembers.length; m++) {
+            const mId = typeof rawMembers[m] === 'string' ? (rawMembers[m] as string) : '';
+            if (mId.length > 0) {
+              team.memberIds.push(mId);
+              const memberBot = botById.get(mId);
+              if (memberBot && memberBot.name.length > 0) {
+                team.memberNames.push(memberBot.name);
+              }
+            }
+          }
+          const sess = sessionByTeamId.get(tId);
+          if (sess) {
+            team.running = JsonHelper.bool(sess, 'running', false);
+            const mainId = JsonHelper.str(sess, 'main');
+            if (mainId.length > 0) {
+              team.agentId = mainId;
+            }
+            const unreadStr = JsonHelper.str(sess, 'unread');
+            if (unreadStr.length > 0) {
+              team.unreadId = unreadStr;
+            }
+            const approvalsRec = JsonHelper.asRecord(sess['approvals']);
+            if (approvalsRec && Object.keys(approvalsRec).length > 0) {
+              team.waiting = true;
+            }
+          }
+          activeTeams.push(team);
+        }
+      } catch (_teamErr) {
+        // 降级读取 assistants.list 返回的 teamPreviews
+        const previews = JsonHelper.asArray(outputRec['teamPreviews']);
+        for (let i = 0; i < previews.length; i++) {
+          const tRec = JsonHelper.asRecord(previews[i]);
+          if (!tRec) {
+            continue;
+          }
+          const tId = JsonHelper.str(tRec, 'id');
+          const archivedAt = JsonHelper.str(tRec, 'archivedAt');
+          if (tId.length === 0 || archivedAt.length > 0 || seenTeamIds.has(tId)) {
+            continue;
+          }
+          seenTeamIds.add(tId);
+          const team = new BotSummary();
+          team.id = tId;
+          team.name = JsonHelper.str(tRec, 'name', 'Bot 团队');
+          team.color = '#6366F1';
+          team.agentId = JsonHelper.str(tRec, 'agentId');
+          team.hostId = JsonHelper.str(tRec, 'hostId', fallbackHostId);
+          team.isTeam = true;
+          const rawMembers = JsonHelper.asArray(tRec['members']);
+          for (let m = 0; m < rawMembers.length; m++) {
+            const mId = typeof rawMembers[m] === 'string' ? (rawMembers[m] as string) : '';
+            if (mId.length > 0) {
+              team.memberIds.push(mId);
+              const memberBot = botById.get(mId);
+              if (memberBot && memberBot.name.length > 0) {
+                team.memberNames.push(memberBot.name);
+              }
+            }
+          }
+          activeTeams.push(team);
+        }
+      }
+
+      // 主 Bot 置前，其余个人 Bot 次之，团队置于后方
+      activeBots.sort((a: BotSummary, b: BotSummary) => {
+        if (a.primary !== b.primary) {
+          return a.primary ? -1 : 1;
+        }
+        return a.name.localeCompare(b.name);
+      });
+      activeTeams.sort((a: BotSummary, b: BotSummary) => a.name.localeCompare(b.name));
+
+      const merged: Array<BotSummary> = [];
+      for (let i = 0; i < activeBots.length; i++) {
+        merged.push(activeBots[i]);
+      }
+      for (let i = 0; i < activeTeams.length; i++) {
+        merged.push(activeTeams[i]);
+      }
+      this.botsCache = merged;
+      this.botsPluginAvailable = true;
+      this.emitBotsChanged();
+      return this.getCachedBots();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      hilog.warn(DOMAIN, TAG, 'fetchBots unavailable: %{public}s', msg);
+      if (
+        msg.indexOf('not installed') >= 0 ||
+        msg.indexOf('not found') >= 0 ||
+        msg.indexOf('UNKNOWN_PLUGIN') >= 0 ||
+        msg.indexOf('PLUGIN_NOT_FOUND') >= 0 ||
+        msg.indexOf('disabled') >= 0
+      ) {
+        this.botsPluginAvailable = false;
+        this.botsCache = [];
+        this.emitBotsChanged();
+      }
+      return this.getCachedBots();
+    }
+  }
+
+  /**
+   * 打开指定 Bot 或 Team 的主对话会话，返回可直接进入 NativeChatPage 的 agentId
+   */
+  public async openBotChat(bot: BotSummary): Promise<string> {
+    if (bot.isTeam) {
+      const inputObj: Record<string, Object> = {
+        'op': 'open',
+        'id': bot.id
+      };
+      if (bot.hostId.length > 0 && bot.hostId !== this.connState.serverId) {
+        inputObj['hostId'] = bot.hostId;
+      }
+      const outRec = await this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'teams', inputObj, 15000);
+      const mainId = JsonHelper.str(outRec, 'main', bot.agentId);
+      if (mainId.length === 0) {
+        throw new Error('未能打开该团队的会话');
+      }
+      this.scheduleBotsRefresh();
+      return mainId;
+    }
+
+    const inputObj: Record<string, Object> = {
+      'op': 'open',
+      'id': bot.id
+    };
+    if (bot.hostId.length > 0 && bot.hostId !== this.connState.serverId) {
+      inputObj['hostId'] = bot.hostId;
+    }
+    const outRec = await this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'assistants', inputObj, 15000);
+    const agentRec = JsonHelper.asRecord(outRec['agent']);
+    const mainAgentId = JsonHelper.str(agentRec, 'id', bot.agentId);
+    if (mainAgentId.length === 0) {
+      throw new Error('未能打开该 Bot 的会话');
+    }
+
+    // 与 PC 侧栏一致：若存在待审批/待确认子会话，优先打开对应会话
+    let targetAgentId = mainAgentId;
+    const waitingIds = JsonHelper.asArray(outRec['waitingAgentIds']);
+    for (let i = 0; i < waitingIds.length; i++) {
+      const wid = typeof waitingIds[i] === 'string' ? (waitingIds[i] as string) : '';
+      if (wid.length > 0 && this.agentsMap.has(wid)) {
+        targetAgentId = wid;
+        break;
+      }
+    }
+    if (targetAgentId === mainAgentId && bot.unreadAgentId.length > 0 && this.agentsMap.has(bot.unreadAgentId)) {
+      targetAgentId = bot.unreadAgentId;
+    }
+
+    if (bot.hasUnread()) {
+      const viewedInput: Record<string, Object> = {
+        'op': 'viewed',
+        'id': bot.id,
+        'agentId': targetAgentId,
+        'resultId': bot.unreadId
+      };
+      if (bot.hostId.length > 0 && bot.hostId !== this.connState.serverId) {
+        viewedInput['hostId'] = bot.hostId;
+      }
+      this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'assistants', viewedInput, 6000)
+        .then(() => {
+          this.scheduleBotsRefresh();
+        })
+        .catch(() => {});
+    } else if (mainAgentId !== bot.agentId) {
+      this.scheduleBotsRefresh();
+    }
+    return targetAgentId;
+  }
+
+  /**
+   * 查询聊天输入框「+ -> 添加 Bot」可选的本地 Bot 委派目标
+   */
+  public async searchBotDelegationTargets(query: string = ''): Promise<Array<BotDelegationTarget>> {
+    if (this.connState.status !== 'connected') {
+      return [];
+    }
+    const inputObj: Record<string, Object> = { 'query': query };
+    const outRec = await this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'bot-delegation-targets', inputObj, 8000);
+    const itemsArr = JsonHelper.asArray(outRec['items']);
+    const colorMap: Map<string, string> = new Map<string, string>();
+    for (let i = 0; i < this.botsCache.length; i++) {
+      const b = this.botsCache[i];
+      if (!b.isTeam && b.id.length > 0) {
+        colorMap.set(b.id, b.getAccentColor());
+      }
+    }
+    const out: Array<BotDelegationTarget> = [];
+    for (let i = 0; i < itemsArr.length; i++) {
+      const rec = JsonHelper.asRecord(itemsArr[i]);
+      if (!rec) {
+        continue;
+      }
+      const id = JsonHelper.str(rec, 'id');
+      const title = JsonHelper.str(rec, 'title');
+      if (id.length === 0 || title.length === 0) {
+        continue;
+      }
+      const subtitle = JsonHelper.str(rec, 'subtitle');
+      const url = JsonHelper.str(rec, 'url', `paseo-bot:${id}`);
+      const text = JsonHelper.str(rec, 'text');
+      const identifier = JsonHelper.str(rec, 'identifier');
+      const resourceType = JsonHelper.str(rec, 'resourceType', BOT_DELEGATION_ATTACHMENT_TYPE);
+      const color = colorMap.get(id) ?? DEFAULT_BOT_COLOR;
+      out.push(new BotDelegationTarget(id, title, subtitle, url, text, identifier, resourceType, color));
+    }
+    return out;
+  }
+
+  /**
+   * 同步写入 Agent 的 Bot 委派目标元数据（对齐 PC SyncDelegationAttachment，防改名/同名误委派）
+   */
+  public async setBotDelegationSelection(agentId: string, botId: string, botName: string): Promise<void> {
+    if (agentId.length === 0 || botId.length === 0 || botName.length === 0) {
+      return;
+    }
+    const reqId = this.nextRequestId('ameta');
+    const selectionObj: Record<string, Object> = {
+      'id': botId,
+      'name': botName
+    };
+    const patchObj: Record<string, Object> = {};
+    patchObj[DELEGATION_SELECTION_KEY] = selectionObj;
+    const reqObj: Record<string, Object> = {
+      'type': 'agent.metadata.update.request',
+      'requestId': reqId,
+      'agentId': agentId,
+      'patch': patchObj
+    };
+    const payload = await this.sendRpc(reqId, 'agent.metadata.update.response', reqObj, 10000);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
   }
 
   public async fetchWorkspaces(subscribe: boolean = true): Promise<Array<WorkspaceSummary>> {
@@ -2241,7 +2687,34 @@ export class PaseoNativeClient {
 
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i];
-      if (att.kind === 'chat_history' && att.contextText.length > 0) {
+      if (att.kind === 'bot_delegation' && att.botId.length > 0) {
+        const displayTitle = att.contextTitle.length > 0 ? att.contextTitle : `@${att.botName}`;
+        const delText = att.contextText.length > 0
+          ? att.contextText
+          : `${BOT_DELEGATION_LABEL_PREFIX} @${att.botName}.bot`;
+        try {
+          await this.setBotDelegationSelection(agentId, att.botId, att.botName);
+        } catch (_metaErr) {
+          // 即使旧版本宿主不支持 metadata 写入，仍通过文本附件携带委派目标
+        }
+        const extRec: Record<string, Object> = {
+          'provider': PERSONAL_ASSISTANTS_PLUGIN_ID,
+          'providerLabel': 'Bot',
+          'resourceType': att.resourceType.length > 0 ? att.resourceType : BOT_DELEGATION_ATTACHMENT_TYPE,
+          'id': att.botId,
+          'identifier': '',
+          'title': displayTitle,
+          'url': att.externalUrl.length > 0 ? att.externalUrl : `paseo-bot:${att.botId}`
+        };
+        const botAtt: Record<string, Object> = {
+          'type': 'text',
+          'mimeType': 'text/plain',
+          'title': ` ${displayTitle}`,
+          'text': delText,
+          'externalResource': extRec
+        };
+        uploadedAttachments.push(botAtt);
+      } else if (att.kind === 'chat_history' && att.contextText.length > 0) {
         const textAtt: Record<string, Object> = {
           'type': 'text',
           'mimeType': 'text/plain',
@@ -2648,7 +3121,29 @@ export class PaseoNativeClient {
     const out: Array<Record<string, Object>> = [];
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i];
-      if (att.kind === 'chat_history' && att.contextText.length > 0) {
+      if (att.kind === 'bot_delegation' && att.botId.length > 0) {
+        const displayTitle = att.contextTitle.length > 0 ? att.contextTitle : `@${att.botName}`;
+        const delText = att.contextText.length > 0
+          ? att.contextText
+          : `${BOT_DELEGATION_LABEL_PREFIX} @${att.botName}.bot`;
+        const extRec: Record<string, Object> = {
+          'provider': PERSONAL_ASSISTANTS_PLUGIN_ID,
+          'providerLabel': 'Bot',
+          'resourceType': att.resourceType.length > 0 ? att.resourceType : BOT_DELEGATION_ATTACHMENT_TYPE,
+          'id': att.botId,
+          'identifier': '',
+          'title': displayTitle,
+          'url': att.externalUrl.length > 0 ? att.externalUrl : `paseo-bot:${att.botId}`
+        };
+        const botAtt: Record<string, Object> = {
+          'type': 'text',
+          'mimeType': 'text/plain',
+          'title': ` ${displayTitle}`,
+          'text': delText,
+          'externalResource': extRec
+        };
+        out.push(botAtt);
+      } else if (att.kind === 'chat_history' && att.contextText.length > 0) {
         const textAtt: Record<string, Object> = {
           'type': 'text',
           'mimeType': 'text/plain',
@@ -3245,6 +3740,12 @@ export class PaseoNativeClient {
     }
     ag.lastUsage = this.parseUsage(rec['lastUsage']);
     ag.sessionMetrics = this.parseMetrics(rec['sessionMetrics']);
+    const metaRec = JsonHelper.asRecord(rec['metadata']);
+    if (metaRec) {
+      ag.botId = JsonHelper.str(metaRec, BOT_METADATA_KEY);
+      ag.delegatedBotId = JsonHelper.str(metaRec, DELEGATION_BOT_KEY);
+      ag.teamId = JsonHelper.str(metaRec, TEAM_METADATA_KEY);
+    }
     return ag;
   }
 
@@ -3431,6 +3932,7 @@ export class PaseoNativeClient {
         }
       }
       const rawAtts = JsonHelper.asArray(rec['attachments']);
+      const delegatedBotLabels: Array<string> = [];
       for (let i = 0; i < rawAtts.length; i++) {
         const attRec = JsonHelper.asRecord(rawAtts[i]);
         if (!attRec) {
@@ -3439,6 +3941,20 @@ export class PaseoNativeClient {
         const attType = JsonHelper.str(attRec, 'type');
         if (attType === 'text' && JsonHelper.str(attRec, 'contextKind') === 'chat_history') {
           hasForkContext = true;
+          continue;
+        }
+        if (attType === 'text') {
+          const extRec = JsonHelper.asRecord(attRec['externalResource']);
+          if (
+            extRec &&
+            (JsonHelper.str(extRec, 'resourceType') === BOT_DELEGATION_ATTACHMENT_TYPE ||
+              JsonHelper.str(extRec, 'provider') === PERSONAL_ASSISTANTS_PLUGIN_ID)
+          ) {
+            const botTitle = JsonHelper.str(extRec, 'title').trim();
+            if (botTitle.length > 0 && delegatedBotLabels.indexOf(botTitle) < 0) {
+              delegatedBotLabels.push(botTitle);
+            }
+          }
           continue;
         }
         if (attType !== 'uploaded_file') {
@@ -3462,6 +3978,9 @@ export class PaseoNativeClient {
         }
       }
       const subtitleParts: Array<string> = [];
+      if (delegatedBotLabels.length > 0) {
+        subtitleParts.push(`委派给 ${delegatedBotLabels.join('、')}`);
+      }
       if (hasForkContext) {
         subtitleParts.push('附带分叉上下文');
       }
@@ -3701,6 +4220,60 @@ export class PaseoNativeClient {
         '',
         timestamp
       );
+    }
+    if (t === 'plugin') {
+      const pKind = JsonHelper.str(rec, 'kind');
+      const dataRec = JsonHelper.asRecord(rec['data']);
+      if (pKind === 'bot-delegation-started' && dataRec) {
+        const targetName = JsonHelper.str(dataRec, 'name', 'Bot');
+        const runAgentId = JsonHelper.str(dataRec, 'agentId');
+        return new TimelineMessageItem(
+          `bdel_${seqStart}_${JsonHelper.str(rec, 'id')}`,
+          seqStart,
+          seqEnd,
+          'bot_delegation',
+          `已委派给 ${targetName}`,
+          'Bot 委派',
+          runAgentId.length > 0 ? '查看运行' : '',
+          '',
+          'running',
+          '',
+          timestamp,
+          [],
+          [],
+          JsonHelper.str(rec, 'id'),
+          epoch,
+          runAgentId
+        );
+      }
+      if (pKind === 'bot-schedule-result' && dataRec) {
+        const taskName = JsonHelper.str(dataRec, 'name');
+        const bodyText = JsonHelper.str(dataRec, 'text');
+        const state = JsonHelper.str(dataRec, 'state', 'completed');
+        const runAgentId = JsonHelper.str(dataRec, 'runAgentId');
+        const stateLabel = state === 'failed'
+          ? '执行失败'
+          : (state === 'permission' ? '需要审批' : '后台任务结果');
+        return new TimelineMessageItem(
+          `bsr_${seqStart}_${JsonHelper.str(rec, 'id')}`,
+          seqStart,
+          seqEnd,
+          'bot_delegation',
+          bodyText.length > 0 ? bodyText : (taskName.length > 0 ? taskName : stateLabel),
+          taskName.length > 0 ? `${taskName} · ${stateLabel}` : stateLabel,
+          runAgentId.length > 0 ? '查看运行' : '',
+          '',
+          state,
+          '',
+          timestamp,
+          [],
+          [],
+          JsonHelper.str(rec, 'id'),
+          epoch,
+          runAgentId
+        );
+      }
+      return null;
     }
     if (t === 'compaction') {
       return new TimelineMessageItem(
@@ -4274,12 +4847,20 @@ export class PaseoNativeClient {
     }
   }
 
+  private clearBotRefreshTimer(): void {
+    if (this.botRefreshTimer >= 0) {
+      clearTimeout(this.botRefreshTimer);
+      this.botRefreshTimer = -1;
+    }
+  }
+
   private clearAllTimers(): void {
     this.clearHeartbeatTimer();
     this.clearReconnectTimer();
     this.clearLanFallbackTimer();
     this.clearRelayHelloRetryTimer();
     this.clearDirectoryEmitTimer();
+    this.clearBotRefreshTimer();
   }
 
   private scheduleDirectoryChanged(): void {
@@ -4335,6 +4916,16 @@ export class PaseoNativeClient {
     this.listeners.forEach((l: PaseoClientListener) => {
       if (l.onAgentsChanged) {
         l.onAgentsChanged(data);
+      }
+    });
+  }
+
+  private emitBotsChanged(): void {
+    const data = this.getCachedBots();
+    const available = this.botsPluginAvailable;
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onBotsChanged) {
+        l.onBotsChanged(data, available);
       }
     });
   }
