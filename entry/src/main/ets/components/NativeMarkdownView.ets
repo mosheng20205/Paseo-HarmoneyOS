@@ -1,5 +1,10 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { NativeImageView } from './NativeImageView';
+import {
+  ExtractedImageRef,
+  extractImageLabel,
+  isImageUrlOrPath
+} from '../service/NativeImageCacheService';
 import { PaseoColors, PaseoRadius } from '../theme/DesignTokens';
 
 /**
@@ -20,20 +25,26 @@ interface ParsedImageToken {
 class MdSpan {
   style: MdSpanStyle = 'normal';
   text: string = '';
+  url: string = '';
+  isImageLink: boolean = false;
 
-  constructor(style: MdSpanStyle, text: string) {
+  constructor(style: MdSpanStyle, text: string, url: string = '', isImageLink: boolean = false) {
     this.style = style;
     this.text = text;
+    this.url = url;
+    this.isImageLink = isImageLink;
   }
 }
 
 class MdListEntry {
   marker: string = '•';
   spans: Array<MdSpan> = [];
+  images: Array<ExtractedImageRef> = [];
 
-  constructor(marker: string, spans: Array<MdSpan>) {
+  constructor(marker: string, spans: Array<MdSpan>, images: Array<ExtractedImageRef> = []) {
     this.marker = marker;
     this.spans = spans;
+    this.images = images;
   }
 }
 
@@ -45,6 +56,7 @@ class MdBlock {
   imageUrl: string = '';
   imageAlt: string = '';
   spans: Array<MdSpan> = [];
+  inlineImages: Array<ExtractedImageRef> = [];
   listItems: Array<MdListEntry> = [];
   tableHeaders: Array<string> = [];
   tableRows: Array<Array<string>> = [];
@@ -52,6 +64,22 @@ class MdBlock {
   constructor(type: MdBlockType) {
     this.type = type;
   }
+}
+
+function collectImageRefsFromSpans(spans: Array<MdSpan>): Array<ExtractedImageRef> {
+  const out: Array<ExtractedImageRef> = [];
+  const seen: Set<string> = new Set<string>();
+  for (let i = 0; i < spans.length; i++) {
+    const sp = spans[i];
+    if (sp.isImageLink && sp.url.length > 0) {
+      const key = sp.url.trim().toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(new ExtractedImageRef(sp.url, sp.text.length > 0 ? sp.text : extractImageLabel(sp.url)));
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -168,6 +196,7 @@ function appendParagraphWithImages(blocks: Array<MdBlock>, rawParagraph: string)
       const pBlk = new MdBlock('paragraph');
       pBlk.rawText = seg;
       pBlk.spans = parseInlineSpans(seg);
+      pBlk.inlineImages = collectImageRefsFromSpans(pBlk.spans);
       blocks.push(pBlk);
     }
   };
@@ -195,6 +224,7 @@ function appendParagraphWithImages(blocks: Array<MdBlock>, rawParagraph: string)
     const blk = new MdBlock('paragraph');
     blk.rawText = rawParagraph;
     blk.spans = parseInlineSpans(rawParagraph);
+    blk.inlineImages = collectImageRefsFromSpans(blk.spans);
     blocks.push(blk);
   } else {
     flushTextSegment(len);
@@ -254,27 +284,55 @@ function parseInlineSpans(input: string): Array<MdSpan> {
       }
     }
 
-    // 4. 图片语法保护（避免行内 ![alt](url) 误被后续链接规则拆成 ! + 蓝色下划线）
+    // 4. 图片语法保护（保留真实 URL 以便点击预览与内嵌缩略图展示）
     if (ch === '!' && i + 1 < len && input.charAt(i + 1) === '[') {
       const imgTok = parseMarkdownImageAt(input, i);
       if (imgTok) {
         flushPlain(i);
-        const label = imgTok.alt.length > 0 ? `[图片: ${imgTok.alt}]` : '[图片]';
-        spans.push(new MdSpan('link', label));
+        const label = imgTok.alt.length > 0 ? imgTok.alt : extractImageLabel(imgTok.url);
+        spans.push(new MdSpan('link', label, imgTok.url, true));
         i = imgTok.endIndex;
         plainStart = i;
         continue;
       }
     }
 
-    // 5. 链接 [label](url)
+    // 5. 链接 [label](url)（保留真实 URL，识别图片链接并支持点击直达大图预览）
     if (ch === '[') {
       const closeBracket = input.indexOf(']', i + 1);
       if (closeBracket > i + 1 && closeBracket + 1 < len && input.charAt(closeBracket + 1) === '(') {
-        const closeParen = input.indexOf(')', closeBracket + 2);
+        let p = closeBracket + 2;
+        let depth = 0;
+        let closeParen = -1;
+        while (p < len) {
+          const c = input.charAt(p);
+          if (c === '\n') {
+            break;
+          }
+          if (c === '(') {
+            depth += 1;
+          } else if (c === ')') {
+            if (depth === 0) {
+              closeParen = p;
+              break;
+            }
+            depth -= 1;
+          }
+          p += 1;
+        }
         if (closeParen > closeBracket + 2) {
           flushPlain(i);
-          spans.push(new MdSpan('link', input.substring(i + 1, closeBracket)));
+          const label = input.substring(i + 1, closeBracket);
+          let rawUrl = input.substring(closeBracket + 2, closeParen).trim();
+          if (rawUrl.startsWith('<') && rawUrl.endsWith('>') && rawUrl.length > 2) {
+            rawUrl = rawUrl.substring(1, rawUrl.length - 1).trim();
+          } else {
+            const titleMatch = rawUrl.match(/^(.+?)\s+["'][^"']*["']$/);
+            if (titleMatch && titleMatch[1]) {
+              rawUrl = titleMatch[1].trim();
+            }
+          }
+          spans.push(new MdSpan('link', label, rawUrl, isImageUrlOrPath(rawUrl)));
           i = closeParen + 1;
           plainStart = i;
           continue;
@@ -336,11 +394,13 @@ function isHorizontalRule(line: string): boolean {
 function parseListLine(line: string): MdListEntry | null {
   const unordered = line.match(/^\s*[-*•]\s+(.+)$/);
   if (unordered) {
-    return new MdListEntry('•', parseInlineSpans(unordered[1]));
+    const spans = parseInlineSpans(unordered[1]);
+    return new MdListEntry('•', spans, collectImageRefsFromSpans(spans));
   }
   const ordered = line.match(/^\s*(\d+\.)\s+(.+)$/);
   if (ordered) {
-    return new MdListEntry(ordered[1], parseInlineSpans(ordered[2]));
+    const spans = parseInlineSpans(ordered[2]);
+    return new MdListEntry(ordered[1], spans, collectImageRefsFromSpans(spans));
   }
   return null;
 }
@@ -429,6 +489,7 @@ function parseMarkdownBlocks(markdown: string): Array<MdBlock> {
       const blk = new MdBlock('quote');
       blk.rawText = quoteLines.join('\n');
       blk.spans = parseInlineSpans(blk.rawText);
+      blk.inlineImages = collectImageRefsFromSpans(blk.spans);
       blocks.push(blk);
       continue;
     }
@@ -497,6 +558,34 @@ export struct NativeMarkdownView {
   @Prop content: string = '';
   @Prop workspaceRoot: string = '';
   onImageClick: (uri: string, alt: string) => void = (_uri: string, _alt: string) => {};
+  onImageSourceClick: (source: string, alt: string) => void = (_source: string, _alt: string) => {};
+
+  private handleLinkSpanClick(sp: MdSpan): void {
+    if (sp.url.length === 0) {
+      return;
+    }
+    if (sp.isImageLink || isImageUrlOrPath(sp.url)) {
+      this.onImageSourceClick(sp.url, sp.text.length > 0 ? sp.text : extractImageLabel(sp.url));
+      return;
+    }
+    // 非图片链接（如源码路径）点击复制路径，便于查阅
+    try {
+      const cleanPath = sp.url.replace(/^file:\/\/\/+/i, '');
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, cleanPath);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        try {
+          this.getUIContext().getPromptAction().showToast({
+            message: `已复制路径：${sp.text}`,
+            duration: 1600
+          });
+        } catch (_e) {
+          // ignore
+        }
+      });
+    } catch (_e) {
+      // ignore
+    }
+  }
 
   private copyCode(code: string): void {
     try {
@@ -554,8 +643,11 @@ export struct NativeMarkdownView {
         } else if (sp.style === 'link') {
           Span(sp.text)
             .fontSize(baseFontSize)
-            .fontColor('#60A5FA')
-            .decoration({ type: TextDecorationType.Underline, color: '#60A5FA' })
+            .fontColor(sp.isImageLink ? '#38BDF8' : '#60A5FA')
+            .decoration({ type: TextDecorationType.Underline, color: sp.isImageLink ? '#38BDF8' : '#60A5FA' })
+            .onClick(() => {
+              this.handleLinkSpanClick(sp);
+            })
         } else {
           Span(sp.text)
             .fontSize(baseFontSize)
@@ -567,6 +659,52 @@ export struct NativeMarkdownView {
     .lineHeight(baseFontSize + 8)
     .width('100%')
     .copyOption(CopyOptions.LocalDevice)
+  }
+
+  @Builder
+  private renderInlineImageGallery(images: Array<ExtractedImageRef>, keyPrefix: string) {
+    if (images.length === 1) {
+      NativeImageView({
+        source: images[0].url,
+        alt: images[0].alt,
+        workspaceRoot: this.workspaceRoot,
+        compact: false,
+        onPreview: (uri: string, alt: string) => {
+          this.onImageClick(uri, alt);
+        }
+      })
+        .margin({ top: 6 })
+    } else if (images.length > 1) {
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(images, (img: ExtractedImageRef, iIdx: number) => {
+            Column({ space: 4 }) {
+              NativeImageView({
+                source: img.url,
+                alt: img.alt,
+                workspaceRoot: this.workspaceRoot,
+                compact: true,
+                onPreview: (uri: string, alt: string) => {
+                  this.onImageClick(uri, alt);
+                }
+              })
+              Text(img.alt)
+                .fontSize(10)
+                .fontColor(PaseoColors.TEXT_MUTED)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width(108)
+            }
+            .alignItems(HorizontalAlign.Start)
+          }, (img: ExtractedImageRef, iIdx: number) => `${keyPrefix}_img_${iIdx}_${img.url}`)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Start)
+      .width('100%')
+      .margin({ top: 6 })
+    }
   }
 
   build() {
@@ -631,8 +769,11 @@ export struct NativeMarkdownView {
               .backgroundColor(PaseoColors.ACCENT)
               .borderRadius(2)
               .constraintSize({ minHeight: 20 })
-            Column() {
+            Column({ space: 4 }) {
               this.renderRichText(blk.spans, 14, PaseoColors.TEXT_SECONDARY)
+              if (blk.inlineImages.length > 0) {
+                this.renderInlineImageGallery(blk.inlineImages, `q_${idx}`)
+              }
             }
             .layoutWeight(1)
           }
@@ -642,7 +783,7 @@ export struct NativeMarkdownView {
           .borderRadius(PaseoRadius.SM)
           .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
         } else if (blk.type === 'list') {
-          Column({ space: 5 }) {
+          Column({ space: 6 }) {
             ForEach(blk.listItems, (entry: MdListEntry, liIdx: number) => {
               Row({ space: 6 }) {
                 Text(entry.marker)
@@ -650,15 +791,19 @@ export struct NativeMarkdownView {
                   .fontWeight(FontWeight.Bold)
                   .fontColor('#60A5FA')
                   .margin({ top: 1 })
-                Column() {
+                Column({ space: 2 }) {
                   this.renderRichText(entry.spans, 14, '#F1F5F9')
+                  if (entry.images.length > 0) {
+                    this.renderInlineImageGallery(entry.images, `li_${idx}_${liIdx}`)
+                  }
                 }
+                .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
               }
               .width('100%')
               .alignItems(VerticalAlign.Top)
               .padding({ left: 4 })
-            }, (entry: MdListEntry, liIdx: number) => `${idx}_li_${liIdx}_${entry.spans.length}`)
+            }, (entry: MdListEntry, liIdx: number) => `${idx}_li_${liIdx}_${entry.spans.length}_${entry.images.length}`)
           }
           .width('100%')
         } else if (blk.type === 'table') {
@@ -713,9 +858,16 @@ export struct NativeMarkdownView {
             .strokeWidth(1)
             .margin({ top: 4, bottom: 4 })
         } else {
-          this.renderRichText(blk.spans, 15, '#F1F5F9')
+          Column({ space: 2 }) {
+            this.renderRichText(blk.spans, 15, '#F1F5F9')
+            if (blk.inlineImages.length > 0) {
+              this.renderInlineImageGallery(blk.inlineImages, `p_${idx}`)
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
         }
-      }, (blk: MdBlock, idx: number) => `${idx}_${blk.type}_${blk.rawText.length}_${blk.imageUrl}_${blk.listItems.length}_${blk.tableRows.length}`)
+      }, (blk: MdBlock, idx: number) => `${idx}_${blk.type}_${blk.rawText.length}_${blk.imageUrl}_${blk.inlineImages.length}_${blk.listItems.length}_${blk.tableRows.length}`)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

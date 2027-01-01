@@ -79,7 +79,7 @@ export struct NativeImageView {
 
   build() {
     if (this.compact) {
-      // 用户消息气泡缩略图模式
+      // 紧凑缩略图模式（用于用户气泡、Markdown 图片画廊、工具卡片、思考过程）
       Stack() {
         if (this.loadState === 'ready' && this.resolvedUri.length > 0) {
           Image(this.resolvedUri)
@@ -99,37 +99,38 @@ export struct NativeImageView {
             LoadingProgress()
               .width(22)
               .height(22)
-              .color('#BFDBFE')
+              .color(PaseoColors.ACCENT_TEXT)
             Text('加载中')
               .fontSize(10)
-              .fontColor('#DBEAFE')
+              .fontColor(PaseoColors.TEXT_MUTED)
           }
           .width(108)
           .height(108)
           .justifyContent(FlexAlign.Center)
           .borderRadius(10)
-          .backgroundColor('#1E40AF')
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
         } else {
           Column({ space: 4 }) {
             Text('加载失败')
               .fontSize(11)
-              .fontColor('#FECACA')
+              .fontColor(PaseoColors.DANGER_TEXT)
             Text('点击重试')
               .fontSize(10)
-              .fontColor('#BFDBFE')
+              .fontColor(PaseoColors.ACCENT_TEXT)
           }
           .width(108)
           .height(108)
           .justifyContent(FlexAlign.Center)
           .borderRadius(10)
-          .backgroundColor('#1E3A8A')
-          .border({ width: 1, color: '#60A5FA' })
+          .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
+          .border({ width: 1, color: PaseoColors.DANGER_BORDER })
           .onClick(() => {
             this.startLoad(true);
           })
         }
       }
       .borderRadius(10)
+      .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
       .clip(true)
     } else {
       // Markdown 消息大图展示模式

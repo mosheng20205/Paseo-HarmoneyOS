@@ -94,6 +94,7 @@ export interface PaseoClientListener {
   onTimelineStream?: (update: TimelineStreamUpdate) => void;
   onPermissionRequested?: (agentId: string, req: PermissionRequestItem) => void;
   onPermissionResolved?: (agentId: string, requestId: string) => void;
+  onCreationTaskUpdated?: (task: CreationTaskSnapshot) => void;
 }
 
 export interface DaemonReadFileResult {
@@ -107,6 +108,58 @@ export interface CreateSessionResult {
   workspaceId: string;
   workspaceName: string;
   agentId: string;
+}
+
+export type CreationTaskPhase =
+  | 'starting'
+  | 'workspace_ready'
+  | 'creating_agent'
+  | 'agent_ready'
+  | 'completed'
+  | 'failed';
+
+export class CreationTaskSnapshot {
+  taskId: string = '';
+  kind: 'workspace' | 'agent' = 'workspace';
+  phase: CreationTaskPhase = 'starting';
+  statusLabel: string = '正在创建会话...';
+  workspaceId: string = '';
+  workspaceName: string = '';
+  agentId: string = '';
+  projectId: string = '';
+  projectRootPath: string = '';
+  isolation: SessionIsolationMode = 'directory';
+  provider: string = '';
+  modelId: string = '';
+  modeId: string = '';
+  initialPrompt: string = '';
+  title: string = '';
+  errorMessage: string = '';
+  idempotencyKey: string = '';
+  targetWorkspace: WorkspaceSummary | null = null;
+
+  public clone(): CreationTaskSnapshot {
+    const c = new CreationTaskSnapshot();
+    c.taskId = this.taskId;
+    c.kind = this.kind;
+    c.phase = this.phase;
+    c.statusLabel = this.statusLabel;
+    c.workspaceId = this.workspaceId;
+    c.workspaceName = this.workspaceName;
+    c.agentId = this.agentId;
+    c.projectId = this.projectId;
+    c.projectRootPath = this.projectRootPath;
+    c.isolation = this.isolation;
+    c.provider = this.provider;
+    c.modelId = this.modelId;
+    c.modeId = this.modeId;
+    c.initialPrompt = this.initialPrompt;
+    c.title = this.title;
+    c.errorMessage = this.errorMessage;
+    c.idempotencyKey = this.idempotencyKey;
+    c.targetWorkspace = this.targetWorkspace;
+    return c;
+  }
 }
 
 interface PendingRpc {
@@ -216,12 +269,15 @@ export class PaseoNativeClient {
   private agentsMap: Map<string, AgentSummary> = new Map<string, AgentSummary>();
   private agentTokenRates: Map<string, AgentTokenRateCache> = new Map<string, AgentTokenRateCache>();
   private providersCache: Array<ProviderSnapshotItem> = [];
+  private creationTasks: Map<string, CreationTaskSnapshot> = new Map<string, CreationTaskSnapshot>();
+  private creationKeyToTaskId: Map<string, string> = new Map<string, string>();
 
   private activeSubscribedAgentId: string = '';
   private heartbeatTimer: number = -1;
   private reconnectTimer: number = -1;
   private lanFallbackTimer: number = -1;
   private relayHelloRetryTimer: number = -1;
+  private directoryEmitTimer: number = -1;
   private reconnectAttempt: number = 0;
   private manualDisconnect: boolean = false;
   private lastInboundAt: number = 0;
@@ -1043,6 +1099,14 @@ export class PaseoNativeClient {
       }
     }
 
+    if (msgType === 'workspace.create.update' && payload) {
+      this.handleCreationProgressUpdate(payload);
+      return;
+    }
+    if (msgType === 'agent.create.update' && payload) {
+      this.handleCreationProgressUpdate(payload);
+      return;
+    }
     if (msgType === 'workspace_update' && payload) {
       this.handleWorkspaceUpdate(payload);
       return;
@@ -1055,7 +1119,7 @@ export class PaseoNativeClient {
       const agentId = JsonHelper.str(payload, 'agentId');
       if (agentId.length > 0 && this.agentsMap.has(agentId)) {
         this.agentsMap.delete(agentId);
-        this.emitAllDirectoryChanged();
+        this.scheduleDirectoryChanged();
       }
       return;
     }
@@ -1843,9 +1907,257 @@ export class PaseoNativeClient {
     });
   }
 
+  public getCreationTask(taskId: string): CreationTaskSnapshot | null {
+    const t = this.creationTasks.get(taskId);
+    return t ? t.clone() : null;
+  }
+
+  public startWorkspaceSessionCreation(
+    projectId: string,
+    projectRootPath: string,
+    isolation: SessionIsolationMode,
+    sessionTitle: string,
+    provider: string,
+    modelId: string,
+    modeId: string,
+    initialPrompt: string
+  ): CreationTaskSnapshot {
+    const task = new CreationTaskSnapshot();
+    task.taskId = this.nextRequestId('task_ws');
+    task.kind = 'workspace';
+    task.phase = 'starting';
+    task.statusLabel = isolation === 'worktree' ? '正在创建 Git Worktree 工作区…' : '正在创建独立工作区…';
+    task.projectId = projectId;
+    task.projectRootPath = projectRootPath;
+    task.isolation = isolation;
+    task.provider = provider;
+    task.modelId = modelId;
+    task.modeId = modeId;
+    task.initialPrompt = initialPrompt.trim();
+    task.title = sessionTitle.trim();
+    task.workspaceName = task.title.length > 0
+      ? task.title
+      : (task.initialPrompt.length > 0
+        ? (task.initialPrompt.length > 26 ? `${task.initialPrompt.substring(0, 26)}…` : task.initialPrompt)
+        : '新会话');
+    task.idempotencyKey = `ohos_ws_${Date.now()}_${this.seqCounter++}`;
+
+    this.creationTasks.set(task.taskId, task);
+    this.creationKeyToTaskId.set(task.idempotencyKey, task.taskId);
+    this.emitCreationTaskUpdated(task);
+    this.runWorkspaceSessionCreationTask(task);
+    return task.clone();
+  }
+
+  public startAgentTabCreation(
+    workspace: WorkspaceSummary,
+    provider: string,
+    modelId: string,
+    modeId: string,
+    initialPrompt: string,
+    tabTitle: string = ''
+  ): CreationTaskSnapshot {
+    const task = new CreationTaskSnapshot();
+    task.taskId = this.nextRequestId('task_ag');
+    task.kind = 'agent';
+    task.phase = 'creating_agent';
+    task.statusLabel = '正在启动新标签 Agent…';
+    task.workspaceId = workspace.id;
+    task.workspaceName = tabTitle.trim().length > 0 ? tabTitle.trim() : workspace.getDisplayName();
+    task.provider = provider;
+    task.modelId = modelId;
+    task.modeId = modeId;
+    task.initialPrompt = initialPrompt.trim();
+    task.title = tabTitle.trim();
+    task.targetWorkspace = workspace;
+    task.idempotencyKey = `ohos_ag_${Date.now()}_${this.seqCounter++}`;
+
+    this.creationTasks.set(task.taskId, task);
+    this.creationKeyToTaskId.set(task.idempotencyKey, task.taskId);
+    this.emitCreationTaskUpdated(task);
+    this.runAgentTabCreationTask(task);
+    return task.clone();
+  }
+
+  public retryCreationTask(taskId: string): CreationTaskSnapshot | null {
+    const existing = this.creationTasks.get(taskId);
+    if (!existing || (existing.phase !== 'failed' && existing.agentId.length > 0)) {
+      return existing ? existing.clone() : null;
+    }
+    if (existing.idempotencyKey.length > 0) {
+      this.creationKeyToTaskId.delete(existing.idempotencyKey);
+    }
+    existing.errorMessage = '';
+    existing.agentId = '';
+    existing.idempotencyKey = `ohos_retry_${Date.now()}_${this.seqCounter++}`;
+    this.creationKeyToTaskId.set(existing.idempotencyKey, existing.taskId);
+    if (existing.kind === 'workspace') {
+      existing.phase = 'starting';
+      existing.statusLabel = existing.isolation === 'worktree' ? '正在重新创建 Git Worktree…' : '正在重新创建独立会话…';
+      this.emitCreationTaskUpdated(existing);
+      this.runWorkspaceSessionCreationTask(existing);
+    } else if (existing.targetWorkspace) {
+      existing.phase = 'creating_agent';
+      existing.statusLabel = '正在重新启动新标签 Agent…';
+      this.emitCreationTaskUpdated(existing);
+      this.runAgentTabCreationTask(existing);
+    }
+    return existing.clone();
+  }
+
+  private runWorkspaceSessionCreationTask(task: CreationTaskSnapshot): void {
+    this.createWorkspaceSession(
+      task.projectId,
+      task.projectRootPath,
+      task.isolation,
+      task.title,
+      task.provider,
+      task.modelId,
+      task.modeId,
+      task.initialPrompt,
+      task.idempotencyKey
+    )
+      .then((res: CreateSessionResult) => {
+        if (res.workspaceId.length > 0) {
+          task.workspaceId = res.workspaceId;
+        }
+        if (res.workspaceName.length > 0) {
+          task.workspaceName = res.workspaceName;
+        }
+        if (res.agentId.length > 0) {
+          task.agentId = res.agentId;
+        }
+        task.phase = 'completed';
+        task.statusLabel = '会话已就绪';
+        task.errorMessage = '';
+        this.emitCreationTaskUpdated(task);
+      })
+      .catch((err: Error) => {
+        task.phase = 'failed';
+        task.errorMessage = err.message.length > 0 ? err.message : '新建会话失败';
+        task.statusLabel = '创建失败';
+        this.emitCreationTaskUpdated(task);
+      });
+  }
+
+  private runAgentTabCreationTask(task: CreationTaskSnapshot): void {
+    const ws = task.targetWorkspace;
+    if (!ws) {
+      task.phase = 'failed';
+      task.errorMessage = '缺少目标工作区信息';
+      task.statusLabel = '创建失败';
+      this.emitCreationTaskUpdated(task);
+      return;
+    }
+    this.createAgentInWorkspace(
+      ws,
+      task.provider,
+      task.modelId,
+      task.modeId,
+      task.initialPrompt,
+      task.title
+    )
+      .then((newAgentId: string) => {
+        task.agentId = newAgentId;
+        task.phase = 'completed';
+        task.statusLabel = '标签已就绪';
+        task.errorMessage = '';
+        this.emitCreationTaskUpdated(task);
+      })
+      .catch((err: Error) => {
+        task.phase = 'failed';
+        task.errorMessage = err.message.length > 0 ? err.message : '新建标签失败';
+        task.statusLabel = '创建失败';
+        this.emitCreationTaskUpdated(task);
+      });
+  }
+
+  private handleCreationProgressUpdate(payload: Record<string, Object>): void {
+    const key = JsonHelper.str(payload, 'idempotencyKey');
+    const wsRec = JsonHelper.asRecord(payload['workspace']);
+    let parsedWs: WorkspaceSummary | null = null;
+    let dirChanged = false;
+    if (wsRec) {
+      parsedWs = this.parseWorkspace(wsRec);
+      if (parsedWs.id.length > 0) {
+        this.workspacesMap.set(parsedWs.id, parsedWs);
+        dirChanged = true;
+      }
+    }
+    const agRec = JsonHelper.asRecord(payload['agent']);
+    let parsedAgent: AgentSummary | null = null;
+    if (agRec) {
+      parsedAgent = this.parseAgent(agRec, null);
+      if (parsedAgent.id.length > 0) {
+        if (parsedWs && parsedAgent.projectName.length === 0) {
+          parsedAgent.projectName = parsedWs.projectDisplayName.length > 0
+            ? parsedWs.projectDisplayName
+            : parsedWs.name;
+        }
+        this.agentsMap.set(parsedAgent.id, parsedAgent);
+        dirChanged = true;
+      }
+    }
+    if (dirChanged) {
+      this.scheduleDirectoryChanged();
+    }
+
+    if (key.length === 0) {
+      return;
+    }
+    const taskId = this.creationKeyToTaskId.get(key);
+    if (!taskId) {
+      return;
+    }
+    const task = this.creationTasks.get(taskId);
+    if (!task || task.phase === 'completed' || task.phase === 'failed') {
+      return;
+    }
+
+    const rawPhase = JsonHelper.str(payload, 'phase').toLowerCase();
+    const wsId = JsonHelper.str(payload, 'workspaceId', parsedWs ? parsedWs.id : '');
+    const agId = JsonHelper.str(payload, 'agentId', parsedAgent ? parsedAgent.id : '');
+    const errText = JsonHelper.str(payload, 'error');
+
+    if (wsId.length > 0) {
+      task.workspaceId = wsId;
+    }
+    if (parsedWs && parsedWs.getDisplayName().length > 0) {
+      task.workspaceName = parsedWs.getDisplayName();
+    }
+    if (agId.length > 0) {
+      task.agentId = agId;
+    }
+
+    if (rawPhase === 'failed' || errText.length > 0) {
+      task.phase = 'failed';
+      task.errorMessage = errText.length > 0 ? errText : '创建失败';
+      task.statusLabel = '创建失败';
+    } else if (rawPhase === 'completed') {
+      task.phase = 'completed';
+      task.statusLabel = '会话已就绪';
+    } else if (rawPhase === 'agent_ready' || agId.length > 0) {
+      task.phase = 'agent_ready';
+      task.statusLabel = 'Agent 已启动，正在同步状态…';
+    } else if (rawPhase === 'creating_agent' || rawPhase === 'workspace_ready' || wsId.length > 0) {
+      task.phase = 'workspace_ready';
+      task.statusLabel = '工作区已就绪，正在启动 Agent…';
+    }
+    this.emitCreationTaskUpdated(task);
+  }
+
+  private emitCreationTaskUpdated(task: CreationTaskSnapshot): void {
+    const snap = task.clone();
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onCreationTaskUpdated) {
+        l.onCreationTaskUpdated(snap);
+      }
+    });
+  }
+
   /**
    * 新建独立会话（创建全新 Workspace + 初始 Agent 标签）：
-   * 走 Paseo 官方 workspace.create.request 协议，不会复用原会话工作区。
+   * 走 Paseo 官方 workspace.create.request 协议，开启 subscribe 以实时接收创建阶段推送。
    */
   public async createWorkspaceSession(
     projectId: string,
@@ -1855,10 +2167,13 @@ export class PaseoNativeClient {
     provider: string,
     modelId: string,
     modeId: string,
-    initialPrompt: string
+    initialPrompt: string,
+    providedIdempotencyKey: string = ''
   ): Promise<CreateSessionResult> {
     const reqId = this.nextRequestId('wsc');
-    const idempotencyKey = `ohos_ws_${Date.now()}_${this.seqCounter++}`;
+    const idempotencyKey = providedIdempotencyKey.length > 0
+      ? providedIdempotencyKey
+      : `ohos_ws_${Date.now()}_${this.seqCounter++}`;
     const trimmedPrompt = initialPrompt.trim();
     const trimmedTitle = sessionTitle.trim();
     const hasRealProject = projectId.length > 0 &&
@@ -1908,6 +2223,7 @@ export class PaseoNativeClient {
       'type': 'workspace.create.request',
       'requestId': reqId,
       'idempotencyKey': idempotencyKey,
+      'subscribe': true,
       'source': sourceObj,
       'agent': agentObj
     };
@@ -1962,7 +2278,7 @@ export class PaseoNativeClient {
       );
     }
 
-    this.emitAllDirectoryChanged();
+    this.scheduleDirectoryChanged();
     return {
       workspaceId: createdWs ? createdWs.id : '',
       workspaceName: createdWs ? createdWs.getDisplayName() : (trimmedTitle.length > 0 ? trimmedTitle : '新会话'),
@@ -2025,7 +2341,7 @@ export class PaseoNativeClient {
             : workspace.name;
         }
         this.agentsMap.set(parsed.id, parsed);
-        this.emitAllDirectoryChanged();
+        this.scheduleDirectoryChanged();
         return parsed.id;
       }
     }
@@ -2040,14 +2356,14 @@ export class PaseoNativeClient {
         const ws = this.parseWorkspace(wsRec);
         if (ws.id.length > 0) {
           this.workspacesMap.set(ws.id, ws);
-          this.emitWorkspacesChanged();
+          this.scheduleDirectoryChanged();
         }
       }
     } else if (kind === 'remove') {
       const id = JsonHelper.str(payload, 'id');
       if (id.length > 0 && this.workspacesMap.has(id)) {
         this.workspacesMap.delete(id);
-        this.emitWorkspacesChanged();
+        this.scheduleDirectoryChanged();
       }
     }
   }
@@ -2065,7 +2381,7 @@ export class PaseoNativeClient {
             agent.projectName = prev.projectName;
           }
           this.agentsMap.set(agent.id, agent);
-          this.emitAllDirectoryChanged();
+          this.scheduleDirectoryChanged();
           const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
           const isViewingThisAgent = inForeground && this.activeSubscribedAgentId === agent.id;
           const finishedFromRun = prev !== undefined && prev.status === 'running' &&
@@ -2114,7 +2430,7 @@ export class PaseoNativeClient {
       const agentId = JsonHelper.str(payload, 'agentId');
       if (agentId.length > 0 && this.agentsMap.has(agentId)) {
         this.agentsMap.delete(agentId);
-        this.emitAllDirectoryChanged();
+        this.scheduleDirectoryChanged();
       }
     }
   }
@@ -3116,11 +3432,29 @@ export class PaseoNativeClient {
     }
   }
 
+  private clearDirectoryEmitTimer(): void {
+    if (this.directoryEmitTimer >= 0) {
+      clearTimeout(this.directoryEmitTimer);
+      this.directoryEmitTimer = -1;
+    }
+  }
+
   private clearAllTimers(): void {
     this.clearHeartbeatTimer();
     this.clearReconnectTimer();
     this.clearLanFallbackTimer();
     this.clearRelayHelloRetryTimer();
+    this.clearDirectoryEmitTimer();
+  }
+
+  private scheduleDirectoryChanged(): void {
+    if (this.directoryEmitTimer >= 0) {
+      return;
+    }
+    this.directoryEmitTimer = setTimeout(() => {
+      this.directoryEmitTimer = -1;
+      this.emitAllDirectoryChanged();
+    }, 45);
   }
 
   private updateState(

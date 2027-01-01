@@ -23,10 +23,15 @@ import {
   WorkspaceSummary
 } from '../model/PaseoModels';
 import { FilePickerService } from '../service/FilePickerService';
+import {
+  ExtractedImageRef,
+  extractImageRefsFromText,
+  NativeImageCacheService
+} from '../service/NativeImageCacheService';
 import { NativeMarkdownView } from '../components/NativeMarkdownView';
 import { NativeImageView } from '../components/NativeImageView';
 import {
-  CreateSessionResult,
+  CreationTaskSnapshot,
   NativeConnectionState,
   PaseoClientListener,
   PaseoNativeClient,
@@ -46,11 +51,18 @@ export class NativeChatNavParam {
   agentId: string = '';
   initialTitle: string = '';
   focusPermission: boolean = false;
+  pendingTaskId: string = '';
 
-  constructor(agentId: string, initialTitle: string = '', focusPermission: boolean = false) {
+  constructor(
+    agentId: string,
+    initialTitle: string = '',
+    focusPermission: boolean = false,
+    pendingTaskId: string = ''
+  ) {
     this.agentId = agentId;
     this.initialTitle = initialTitle;
     this.focusPermission = focusPermission;
+    this.pendingTaskId = pendingTaskId;
   }
 }
 
@@ -110,11 +122,22 @@ export struct NativeChatPage {
   @State isSwitchingMode: boolean = false;
   @State isSwitchingProvider: boolean = false;
   @State inputText: string = '';
+  @State isComposerFocused: boolean = false;
   @State errorText: string = '';
   @State expandedKeys: Array<string> = [];
   @State toggledReasoningKeys: Array<string> = [];
   @State connStatus: string = 'connected';
   @State showChatControls: boolean = false;
+
+  // 新建会话/标签即时乐观进入与阶段状态
+  @State pendingCreationTaskId: string = '';
+  @State creationPhase: string = '';
+  @State creationStatusLabel: string = '';
+  @State creationErrorText: string = '';
+  @State pendingCreationTitle: string = '';
+  @State pendingCreationSubtitle: string = '';
+  private queuedPromptText: string = '';
+  private queuedAttachments: Array<PendingComposerAttachment> = [];
 
   // 统一单 bindSheet 控制器：'mode' | 'provider' | 'switcher' | 'new_tab' | 'new_session' | 'permissions' | 'chat_more'
   @State showActiveSheet: boolean = false;
@@ -138,13 +161,18 @@ export struct NativeChatPage {
 
   // 全屏图片预览 Lightbox 状态
   @State previewImageUri: string = '';
+  @State previewImageSource: string = '';
   @State previewImageAlt: string = '';
+  @State previewLoading: boolean = false;
+  @State previewErrorText: string = '';
+  @State isSavingPreviewImage: boolean = false;
   @State previewScale: number = 1;
   @State previewLastScale: number = 1;
   @State previewOffsetX: number = 0;
   @State previewOffsetY: number = 0;
   @State previewLastOffsetX: number = 0;
   @State previewLastOffsetY: number = 0;
+  private previewLoadSeq: number = 0;
 
   private olderEpoch: string = '';
   private olderSeq: number = -1;
@@ -210,6 +238,12 @@ export struct NativeChatPage {
           return;
         }
         this.removePermission(requestId);
+      },
+      onCreationTaskUpdated: (task: CreationTaskSnapshot) => {
+        if (task.taskId !== this.pendingCreationTaskId) {
+          return;
+        }
+        this.handlePendingCreationTaskUpdate(task);
       }
     };
     this.client.addListener(this.listener);
@@ -217,7 +251,11 @@ export struct NativeChatPage {
       this.client.fetchProvidersSnapshot().catch(() => {});
     }
     this.maybeAutoOpenPermissionSheet();
-    this.loadInitialTimeline();
+    if (this.navParam.pendingTaskId.length > 0 && this.currentAgentId.length === 0) {
+      this.attachPendingCreationTask(this.navParam.pendingTaskId);
+    } else {
+      this.loadInitialTimeline();
+    }
   }
 
   aboutToDisappear(): void {
@@ -647,10 +685,174 @@ export struct NativeChatPage {
     this.showActiveSheet = false;
   }
 
+  private attachPendingCreationTask(taskId: string): void {
+    const task = this.client.getCreationTask(taskId);
+    this.pendingCreationTaskId = taskId;
+    this.isLoading = false;
+    this.errorText = '';
+    this.hasOlder = false;
+    this.timeline = [];
+    this.pendingPermissions = [];
+    this.availableCommands = [];
+    this.fileSuggestions = [];
+    this.composerPopupMode = '';
+    this.composerQuery = '';
+    this.activeTokenStart = -1;
+    this.expandedKeys = [];
+    this.toggledReasoningKeys = [];
+    this.olderEpoch = '';
+    this.olderSeq = -1;
+    this.queuedPromptText = '';
+    this.queuedAttachments = [];
+    this.resetRateTrackingForAgentSwitch();
+
+    if (!task) {
+      this.creationPhase = 'failed';
+      this.creationStatusLabel = '创建任务已失效';
+      this.creationErrorText = '未找到对应的创建任务，请返回重试。';
+      return;
+    }
+
+    this.pendingCreationTitle = task.workspaceName.length > 0
+      ? task.workspaceName
+      : (this.navParam.initialTitle.length > 0 ? this.navParam.initialTitle : '新会话');
+    const subParts: Array<string> = [];
+    if (task.provider.length > 0) {
+      subParts.push(task.provider);
+    }
+    if (task.modelId.length > 0) {
+      subParts.push(task.modelId);
+    }
+    this.pendingCreationSubtitle = subParts.join(' · ');
+
+    if (task.initialPrompt.length > 0) {
+      this.timeline = [
+        new TimelineMessageItem(
+          `opt_u_init_${Date.now()}`,
+          0,
+          0,
+          'user',
+          task.initialPrompt,
+          '你',
+          '',
+          '',
+          '',
+          '',
+          new Date().toISOString()
+        )
+      ];
+    }
+    this.handlePendingCreationTaskUpdate(task);
+  }
+
+  private handlePendingCreationTaskUpdate(task: CreationTaskSnapshot): void {
+    if (task.workspaceName.length > 0) {
+      this.pendingCreationTitle = task.workspaceName;
+    }
+    this.creationPhase = task.phase;
+    this.creationStatusLabel = task.statusLabel;
+    this.creationErrorText = task.errorMessage;
+
+    if (task.phase === 'failed') {
+      this.isCreatingItem = false;
+      return;
+    }
+
+    if (task.agentId.length > 0) {
+      this.bindResolvedCreationTask(task);
+    }
+  }
+
+  private bindResolvedCreationTask(task: CreationTaskSnapshot): void {
+    const resolvedAgentId = task.agentId;
+    if (resolvedAgentId.length === 0) {
+      return;
+    }
+    const hadInitialPrompt = task.initialPrompt.length > 0;
+    this.pendingCreationTaskId = '';
+    this.creationPhase = '';
+    this.creationStatusLabel = '';
+    this.creationErrorText = '';
+    this.isCreatingItem = false;
+    this.currentAgentId = resolvedAgentId;
+    this.isLoading = false;
+    this.errorText = '';
+    this.refreshPinState();
+    this.syncCurrentAgentFromCache();
+    this.maybeAutoOpenPermissionSheet();
+
+    // 立即订阅实时流与拉取命令，避免新会话出现整屏“正在加载对话记录...”白屏闪烁
+    this.client.setTimelineSubscription([resolvedAgentId]).catch((err: Error) => {
+      hilog.warn(DOMAIN, TAG, 'subscribe new agent timeline warning: %{public}s', err.message);
+    });
+    this.loadAgentCommands(true);
+    this.startObservatoryPolling();
+
+    // 若携带首条初始指令，静默后台同步一次时间线以对齐服务端 seq；空白会话直接跳过冗余拉取
+    if (hadInitialPrompt) {
+      this.client.fetchAgentTimeline(resolvedAgentId, 30)
+        .then((res) => {
+          if (resolvedAgentId !== this.currentAgentId) {
+            return;
+          }
+          if (res.agent) {
+            this.agent = res.agent;
+            this.pendingPermissions = this.clonePermissions(res.agent.pendingPermissions);
+            this.selectedProviderId = res.agent.provider;
+            this.syncUsageAndMetricsFromAgent(res.agent);
+            this.refreshWorkspaceAndSiblings();
+          }
+          if (res.entries.length > 0) {
+            this.timeline = res.entries;
+            this.syncLatestPlanFromTimeline(res.entries);
+            this.hasOlder = res.hasOlder;
+            this.olderEpoch = res.startCursorEpoch;
+            this.olderSeq = res.startCursorSeq;
+            this.scrollToBottom();
+          }
+        })
+        .catch(() => {});
+    }
+
+    // 若用户在初始化期间已提前发送了一条消息，自动无缝发出
+    if (this.queuedPromptText.length > 0 || this.queuedAttachments.length > 0) {
+      const promptToSend = this.queuedPromptText;
+      const filesToSend = this.queuedAttachments;
+      this.queuedPromptText = '';
+      this.queuedAttachments = [];
+      this.isSending = true;
+      this.turnStartMs = Date.now();
+      this.client.sendAgentMessage(resolvedAgentId, promptToSend, filesToSend)
+        .then(() => {
+          this.isSending = false;
+        })
+        .catch((err: Error) => {
+          this.isSending = false;
+          this.inputText = promptToSend;
+          this.pendingAttachments = filesToSend;
+          this.showToast(`发送失败：${err.message}`);
+        });
+    }
+  }
+
+  private retryPendingCreation(): void {
+    if (this.pendingCreationTaskId.length === 0) {
+      return;
+    }
+    const retried = this.client.retryCreationTask(this.pendingCreationTaskId);
+    if (retried) {
+      this.handlePendingCreationTaskUpdate(retried);
+    }
+  }
+
   private switchToAgentId(agentId: string): void {
     if (agentId.length === 0 || agentId === this.currentAgentId) {
       return;
     }
+    this.pendingCreationTaskId = '';
+    this.creationPhase = '';
+    this.creationStatusLabel = '';
+    this.creationErrorText = '';
     this.currentAgentId = agentId;
     this.timeline = [];
     this.pendingPermissions = [];
@@ -784,29 +986,18 @@ export struct NativeChatPage {
     const providerId = this.createProviderId.length > 0
       ? this.createProviderId
       : (this.agent && this.agent.provider.length > 0 ? this.agent.provider : 'claude');
-    this.isCreatingItem = true;
-    this.client.createAgentInWorkspace(
+    const task = this.client.startAgentTabCreation(
       ws,
       providerId,
       this.createModelId,
       this.createModeId,
       this.createPromptText,
       this.createTitleText
-    )
-      .then((newAgentId: string) => {
-        this.isCreatingItem = false;
-        this.closeBottomSheet();
-        if (newAgentId.length > 0) {
-          this.showToast('已在当前会话新建标签');
-          this.switchToAgentId(newAgentId);
-        } else {
-          this.showToast('标签已创建');
-        }
-      })
-      .catch((err: Error) => {
-        this.isCreatingItem = false;
-        this.showToast(`新建标签失败：${err.message}`);
-      });
+    );
+    this.closeBottomSheet();
+    this.currentAgentId = '';
+    this.agent = null;
+    this.attachPendingCreationTask(task.taskId);
   }
 
   private submitCreateNewSessionFromChat(): void {
@@ -818,8 +1009,7 @@ export struct NativeChatPage {
     const providerId = this.createProviderId.length > 0
       ? this.createProviderId
       : (this.agent && this.agent.provider.length > 0 ? this.agent.provider : 'claude');
-    this.isCreatingItem = true;
-    this.client.createWorkspaceSession(
+    const task = this.client.startWorkspaceSessionCreation(
       ws.projectId,
       projectRoot,
       this.createIsolation,
@@ -828,21 +1018,13 @@ export struct NativeChatPage {
       this.createModelId,
       this.createModeId,
       this.createPromptText
-    )
-      .then((res: CreateSessionResult) => {
-        this.isCreatingItem = false;
-        this.closeBottomSheet();
-        if (res.agentId.length > 0) {
-          this.showToast('已切换到新建的独立会话');
-          this.switchToAgentId(res.agentId);
-        } else {
-          this.showToast('独立会话已创建');
-        }
-      })
-      .catch((err: Error) => {
-        this.isCreatingItem = false;
-        this.showToast(`新建会话失败：${err.message}`);
-      });
+    );
+    this.closeBottomSheet();
+    this.currentAgentId = '';
+    this.agent = null;
+    this.currentWorkspace = null;
+    this.siblingAgents = [];
+    this.attachPendingCreationTask(task.taskId);
   }
 
   private clonePermissions(list: Array<PermissionRequestItem>): Array<PermissionRequestItem> {
@@ -1617,6 +1799,19 @@ export struct NativeChatPage {
     this.timeline = next;
     this.scrollToBottom();
 
+    // 若会话仍在后台初始化，先暂存待发消息，Agent 就绪后自动发出
+    if (this.currentAgentId.length === 0 && this.pendingCreationTaskId.length > 0) {
+      this.queuedPromptText = this.queuedPromptText.length > 0
+        ? `${this.queuedPromptText}\n${promptToSend}`
+        : promptToSend;
+      for (let i = 0; i < filesToSend.length; i++) {
+        this.queuedAttachments.push(filesToSend[i]);
+      }
+      this.isSending = false;
+      this.showToast('已排队，会话就绪后将自动发送');
+      return;
+    }
+
     this.client.sendAgentMessage(this.currentAgentId, promptToSend, filesToSend)
       .then(() => {
         this.isSending = false;
@@ -1762,19 +1957,75 @@ export struct NativeChatPage {
     if (uri.trim().length === 0) {
       return;
     }
+    this.previewLoadSeq += 1;
+    this.previewImageSource = uri;
     this.previewImageUri = uri;
     this.previewImageAlt = alt;
+    this.previewLoading = false;
+    this.previewErrorText = '';
     this.previewScale = 1;
     this.previewLastScale = 1;
     this.previewOffsetX = 0;
     this.previewOffsetY = 0;
     this.previewLastOffsetX = 0;
     this.previewLastOffsetY = 0;
+  }
+
+  private openImageSourcePreview(source: string, alt: string = '', forceRefresh: boolean = false): void {
+    const trimmed = source.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    this.previewLoadSeq += 1;
+    const seq = this.previewLoadSeq;
+    const wsRoot = this.getEffectiveWorkspaceCwd();
+    this.previewImageSource = trimmed;
+    this.previewImageAlt = alt.length > 0 ? alt : '图片预览';
+    this.previewScale = 1;
+    this.previewLastScale = 1;
+    this.previewOffsetX = 0;
+    this.previewOffsetY = 0;
+    this.previewLastOffsetX = 0;
+    this.previewLastOffsetY = 0;
+    this.previewErrorText = '';
+
+    if (!forceRefresh) {
+      const cached = NativeImageCacheService.getInstance().peekCachedUri(trimmed, wsRoot);
+      if (cached.length > 0) {
+        this.previewImageUri = cached;
+        this.previewLoading = false;
+        return;
+      }
+    }
+
+    this.previewImageUri = '';
+    this.previewLoading = true;
+    NativeImageCacheService.getInstance()
+      .resolveImageUri(trimmed, wsRoot, '', forceRefresh)
+      .then((uri: string) => {
+        if (seq !== this.previewLoadSeq) {
+          return;
+        }
+        this.previewImageUri = uri;
+        this.previewLoading = false;
+        this.previewErrorText = '';
+      })
+      .catch((err: Error) => {
+        if (seq !== this.previewLoadSeq) {
+          return;
+        }
+        this.previewLoading = false;
+        this.previewErrorText = err.message && err.message.length > 0 ? err.message : '图片加载失败';
+      });
   }
 
   private closeImagePreview(): void {
+    this.previewLoadSeq += 1;
     this.previewImageUri = '';
+    this.previewImageSource = '';
     this.previewImageAlt = '';
+    this.previewLoading = false;
+    this.previewErrorText = '';
     this.previewScale = 1;
     this.previewLastScale = 1;
     this.previewOffsetX = 0;
@@ -1783,17 +2034,98 @@ export struct NativeChatPage {
     this.previewLastOffsetY = 0;
   }
 
-  private togglePreviewZoom(): void {
-    if (this.previewScale > 1.2) {
+  private getTimelineItemImages(item: TimelineMessageItem): Array<ExtractedImageRef> {
+    if (item.kind === 'tool') {
+      const combined = item.detailText.length > 0 ? `${item.text}\n${item.detailText}` : item.text;
+      return extractImageRefsFromText(combined);
+    }
+    if (item.kind === 'reasoning') {
+      return extractImageRefsFromText(item.text);
+    }
+    return [];
+  }
+
+  private getBareReasoningImages(text: string): Array<ExtractedImageRef> {
+    const all = extractImageRefsFromText(text);
+    if (all.length === 0) {
+      return [];
+    }
+    // 剔除已经被 Markdown 语法 [label](url) / ![alt](url) 内嵌展示过的图片，避免展开时重复渲染
+    const withoutMdLinks = text.replace(/!?\[[^\]]*\]\([^)\r\n]+\)/g, ' ');
+    return extractImageRefsFromText(withoutMdLinks);
+  }
+
+  private handleSavePreviewImageToGallery(result: SaveButtonOnClickResult): void {
+    if (this.isSavingPreviewImage) {
+      return;
+    }
+    if (result !== SaveButtonOnClickResult.SUCCESS) {
+      this.showToast('相册保存授权未通过，请重试');
+      return;
+    }
+    if (!this.abilityContext) {
+      this.showToast('系统上下文未就绪');
+      return;
+    }
+    if (this.previewImageUri.length === 0) {
+      this.showToast('图片尚未加载完成');
+      return;
+    }
+    this.isSavingPreviewImage = true;
+    NativeImageCacheService.getInstance()
+      .saveImageToGallery(this.abilityContext, this.previewImageUri, this.previewImageAlt)
+      .then(() => {
+        this.isSavingPreviewImage = false;
+        this.showToast('已保存到手机相册');
+      })
+      .catch((err: Error) => {
+        this.isSavingPreviewImage = false;
+        const msg = err.message && err.message.length > 0 ? err.message : '保存失败';
+        this.showToast(`保存失败：${msg}`);
+      });
+  }
+
+  private resetPreviewZoom(): void {
+    try {
+      this.getUIContext().animateTo({ duration: 200, curve: Curve.EaseOut }, () => {
+        this.previewScale = 1;
+        this.previewLastScale = 1;
+        this.previewOffsetX = 0;
+        this.previewOffsetY = 0;
+        this.previewLastOffsetX = 0;
+        this.previewLastOffsetY = 0;
+      });
+    } catch (_e) {
       this.previewScale = 1;
       this.previewLastScale = 1;
       this.previewOffsetX = 0;
       this.previewOffsetY = 0;
       this.previewLastOffsetX = 0;
       this.previewLastOffsetY = 0;
+    }
+  }
+
+  private handlePreviewSingleTap(): void {
+    if (this.previewScale > 1.05) {
+      this.resetPreviewZoom();
+      return;
+    }
+    this.closeImagePreview();
+  }
+
+  private togglePreviewZoom(): void {
+    if (this.previewScale > 1.2) {
+      this.resetPreviewZoom();
     } else {
-      this.previewScale = 2.4;
-      this.previewLastScale = 2.4;
+      try {
+        this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
+          this.previewScale = 2.4;
+          this.previewLastScale = 2.4;
+        });
+      } catch (_e) {
+        this.previewScale = 2.4;
+        this.previewLastScale = 2.4;
+      }
     }
   }
 
@@ -1803,6 +2135,9 @@ export struct NativeChatPage {
     }
     if (this.agent) {
       return this.agent.getDisplayTitle();
+    }
+    if (this.pendingCreationTitle.length > 0) {
+      return this.pendingCreationTitle;
     }
     return this.navParam.initialTitle.length > 0 ? this.navParam.initialTitle : 'Agent 会话';
   }
@@ -1822,6 +2157,9 @@ export struct NativeChatPage {
     }
     if (this.agent) {
       return this.agent.projectName.length > 0 ? this.agent.projectName : this.agent.getShortPath();
+    }
+    if (this.pendingCreationSubtitle.length > 0) {
+      return this.pendingCreationSubtitle;
     }
     return '';
   }
@@ -1913,6 +2251,12 @@ export struct NativeChatPage {
     if (this.pendingPermissions.length > 0) {
       return PaseoColors.WARNING;
     }
+    if (this.creationPhase === 'failed') {
+      return PaseoColors.DANGER;
+    }
+    if (this.pendingCreationTaskId.length > 0) {
+      return PaseoColors.ACCENT;
+    }
     if (!this.agent) {
       return PaseoColors.NEUTRAL_DOT;
     }
@@ -1932,6 +2276,12 @@ export struct NativeChatPage {
     if (this.pendingPermissions.length > 0) {
       return '待审批';
     }
+    if (this.creationPhase === 'failed') {
+      return '创建失败';
+    }
+    if (this.pendingCreationTaskId.length > 0) {
+      return this.creationStatusLabel.length > 0 ? this.creationStatusLabel : '初始化中';
+    }
     if (!this.agent) {
       return '加载中';
     }
@@ -1945,6 +2295,18 @@ export struct NativeChatPage {
       return '已结束';
     }
     return '空闲';
+  }
+
+  private hasSendableComposerContent(): boolean {
+    return this.inputText.trim().length > 0 || this.pendingAttachments.length > 0;
+  }
+
+  private hasTopComposerStatusStrip(): boolean {
+    return this.latestPlanSteps.length > 0 ||
+      this.tokenSpeedValue > 0 ||
+      this.isAgentRunning() ||
+      (this.currentUsage !== null && this.currentUsage.hasData()) ||
+      this.pendingPermissions.length > 0;
   }
 
   private getOrderedCreateProviders(): Array<ProviderSnapshotItem> {
@@ -3287,6 +3649,59 @@ export struct NativeChatPage {
   }
 
   @Builder
+  private extractedImagesStrip(images: Array<ExtractedImageRef>, keyPrefix: string, singleLarge: boolean = false) {
+    if (images.length === 1 && singleLarge) {
+      Column() {
+        NativeImageView({
+          source: images[0].url,
+          alt: images[0].alt,
+          workspaceRoot: this.getEffectiveWorkspaceCwd(),
+          compact: false,
+          onPreview: (uri: string, alt: string) => {
+            this.openImagePreview(uri, alt);
+          }
+        })
+      }
+      .width('100%')
+      .onClick(() => {
+        // 阻止冒泡到外层工具卡片展开/收起
+      })
+    } else if (images.length > 0) {
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(images, (img: ExtractedImageRef, iIdx: number) => {
+            Column({ space: 4 }) {
+              NativeImageView({
+                source: img.url,
+                alt: img.alt,
+                workspaceRoot: this.getEffectiveWorkspaceCwd(),
+                compact: true,
+                onPreview: (uri: string, alt: string) => {
+                  this.openImagePreview(uri, alt);
+                }
+              })
+              Text(img.alt)
+                .fontSize(10)
+                .fontColor(PaseoColors.TEXT_MUTED)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width(108)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .onClick(() => {
+              this.openImageSourcePreview(img.url, img.alt);
+            })
+          }, (img: ExtractedImageRef, iIdx: number) => `${keyPrefix}_eximg_${iIdx}_${img.url}`)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Start)
+      .width('100%')
+    }
+  }
+
+  @Builder
   private timelineRow(item: TimelineMessageItem) {
     if (item.kind === 'user') {
       Row() {
@@ -3373,9 +3788,12 @@ export struct NativeChatPage {
 
         NativeMarkdownView({
           content: item.text,
-          workspaceRoot: this.agent ? this.agent.cwd : '',
+          workspaceRoot: this.getEffectiveWorkspaceCwd(),
           onImageClick: (uri: string, alt: string) => {
             this.openImagePreview(uri, alt);
+          },
+          onImageSourceClick: (source: string, alt: string) => {
+            this.openImageSourcePreview(source, alt);
           }
         })
       }
@@ -3397,6 +3815,19 @@ export struct NativeChatPage {
           Text(item.subtitle)
             .fontSize(11)
             .fontColor(PaseoColors.TEXT_SUBTLE)
+          if (this.getTimelineItemImages(item).length > 0) {
+            Row({ space: 3 }) {
+              SymbolGlyph($r('sys.symbol.picture'))
+                .fontSize(10)
+                .fontColor([PaseoColors.ACCENT_TEXT])
+              Text(`${this.getTimelineItemImages(item).length} 图`)
+                .fontSize(10)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+            }
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+          }
           Blank()
           Text(this.isReasoningExpanded(item.key) ? '收起' : '展开')
             .fontSize(11)
@@ -3409,26 +3840,40 @@ export struct NativeChatPage {
         })
 
         if (this.isReasoningExpanded(item.key)) {
-          Row() {
-            Text(item.text)
-              .fontSize(13)
-              .lineHeight(20)
-              .fontColor(PaseoColors.TEXT_SECONDARY)
-              .width('100%')
+          Column({ space: 8 }) {
+            NativeMarkdownView({
+              content: item.text,
+              workspaceRoot: this.getEffectiveWorkspaceCwd(),
+              onImageClick: (uri: string, alt: string) => {
+                this.openImagePreview(uri, alt);
+              },
+              onImageSourceClick: (source: string, alt: string) => {
+                this.openImageSourcePreview(source, alt);
+              }
+            })
+            if (this.getBareReasoningImages(item.text).length > 0) {
+              this.extractedImagesStrip(this.getBareReasoningImages(item.text), `r_exp_${item.key}`, false)
+            }
           }
           .width('100%')
+          .alignItems(HorizontalAlign.Start)
           .padding({ left: 10, top: 2, bottom: 2 })
           .border({ width: { left: 2 }, color: PaseoColors.INDIGO_BORDER })
-        } else if (item.text.trim().length > 0) {
-          Text(this.getReasoningPreview(item.text))
-            .fontSize(12)
-            .fontColor(PaseoColors.TEXT_SUBTLE)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-            .onClick(() => {
-              this.toggleReasoningExpanded(item.key);
-            })
+        } else {
+          if (item.text.trim().length > 0) {
+            Text(this.getReasoningPreview(item.text))
+              .fontSize(12)
+              .fontColor(PaseoColors.TEXT_SUBTLE)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .onClick(() => {
+                this.toggleReasoningExpanded(item.key);
+              })
+          }
+          if (this.getTimelineItemImages(item).length > 0) {
+            this.extractedImagesStrip(this.getTimelineItemImages(item), `r_col_${item.key}`, false)
+          }
         }
       }
       .width('100%')
@@ -3461,11 +3906,27 @@ export struct NativeChatPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+          if (this.getTimelineItemImages(item).length > 0) {
+            Row({ space: 3 }) {
+              SymbolGlyph($r('sys.symbol.picture'))
+                .fontSize(10)
+                .fontColor([PaseoColors.ACCENT_TEXT])
+              Text(`${this.getTimelineItemImages(item).length} 图`)
+                .fontSize(10)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+            }
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+          }
           Text(this.isExpanded(item.key) ? '收起' : '详情')
             .fontSize(11)
             .fontColor(PaseoColors.ACCENT_TEXT)
         }
         .width('100%')
+        .onClick(() => {
+          this.toggleExpanded(item.key);
+        })
 
         if (item.text.length > 0) {
           Text(item.text)
@@ -3475,6 +3936,25 @@ export struct NativeChatPage {
             .width('100%')
             .maxLines(this.isExpanded(item.key) ? 40 : 2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .onClick(() => {
+              this.toggleExpanded(item.key);
+            })
+        }
+
+        if (this.getTimelineItemImages(item).length > 0) {
+          if (this.isExpanded(item.key) && this.getTimelineItemImages(item).length === 1) {
+            NativeImageView({
+              source: this.getTimelineItemImages(item)[0].url,
+              alt: this.getTimelineItemImages(item)[0].alt,
+              workspaceRoot: this.getEffectiveWorkspaceCwd(),
+              compact: false,
+              onPreview: (uri: string, alt: string) => {
+                this.openImagePreview(uri, alt);
+              }
+            })
+          } else {
+            this.extractedImagesStrip(this.getTimelineItemImages(item), `t_${item.key}`, false)
+          }
         }
 
         if (this.isExpanded(item.key) && item.detailText.length > 0) {
@@ -3495,9 +3975,6 @@ export struct NativeChatPage {
       .borderRadius(PaseoRadius.MD)
       .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
       .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
-      .onClick(() => {
-        this.toggleExpanded(item.key);
-      })
     } else if (item.kind === 'todo' && item.todoItems.length > 0) {
       Column({ space: 10 }) {
         Row({ space: 8 }) {
@@ -4098,12 +4575,58 @@ export struct NativeChatPage {
   private imageLightboxOverlay() {
     Stack({ alignContent: Alignment.Top }) {
       Column() {
-        Image(this.previewImageUri)
-          .width('100%')
-          .height('100%')
-          .objectFit(ImageFit.Contain)
-          .scale({ x: this.previewScale, y: this.previewScale })
-          .translate({ x: this.previewOffsetX, y: this.previewOffsetY })
+        if (this.previewLoading) {
+          Column({ space: 12 }) {
+            LoadingProgress()
+              .width(38)
+              .height(38)
+              .color(PaseoColors.ACCENT)
+            Text('正在从主机拉取原图…')
+              .fontSize(13)
+              .fontColor(PaseoColors.TEXT_SECONDARY)
+          }
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+        } else if (this.previewErrorText.length > 0) {
+          Column({ space: 12 }) {
+            SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+              .fontSize(32)
+              .fontColor([PaseoColors.DANGER])
+            Text('图片无法显示')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text(this.previewErrorText)
+              .fontSize(12)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .textAlign(TextAlign.Center)
+              .padding({ left: 28, right: 28 })
+            if (this.previewImageSource.length > 0) {
+              Button('重试加载')
+                .height(38)
+                .fontSize(13)
+                .fontColor('#FFFFFF')
+                .backgroundColor(PaseoColors.ACCENT_BG)
+                .borderRadius(PaseoRadius.MD)
+                .padding({ left: 16, right: 16 })
+                .onClick(() => {
+                  this.openImageSourcePreview(this.previewImageSource, this.previewImageAlt, true);
+                })
+            }
+          }
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+        } else if (this.previewImageUri.length > 0) {
+          Image(this.previewImageUri)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Contain)
+            .scale({ x: this.previewScale, y: this.previewScale })
+            .translate({ x: this.previewOffsetX, y: this.previewOffsetY })
+            .onError(() => {
+              this.previewErrorText = '图片解码失败';
+            })
+        }
       }
       .width('100%')
       .height('100%')
@@ -4111,10 +4634,16 @@ export struct NativeChatPage {
       .backgroundColor(PaseoColors.BG_SCRIM)
       .gesture(
         GestureGroup(GestureMode.Parallel,
-          TapGesture({ count: 2 })
-            .onAction(() => {
-              this.togglePreviewZoom();
-            }),
+          GestureGroup(GestureMode.Exclusive,
+            TapGesture({ count: 2 })
+              .onAction(() => {
+                this.togglePreviewZoom();
+              }),
+            TapGesture({ count: 1 })
+              .onAction(() => {
+                this.handlePreviewSingleTap();
+              })
+          ),
           PinchGesture({ fingers: 2 })
             .onActionUpdate((event: GestureEvent) => {
               const next = Math.max(1, Math.min(4, this.previewLastScale * event.scale));
@@ -4163,12 +4692,7 @@ export struct NativeChatPage {
             .borderRadius(PaseoRadius.SM)
             .padding({ left: 10, right: 10 })
             .onClick(() => {
-              this.previewScale = 1;
-              this.previewLastScale = 1;
-              this.previewOffsetX = 0;
-              this.previewOffsetY = 0;
-              this.previewLastOffsetX = 0;
-              this.previewLastOffsetY = 0;
+              this.resetPreviewZoom();
             })
         }
 
@@ -4187,6 +4711,41 @@ export struct NativeChatPage {
       .width('100%')
       .padding({ left: 16, right: 16, top: this.safeTop + 10, bottom: 12 })
       .backgroundColor('#9904070D')
+
+      if (!this.previewLoading && this.previewErrorText.length === 0 && this.previewImageUri.length > 0) {
+        Column({ space: 10 }) {
+          Row({ space: 10 }) {
+            SaveButton({
+              icon: SaveIconStyle.LINES,
+              text: SaveDescription.SAVE_IMAGE,
+              buttonType: ButtonType.Capsule
+            })
+              .height(38)
+              .fontSize(13)
+              .iconSize(15)
+              .fontColor('#FFFFFF')
+              .iconColor('#FFFFFF')
+              .backgroundColor(PaseoColors.ACCENT_BG)
+              .padding({ left: 16, right: 16 })
+              .onClick((_event: ClickEvent, result: SaveButtonOnClickResult) => {
+                this.handleSavePreviewImageToGallery(result);
+              })
+
+            Text(this.previewScale > 1.05 ? '轻点还原 · 双击缩放' : '轻点收起 · 双击放大')
+              .fontSize(11)
+              .fontColor(PaseoColors.TEXT_SECONDARY)
+              .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+              .borderRadius(PaseoRadius.PILL)
+              .backgroundColor('#CC0B1220')
+              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          }
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .position({ x: 0, y: '100%' })
+        .markAnchor({ x: 0, y: 66 + this.safeBottom })
+      }
     }
     .width('100%')
     .height('100%')
@@ -4440,7 +4999,9 @@ export struct NativeChatPage {
               }
               .scrollable(ScrollDirection.Horizontal)
               .scrollBar(BarState.Off)
+              .align(Alignment.Start)
               .width('100%')
+              .padding({ left: 2, right: 2 })
             }
           }
           .width('100%')
@@ -4551,7 +5112,83 @@ export struct NativeChatPage {
                 }
               }
 
-              if (this.timeline.length === 0) {
+              if (this.pendingCreationTaskId.length > 0) {
+                ListItem() {
+                  if (this.creationPhase === 'failed') {
+                    Column({ space: 10 }) {
+                      Row({ space: 8 }) {
+                        SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                          .fontSize(18)
+                          .fontColor([PaseoColors.DANGER])
+                        Text('创建会话失败')
+                          .fontSize(PaseoType.BODY)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(PaseoColors.TEXT_PRIMARY)
+                      }
+                      .width('100%')
+
+                      Text(this.creationErrorText.length > 0 ? this.creationErrorText : '网络或服务端异常，请重试')
+                        .fontSize(12)
+                        .fontColor(PaseoColors.DANGER_TEXT)
+                        .width('100%')
+
+                      Row({ space: 8 }) {
+                        Button('返回')
+                          .height(36)
+                          .fontSize(13)
+                          .fontColor(PaseoColors.TEXT_SECONDARY)
+                          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                          .borderRadius(PaseoRadius.MD)
+                          .onClick(() => {
+                            this.pathStack.pop();
+                          })
+
+                        Button('重试创建')
+                          .height(36)
+                          .fontSize(13)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor('#FFFFFF')
+                          .backgroundColor(PaseoColors.ACCENT_BG)
+                          .borderRadius(PaseoRadius.MD)
+                          .onClick(() => {
+                            this.retryPendingCreation();
+                          })
+                      }
+                      .width('100%')
+                    }
+                    .width('100%')
+                    .padding(14)
+                    .borderRadius(PaseoRadius.LG)
+                    .backgroundColor(PaseoColors.DANGER_BG)
+                    .border({ width: 1, color: PaseoColors.DANGER_BORDER })
+                  } else {
+                    Row({ space: 10 }) {
+                      LoadingProgress()
+                        .width(18)
+                        .height(18)
+                        .color(PaseoColors.ACCENT)
+                      Column({ space: 2 }) {
+                        Text(this.creationStatusLabel.length > 0 ? this.creationStatusLabel : '正在初始化新会话…')
+                          .fontSize(13)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(PaseoColors.TEXT_PRIMARY)
+                        Text('已进入会话，现在就可以直接输入指令，就绪后自动发出')
+                          .fontSize(11)
+                          .fontColor(PaseoColors.TEXT_MUTED)
+                      }
+                      .alignItems(HorizontalAlign.Start)
+                      .layoutWeight(1)
+                    }
+                    .width('100%')
+                    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+                    .borderRadius(PaseoRadius.LG)
+                    .backgroundColor(PaseoColors.BG_CARD)
+                    .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+                  }
+                }
+              }
+
+              if (this.timeline.length === 0 && this.pendingCreationTaskId.length === 0) {
                 ListItem() {
                   Column({ space: 8 }) {
                     SymbolGlyph($r('sys.symbol.wand_and_stars'))
@@ -4583,78 +5220,14 @@ export struct NativeChatPage {
             .edgeEffect(EdgeEffect.Spring)
           }
 
-          // 底部输入停靠区
+          // 底部输入停靠区（UI/UX Pro Max · 统一悬浮双层全宽输入卡片，参考 ChatGPT / Claude / Cursor / Paseo Official）
           Column({ space: 8 }) {
-            // 浮动 @files / /commands / /skills 自动补全面板
+            // 浮动 @files / /commands / /skills / Plan / Metrics 面板
             if (this.composerPopupMode.length > 0) {
               this.composerAutocompletePanel()
             }
 
-            if (this.pendingAttachments.length > 0) {
-              Scroll() {
-                Row({ space: 8 }) {
-                  ForEach(this.pendingAttachments, (att: PendingComposerAttachment) => {
-                    Row({ space: 8 }) {
-                      if (att.isImage && att.uri.length > 0) {
-                        Image(att.uri)
-                          .width(42)
-                          .height(42)
-                          .objectFit(ImageFit.Cover)
-                          .borderRadius(8)
-                          .onClick(() => {
-                            this.openImagePreview(att.uri, att.fileName);
-                          })
-                      } else {
-                        Row() {
-                          SymbolGlyph($r('sys.symbol.doc_text'))
-                            .fontSize(18)
-                            .fontColor([PaseoColors.ACCENT_TEXT])
-                        }
-                        .width(34)
-                        .height(34)
-                        .justifyContent(FlexAlign.Center)
-                        .borderRadius(8)
-                        .backgroundColor(PaseoColors.ACCENT_SOFT)
-                      }
-                      Column({ space: 2 }) {
-                        Text(att.fileName)
-                          .fontSize(12)
-                          .fontColor(PaseoColors.TEXT_PRIMARY)
-                          .maxLines(1)
-                          .constraintSize({ maxWidth: 112 })
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        Text(att.getSizeLabel())
-                          .fontSize(10)
-                          .fontColor(PaseoColors.TEXT_MUTED)
-                      }
-                      .alignItems(HorizontalAlign.Start)
-
-                      Row() {
-                        SymbolGlyph($r('sys.symbol.xmark'))
-                          .fontSize(12)
-                          .fontColor([PaseoColors.DANGER_TEXT])
-                      }
-                      .width(26)
-                      .height(26)
-                      .justifyContent(FlexAlign.Center)
-                      .borderRadius(6)
-                      .backgroundColor(PaseoColors.DANGER_BG)
-                      .onClick(() => {
-                        this.removeAttachment(att.id);
-                      })
-                    }
-                    .padding({ left: 6, right: 6, top: 6, bottom: 6 })
-                    .borderRadius(PaseoRadius.MD)
-                    .backgroundColor(PaseoColors.BG_CARD)
-                    .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-                  }, (att: PendingComposerAttachment) => att.id)
-                }
-              }
-              .scrollable(ScrollDirection.Horizontal)
-              .scrollBar(BarState.Off)
-              .width('100%')
-            }
-
+            // 展开式附件选择栏（点击左下角 + 按钮后弹出）
             if (this.showAttachMenu) {
               Row({ space: 10 }) {
                 Row({ space: 6 }) {
@@ -4667,10 +5240,10 @@ export struct NativeChatPage {
                     .fontColor(PaseoColors.TEXT_PRIMARY)
                 }
                 .layoutWeight(1)
-                .height(40)
+                .height(42)
                 .justifyContent(FlexAlign.Center)
-                .borderRadius(PaseoRadius.MD)
-                .backgroundColor(PaseoColors.BG_CARD)
+                .borderRadius(PaseoRadius.LG)
+                .backgroundColor(PaseoColors.BG_COMPOSER)
                 .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
                 .onClick(() => {
                   this.pickImages();
@@ -4686,10 +5259,10 @@ export struct NativeChatPage {
                     .fontColor(PaseoColors.TEXT_PRIMARY)
                 }
                 .layoutWeight(1)
-                .height(40)
+                .height(42)
                 .justifyContent(FlexAlign.Center)
-                .borderRadius(PaseoRadius.MD)
-                .backgroundColor(PaseoColors.BG_CARD)
+                .borderRadius(PaseoRadius.LG)
+                .backgroundColor(PaseoColors.BG_COMPOSER)
                 .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
                 .onClick(() => {
                   this.pickDocuments();
@@ -4698,278 +5271,386 @@ export struct NativeChatPage {
               .width('100%')
             }
 
-            // 快捷状态与触发条：上下文 % / 计划 x/y / Tokens 速率 / @files / /commands / /skills / 待审批
-            Scroll() {
-              Row({ space: 6 }) {
-                if (this.latestPlanSteps.length > 0) {
-                  Row({ space: 5 }) {
-                    SymbolGlyph($r('sys.symbol.list_checkmark'))
-                      .fontSize(12)
-                      .fontColor([
-                        this.composerPopupMode === 'plan'
-                          ? '#FFFFFF'
-                          : (this.getPlanCompletedCount(this.latestPlanSteps) === this.latestPlanSteps.length
-                            ? PaseoColors.SUCCESS_TEXT
-                            : PaseoColors.TEXT_SECONDARY)
-                      ])
-                    Text(`计划 ${this.getPlanCompletedCount(this.latestPlanSteps)}/${this.latestPlanSteps.length}`)
-                      .fontSize(11)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(this.composerPopupMode === 'plan' ? '#FFFFFF' : PaseoColors.TEXT_PRIMARY)
-                    SymbolGlyph(this.composerPopupMode === 'plan' ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_up'))
-                      .fontSize(10)
-                      .fontColor([this.composerPopupMode === 'plan' ? '#FFFFFF' : PaseoColors.TEXT_MUTED])
+            // 轻量遥测与任务状态条（仅存在计划 / 速率 / 上下文 / 待审批时显示，空闲时零干扰）
+            if (this.hasTopComposerStatusStrip()) {
+              Scroll() {
+                Row({ space: 6 }) {
+                  if (this.latestPlanSteps.length > 0) {
+                    Row({ space: 5 }) {
+                      SymbolGlyph($r('sys.symbol.list_checkmark'))
+                        .fontSize(11)
+                        .fontColor([
+                          this.composerPopupMode === 'plan'
+                            ? '#FFFFFF'
+                            : (this.getPlanCompletedCount(this.latestPlanSteps) === this.latestPlanSteps.length
+                              ? PaseoColors.SUCCESS_TEXT
+                              : PaseoColors.TEXT_SECONDARY)
+                        ])
+                      Text(`计划 ${this.getPlanCompletedCount(this.latestPlanSteps)}/${this.latestPlanSteps.length}`)
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.composerPopupMode === 'plan' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                      SymbolGlyph(this.composerPopupMode === 'plan' ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_up'))
+                        .fontSize(10)
+                        .fontColor([this.composerPopupMode === 'plan' ? '#FFFFFF' : PaseoColors.TEXT_MUTED])
+                    }
+                    .height(26)
+                    .padding({ left: 9, right: 9 })
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(this.composerPopupMode === 'plan' ? PaseoColors.SUCCESS_BORDER : PaseoColors.BG_SURFACE)
+                    .border({
+                      width: 1,
+                      color: this.composerPopupMode === 'plan' ? PaseoColors.SUCCESS : PaseoColors.BORDER_SUBTLE
+                    })
+                    .onClick(() => {
+                      this.togglePlanPopup();
+                    })
                   }
-                  .height(28)
-                  .padding({ left: 9, right: 9 })
-                  .borderRadius(PaseoRadius.PILL)
-                  .backgroundColor(this.composerPopupMode === 'plan' ? PaseoColors.SUCCESS_BORDER : PaseoColors.BG_CARD)
-                  .border({
-                    width: 1,
-                    color: this.composerPopupMode === 'plan' ? PaseoColors.SUCCESS : PaseoColors.BORDER_DEFAULT
-                  })
-                  .onClick(() => {
-                    this.togglePlanPopup();
-                  })
-                }
 
-                if (this.tokenSpeedValue > 0 || this.isAgentRunning() || (this.currentUsage && this.currentUsage.hasData())) {
-                  Row({ space: 4 }) {
-                    SymbolGlyph($r('sys.symbol.bolt'))
-                      .fontSize(12)
-                      .fontColor([
-                        this.composerPopupMode === 'metrics'
-                          ? '#FFFFFF'
-                          : (this.isAgentRunning() ? PaseoColors.WARNING : PaseoColors.TEXT_SECONDARY)
-                      ])
-                    Text(
-                      this.tokenSpeedValue > 0
-                        ? this.formatTokenSpeedLabel()
-                        : (this.isAgentRunning()
-                          ? '测速中…'
-                          : (this.currentUsage && this.currentUsage.getContextPercent() >= 0
-                            ? `${this.currentUsage.getContextPercent()}%`
-                            : `${this.formatCompactTokens(this.currentUsage ? this.currentUsage.outputTokens : 0)} tok`))
-                    )
-                      .fontSize(11)
-                      .fontFamily('monospace')
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(this.composerPopupMode === 'metrics' ? '#FFFFFF' : PaseoColors.TEXT_PRIMARY)
-                  }
-                  .height(28)
-                  .padding({ left: 9, right: 10 })
-                  .borderRadius(PaseoRadius.PILL)
-                  .backgroundColor(this.composerPopupMode === 'metrics' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-                  .border({
-                    width: 1,
-                    color: this.composerPopupMode === 'metrics'
-                      ? PaseoColors.ACCENT
-                      : (this.isAgentRunning() ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_DEFAULT)
-                  })
-                  .onClick(() => {
-                    this.toggleMetricsPopup();
-                  })
-                }
-
-                if (this.currentUsage && this.currentUsage.getContextPercent() >= 0 && (this.tokenSpeedValue > 0 || this.isAgentRunning())) {
-                  Row({ space: 3 }) {
-                    Text(`${this.currentUsage.getContextPercent()}%`)
-                      .fontSize(11)
-                      .fontFamily('monospace')
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(
-                        this.currentUsage.getContextPercent() >= 85
-                          ? PaseoColors.DANGER_TEXT
-                          : (this.currentUsage.getContextPercent() >= 65 ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
+                  if (this.tokenSpeedValue > 0 || this.isAgentRunning() || (this.currentUsage && this.currentUsage.hasData())) {
+                    Row({ space: 4 }) {
+                      SymbolGlyph($r('sys.symbol.bolt'))
+                        .fontSize(11)
+                        .fontColor([
+                          this.composerPopupMode === 'metrics'
+                            ? '#FFFFFF'
+                            : (this.isAgentRunning() ? PaseoColors.WARNING : PaseoColors.TEXT_MUTED)
+                        ])
+                      Text(
+                        this.tokenSpeedValue > 0
+                          ? this.formatTokenSpeedLabel()
+                          : (this.isAgentRunning()
+                            ? '测速中…'
+                            : (this.currentUsage && this.currentUsage.getContextPercent() >= 0
+                              ? `${this.currentUsage.getContextPercent()}%`
+                              : `${this.formatCompactTokens(this.currentUsage ? this.currentUsage.outputTokens : 0)} tok`))
                       )
+                        .fontSize(11)
+                        .fontFamily('monospace')
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.composerPopupMode === 'metrics' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                    }
+                    .height(26)
+                    .padding({ left: 9, right: 10 })
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(this.composerPopupMode === 'metrics' ? PaseoColors.ACCENT_BG : PaseoColors.BG_SURFACE)
+                    .border({
+                      width: 1,
+                      color: this.composerPopupMode === 'metrics'
+                        ? PaseoColors.ACCENT
+                        : (this.isAgentRunning() ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_SUBTLE)
+                    })
+                    .onClick(() => {
+                      this.toggleMetricsPopup();
+                    })
                   }
-                  .height(28)
-                  .padding({ left: 8, right: 8 })
-                  .borderRadius(PaseoRadius.PILL)
-                  .backgroundColor(PaseoColors.BG_CARD)
-                  .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
-                  .onClick(() => {
-                    this.toggleMetricsPopup();
-                  })
-                }
 
-                // 紧凑触发胶囊：@files / /commands&skills（一屏内完整呈现，不挤占计划与速率空间）
-                Row({ space: 3 }) {
-                  Text('@')
-                    .fontSize(12)
-                    .fontFamily('monospace')
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(this.composerPopupMode === 'files' ? '#FFFFFF' : PaseoColors.TEAL_TEXT)
-                  Text('文件')
-                    .fontSize(11)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.composerPopupMode === 'files' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
-                }
-                .height(28)
-                .padding({ left: 8, right: 9 })
-                .borderRadius(PaseoRadius.PILL)
-                .backgroundColor(this.composerPopupMode === 'files' ? PaseoColors.TEAL_BORDER : PaseoColors.BG_CARD)
-                .border({
-                  width: 1,
-                  color: this.composerPopupMode === 'files' ? PaseoColors.TEAL : PaseoColors.BORDER_SUBTLE
-                })
-                .onClick(() => {
-                  this.triggerQuickPopup('files');
-                })
-
-                Row({ space: 3 }) {
-                  Text('/')
-                    .fontSize(12)
-                    .fontFamily('monospace')
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(
-                      (this.composerPopupMode === 'slash_all' || this.composerPopupMode === 'commands' || this.composerPopupMode === 'skills')
-                        ? '#FFFFFF'
-                        : PaseoColors.ACCENT_TEXT
-                    )
-                  Text(
-                    this.availableCommands.length > 0
-                      ? `指令 ${this.availableCommands.length}`
-                      : '指令/技能'
-                  )
-                    .fontSize(11)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(
-                      (this.composerPopupMode === 'slash_all' || this.composerPopupMode === 'commands' || this.composerPopupMode === 'skills')
-                        ? '#FFFFFF'
-                        : PaseoColors.TEXT_SECONDARY
-                    )
-                }
-                .height(28)
-                .padding({ left: 8, right: 9 })
-                .borderRadius(PaseoRadius.PILL)
-                .backgroundColor(
-                  (this.composerPopupMode === 'slash_all' || this.composerPopupMode === 'commands' || this.composerPopupMode === 'skills')
-                    ? PaseoColors.ACCENT_BG
-                    : PaseoColors.BG_CARD
-                )
-                .border({
-                  width: 1,
-                  color: (this.composerPopupMode === 'slash_all' || this.composerPopupMode === 'commands' || this.composerPopupMode === 'skills')
-                    ? PaseoColors.ACCENT
-                    : PaseoColors.BORDER_SUBTLE
-                })
-                .onClick(() => {
-                  this.triggerQuickPopup('slash_all');
-                })
-
-                if (this.pendingPermissions.length > 0) {
-                  Row({ space: 4 }) {
-                    SymbolGlyph($r('sys.symbol.exclamationmark_shield_fill'))
-                      .fontSize(12)
-                      .fontColor([PaseoColors.WARNING_CHIP_TEXT])
-                    Text(`待审批 ${this.pendingPermissions.length}`)
-                      .fontSize(11)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+                  if (this.currentUsage && this.currentUsage.getContextPercent() >= 0 && (this.tokenSpeedValue > 0 || this.isAgentRunning())) {
+                    Row({ space: 3 }) {
+                      Text(`${this.currentUsage.getContextPercent()}%`)
+                        .fontSize(11)
+                        .fontFamily('monospace')
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(
+                          this.currentUsage.getContextPercent() >= 85
+                            ? PaseoColors.DANGER_TEXT
+                            : (this.currentUsage.getContextPercent() >= 65 ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_MUTED)
+                        )
+                    }
+                    .height(26)
+                    .padding({ left: 8, right: 8 })
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(PaseoColors.BG_SURFACE)
+                    .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+                    .onClick(() => {
+                      this.toggleMetricsPopup();
+                    })
                   }
-                  .height(28)
-                  .padding({ left: 9, right: 10 })
-                  .borderRadius(PaseoRadius.PILL)
-                  .backgroundColor(PaseoColors.WARNING_CHIP_BG)
-                  .onClick(() => {
-                    this.openBottomSheet('permissions');
-                  })
+
+                  if (this.pendingPermissions.length > 0) {
+                    Row({ space: 4 }) {
+                      SymbolGlyph($r('sys.symbol.exclamationmark_shield_fill'))
+                        .fontSize(11)
+                        .fontColor([PaseoColors.WARNING_CHIP_TEXT])
+                      Text(`待审批 ${this.pendingPermissions.length}`)
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+                    }
+                    .height(26)
+                    .padding({ left: 9, right: 10 })
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+                    .onClick(() => {
+                      this.openBottomSheet('permissions');
+                    })
+                  }
                 }
               }
+              .scrollable(ScrollDirection.Horizontal)
+              .scrollBar(BarState.Off)
+              .align(Alignment.Start)
+              .width('100%')
+              .padding({ left: 2, right: 2 })
             }
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
-            .width('100%')
 
-            Row({ space: 8 }) {
-              Row() {
-                SymbolGlyph(this.showAttachMenu ? $r('sys.symbol.xmark') : $r('sys.symbol.plus'))
-                  .fontSize(18)
-                  .fontColor([PaseoColors.TEXT_PRIMARY])
+            // 统一圆角悬浮输入卡片（顶部全宽无边框输入区 + 底部集成工具栏 + 同心圆形发送/停止主钮）
+            Column({ space: 0 }) {
+              if (this.pendingAttachments.length > 0) {
+                Scroll() {
+                  Row({ space: 8 }) {
+                    ForEach(this.pendingAttachments, (att: PendingComposerAttachment) => {
+                      Row({ space: 8 }) {
+                        if (att.isImage && att.uri.length > 0) {
+                          Image(att.uri)
+                            .width(38)
+                            .height(38)
+                            .objectFit(ImageFit.Cover)
+                            .borderRadius(8)
+                            .onClick(() => {
+                              this.openImagePreview(att.uri, att.fileName);
+                            })
+                        } else {
+                          Row() {
+                            SymbolGlyph($r('sys.symbol.doc_text'))
+                              .fontSize(16)
+                              .fontColor([PaseoColors.ACCENT_TEXT])
+                          }
+                          .width(32)
+                          .height(32)
+                          .justifyContent(FlexAlign.Center)
+                          .borderRadius(8)
+                          .backgroundColor(PaseoColors.ACCENT_SOFT)
+                        }
+                        Column({ space: 1 }) {
+                          Text(att.fileName)
+                            .fontSize(12)
+                            .fontColor(PaseoColors.TEXT_PRIMARY)
+                            .maxLines(1)
+                            .constraintSize({ maxWidth: 112 })
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(att.getSizeLabel())
+                            .fontSize(10)
+                            .fontColor(PaseoColors.TEXT_MUTED)
+                        }
+                        .alignItems(HorizontalAlign.Start)
+
+                        Row() {
+                          SymbolGlyph($r('sys.symbol.xmark'))
+                            .fontSize(11)
+                            .fontColor([PaseoColors.TEXT_SECONDARY])
+                        }
+                        .width(24)
+                        .height(24)
+                        .justifyContent(FlexAlign.Center)
+                        .borderRadius(PaseoRadius.PILL)
+                        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                        .onClick(() => {
+                          this.removeAttachment(att.id);
+                        })
+                      }
+                      .padding({ left: 6, right: 6, top: 5, bottom: 5 })
+                      .borderRadius(PaseoRadius.MD)
+                      .backgroundColor(PaseoColors.BG_SURFACE)
+                      .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+                    }, (att: PendingComposerAttachment) => att.id)
+                  }
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .width('100%')
+                .padding({ left: 12, right: 12, top: 10, bottom: 2 })
               }
-              .width(42)
-              .height(44)
-              .justifyContent(FlexAlign.Center)
-              .borderRadius(PaseoRadius.MD)
-              .backgroundColor(this.showAttachMenu ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.BG_CARD)
-              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-              .onClick(() => {
-                this.showAttachMenu = !this.showAttachMenu;
-              })
 
-              TextArea({ placeholder: '输入指令，支持 @files /commands /skills...', text: this.inputText })
-                .layoutWeight(1)
-                .constraintSize({ minHeight: 44, maxHeight: 116 })
+              // 全宽输入区：占满整个卡片宽度，彻底解决窄框折行问题
+              TextArea({
+                placeholder: this.pendingCreationTaskId.length > 0
+                  ? '会话初始化中，可先输入指令…'
+                  : '给 Agent 发消息，@ 文件 · / 指令',
+                text: this.inputText
+              })
+                .width('100%')
+                .constraintSize({ minHeight: 44, maxHeight: 144 })
                 .fontSize(PaseoType.BODY)
+                .lineHeight(22)
                 .fontColor(PaseoColors.TEXT_PRIMARY)
                 .placeholderColor(PaseoColors.TEXT_SUBTLE)
-                .backgroundColor(PaseoColors.BG_INPUT)
-                .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-                .borderRadius(PaseoRadius.MD)
-                .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                .caretColor(PaseoColors.ACCENT)
+                .backgroundColor(Color.Transparent)
+                .padding({
+                  left: 16,
+                  right: 16,
+                  top: this.pendingAttachments.length > 0 ? 8 : 12,
+                  bottom: 4
+                })
+                .onFocus(() => {
+                  this.isComposerFocused = true;
+                })
+                .onBlur(() => {
+                  this.isComposerFocused = false;
+                })
                 .onChange((val: string) => {
                   this.handleInputChanged(val);
                 })
 
-              if (this.isAgentRunning()) {
-                Row() {
-                  SymbolGlyph($r('sys.symbol.stop_circle_fill'))
-                    .fontSize(20)
-                    .fontColor(['#FFFFFF'])
-                }
-                .width(44)
-                .height(44)
-                .justifyContent(FlexAlign.Center)
-                .borderRadius(PaseoRadius.MD)
-                .backgroundColor(PaseoColors.DANGER_SOLID)
-                .onClick(() => {
-                  this.stopCurrentRun();
-                })
-              }
+              // 卡片内底部集成工具栏：左侧 + / @ / /指令，右侧同心圆形主操作钮（发送 / 停止）
+              Row({ space: 6 }) {
+                // 左侧功能按钮组
+                Row({ space: 6 }) {
+                  Row() {
+                    SymbolGlyph(this.showAttachMenu ? $r('sys.symbol.xmark') : $r('sys.symbol.plus'))
+                      .fontSize(17)
+                      .fontColor([this.showAttachMenu ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_SECONDARY])
+                  }
+                  .width(36)
+                  .height(36)
+                  .justifyContent(FlexAlign.Center)
+                  .borderRadius(PaseoRadius.PILL)
+                  .backgroundColor(this.showAttachMenu ? PaseoColors.BG_COMPOSER_ACTION : Color.Transparent)
+                  .onClick(() => {
+                    this.showAttachMenu = !this.showAttachMenu;
+                  })
 
-              Row() {
-                if (this.isSending) {
-                  LoadingProgress()
-                    .width(20)
-                    .height(20)
-                    .color('#FFFFFF')
-                } else {
-                  SymbolGlyph($r('sys.symbol.paperplane_fill'))
-                    .fontSize(18)
-                    .fontColor([
-                      (this.inputText.trim().length > 0 || this.pendingAttachments.length > 0)
-                        ? '#FFFFFF'
-                        : PaseoColors.TEXT_SUBTLE
-                    ])
+                  Row({ space: 4 }) {
+                    Text('@')
+                      .fontSize(13)
+                      .fontFamily('monospace')
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(this.composerPopupMode === 'files' ? '#FFFFFF' : PaseoColors.TEAL_TEXT)
+                    Text('文件')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.composerPopupMode === 'files' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                  }
+                  .height(32)
+                  .padding({ left: 10, right: 10 })
+                  .borderRadius(PaseoRadius.PILL)
+                  .backgroundColor(this.composerPopupMode === 'files' ? PaseoColors.TEAL_BORDER : PaseoColors.BG_COMPOSER_ACTION)
+                  .onClick(() => {
+                    this.triggerQuickPopup('files');
+                  })
+
+                  Row({ space: 4 }) {
+                    Text('/')
+                      .fontSize(13)
+                      .fontFamily('monospace')
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(
+                        (this.composerPopupMode === 'slash_all' || this.composerPopupMode === 'commands' || this.composerPopupMode === 'skills')
+                          ? '#FFFFFF'
+                          : PaseoColors.ACCENT_TEXT
+                      )
+                    Text(this.availableCommands.length > 0 ? `指令 ${this.availableCommands.length}` : '指令')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(
+                        (this.composerPopupMode === 'slash_all' || this.composerPopupMode === 'commands' || this.composerPopupMode === 'skills')
+                          ? '#FFFFFF'
+                          : PaseoColors.TEXT_SECONDARY
+                      )
+                  }
+                  .height(32)
+                  .padding({ left: 10, right: 10 })
+                  .borderRadius(PaseoRadius.PILL)
+                  .backgroundColor(
+                    (this.composerPopupMode === 'slash_all' || this.composerPopupMode === 'commands' || this.composerPopupMode === 'skills')
+                      ? PaseoColors.ACCENT_BG
+                      : PaseoColors.BG_COMPOSER_ACTION
+                  )
+                  .onClick(() => {
+                    this.triggerQuickPopup('slash_all');
+                  })
                 }
+                .alignItems(VerticalAlign.Center)
+
+                Blank()
+
+                // 右侧主操作区：运行且无输入时显示单一圆形停止钮；运行且有输入时双圆形钮；空闲时单一圆形上箭头发送钮
+                Row({ space: 8 }) {
+                  if (this.isAgentRunning()) {
+                    Row() {
+                      Row()
+                        .width(this.hasSendableComposerContent() ? 10 : 12)
+                        .height(this.hasSendableComposerContent() ? 10 : 12)
+                        .borderRadius(3)
+                        .backgroundColor(this.hasSendableComposerContent() ? PaseoColors.DANGER_TEXT : '#FFFFFF')
+                    }
+                    .width(36)
+                    .height(36)
+                    .justifyContent(FlexAlign.Center)
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(this.hasSendableComposerContent() ? PaseoColors.DANGER_BG : PaseoColors.DANGER_SOLID)
+                    .border(
+                      this.hasSendableComposerContent()
+                        ? { width: 1, color: PaseoColors.DANGER_BORDER }
+                        : { width: 0, color: Color.Transparent }
+                    )
+                    .onClick(() => {
+                      this.stopCurrentRun();
+                    })
+                  }
+
+                  if (!this.isAgentRunning() || this.hasSendableComposerContent()) {
+                    Row() {
+                      if (this.isSending) {
+                        LoadingProgress()
+                          .width(18)
+                          .height(18)
+                          .color('#FFFFFF')
+                      } else {
+                        SymbolGlyph($r('sys.symbol.arrow_up'))
+                          .fontSize(18)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor([
+                            this.hasSendableComposerContent()
+                              ? '#FFFFFF'
+                              : PaseoColors.TEXT_SUBTLE
+                          ])
+                      }
+                    }
+                    .width(36)
+                    .height(36)
+                    .justifyContent(FlexAlign.Center)
+                    .borderRadius(PaseoRadius.PILL)
+                    .backgroundColor(
+                      this.hasSendableComposerContent()
+                        ? PaseoColors.ACCENT_BG
+                        : PaseoColors.BG_COMPOSER_DISABLED
+                    )
+                    .enabled(this.hasSendableComposerContent() && !this.isSending)
+                    .onClick(() => {
+                      this.sendCurrentPrompt();
+                    })
+                  }
+                }
+                .alignItems(VerticalAlign.Center)
               }
-              .width(44)
-              .height(44)
-              .justifyContent(FlexAlign.Center)
-              .borderRadius(PaseoRadius.MD)
-              .backgroundColor(
-                (this.inputText.trim().length > 0 || this.pendingAttachments.length > 0)
-                  ? PaseoColors.ACCENT_BG
-                  : PaseoColors.BG_CARD_ELEVATED
-              )
-              .enabled((this.inputText.trim().length > 0 || this.pendingAttachments.length > 0) && !this.isSending)
-              .onClick(() => {
-                this.sendCurrentPrompt();
-              })
+              .width('100%')
+              .padding({ left: 8, right: 8, top: 2, bottom: 8 })
+              .alignItems(VerticalAlign.Center)
             }
             .width('100%')
-            .alignItems(VerticalAlign.Bottom)
+            .borderRadius(PaseoRadius.COMPOSER)
+            .backgroundColor(PaseoColors.BG_COMPOSER)
+            .border({
+              width: 1,
+              color: this.isComposerFocused ? PaseoColors.BORDER_COMPOSER_FOCUS : PaseoColors.BORDER_DEFAULT
+            })
+            .shadow({
+              radius: 16,
+              color: '#4D000000',
+              offsetX: 0,
+              offsetY: -2
+            })
           }
           .width('100%')
           .padding({
             left: 12,
             right: 12,
-            top: 8,
-            bottom: this.keyboardHeight > 0 ? 10 : (this.safeBottom + 10)
+            top: 6,
+            bottom: this.keyboardHeight > 0 ? 8 : (this.safeBottom + 8)
           })
-          .backgroundColor(PaseoColors.BG_SURFACE)
-          .border({ width: { top: 1 }, color: PaseoColors.BORDER_SUBTLE })
+          .backgroundColor(PaseoColors.BG_CANVAS)
         }
         .width('100%')
         .height('100%')
@@ -4985,7 +5666,7 @@ export struct NativeChatPage {
           }
         })
 
-        if (this.previewImageUri.length > 0) {
+        if (this.previewImageUri.length > 0 || this.previewImageSource.length > 0) {
           this.imageLightboxOverlay()
         }
       }
@@ -4993,5 +5674,12 @@ export struct NativeChatPage {
       .height('100%')
     }
     .hideTitleBar(true)
+    .onBackPressed(() => {
+      if (this.previewImageUri.length > 0 || this.previewImageSource.length > 0) {
+        this.closeImagePreview();
+        return true;
+      }
+      return false;
+    })
   }
 }

@@ -13,6 +13,9 @@ export class PaseoColors {
   public static readonly BG_CARD_ELEVATED: string = '#1B263B';
   public static readonly BG_CARD_SUBTLE: string = '#101827';
   public static readonly BG_INPUT: string = '#111827';
+  public static readonly BG_COMPOSER: string = '#141D2F';
+  public static readonly BG_COMPOSER_ACTION: string = '#1D2940';
+  public static readonly BG_COMPOSER_DISABLED: string = '#1E293B';
   public static readonly BG_CODE: string = '#090E18';
   public static readonly BG_SCRIM: string = '#E604070D';
 
@@ -20,6 +23,7 @@ export class PaseoColors {
   public static readonly BORDER_SUBTLE: string = '#1E2A3E';
   public static readonly BORDER_DEFAULT: string = '#29374F';
   public static readonly BORDER_STRONG: string = '#3B4D6B';
+  public static readonly BORDER_COMPOSER_FOCUS: string = '#4B658E';
 
   // Text hierarchy (verified WCAG AA contrast on dark surfaces)
   public static readonly TEXT_PRIMARY: string = '#F8FAFC';
@@ -84,6 +88,7 @@ export class PaseoRadius {
   public static readonly SM: number = 8;
   public static readonly MD: number = 12;
   public static readonly LG: number = 16;
+  public static readonly COMPOSER: number = 22;
   public static readonly PILL: number = 999;
 }
 

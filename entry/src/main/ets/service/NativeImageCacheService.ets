@@ -1,5 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { decodeBase64, sha256, utf8Encode } from '../crypto/NoiseCrypto';
@@ -10,6 +12,122 @@ const TAG = 'NativeImageCache';
 const CACHE_SUBDIR = 'paseo_img_cache';
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_MEMORY_ENTRIES = 240;
+
+export class ExtractedImageRef {
+  url: string = '';
+  alt: string = '';
+
+  constructor(url: string, alt: string = '') {
+    this.url = url;
+    this.alt = alt;
+  }
+}
+
+export function isImageUrlOrPath(raw: string): boolean {
+  let trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (trimmed.startsWith('<') && trimmed.endsWith('>') && trimmed.length > 2) {
+    trimmed = trimmed.substring(1, trimmed.length - 1).trim();
+  }
+  if (/^data:image\//i.test(trimmed)) {
+    return true;
+  }
+  const clean = trimmed.replace(/[?#].*$/, '').toLowerCase();
+  return /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif|svg)$/.test(clean);
+}
+
+export function extractImageLabel(raw: string): string {
+  const clean = raw.trim().replace(/^<|>$/g, '').replace(/[?#].*$/, '').replace(/\\/g, '/');
+  const slashIdx = clean.lastIndexOf('/');
+  if (slashIdx >= 0 && slashIdx < clean.length - 1) {
+    return safeDecodeUriComponent(clean.substring(slashIdx + 1));
+  }
+  return clean.length > 0 ? clean : '图片';
+}
+
+function normalizeImageDedupKey(raw: string): string {
+  const norm = normalizeLocalHostPath(raw).replace(/\/{2,}/g, '/');
+  return norm.length > 0 ? norm.toLowerCase() : raw.trim().toLowerCase();
+}
+
+/**
+ * 从任意文本（思考过程、工具入参/输出、Markdown 段落）中提取去重后的图片引用：
+ * 支持 ![alt](url)、[label](url)、file:///...、/C:/...、C:\...、/Users/...、http(s)://... 等图片路径
+ */
+export function extractImageRefsFromText(text: string): Array<ExtractedImageRef> {
+  const out: Array<ExtractedImageRef> = [];
+  if (!text || text.trim().length === 0) {
+    return out;
+  }
+  const seen: Set<string> = new Set<string>();
+  const pushRef = (rawUrl: string, rawAlt: string = '') => {
+    const cleaned = rawUrl.trim().replace(/^['"`<]+|['"`>,.;:)\]]+$/g, '');
+    if (cleaned.length === 0 || !isImageUrlOrPath(cleaned)) {
+      return;
+    }
+    const key = normalizeImageDedupKey(cleaned);
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    const label = rawAlt.trim().length > 0 ? rawAlt.trim() : extractImageLabel(cleaned);
+    out.push(new ExtractedImageRef(cleaned, label));
+  };
+
+  // 1. Markdown 图片或链接：![alt](url) / [label](url)
+  const mdLinkRe = /!?\[([^\]]*)\]\(([^)\r\n]+)\)/g;
+  let m: RegExpExecArray | null = mdLinkRe.exec(text);
+  while (m !== null) {
+    const alt = m[1] ?? '';
+    let url = (m[2] ?? '').trim();
+    const titleQuote = url.match(/^(.+?)\s+["'][^"']*["']$/);
+    if (titleQuote && titleQuote[1]) {
+      url = titleQuote[1].trim();
+    }
+    pushRef(url, alt);
+    m = mdLinkRe.exec(text);
+  }
+
+  // 2. file:// URI（例如 file:///C:/Users/.../v2_chat_idle.jpeg）
+  const fileUriRe = /file:\/\/\/[^\s"'<>()\[\]{}`]+?\.(?:png|jpe?g|webp|gif|bmp|heic|heif|avif|svg)(?:[?#][^\s"'<>()\[\]{}`]*)?/gi;
+  m = fileUriRe.exec(text);
+  while (m !== null) {
+    pushRef(m[0], '');
+    m = fileUriRe.exec(text);
+  }
+
+  // 3. Windows 绝对路径（支持 /C:/...、C:/...、C:\...）
+  const winPathRe = /(?:^|[\s"'`(\[{=:])(\/?[A-Za-z]:[\\/][^\r\n"'<>|*?`]+?\.(?:png|jpe?g|webp|gif|bmp|heic|heif|avif|svg))/gi;
+  m = winPathRe.exec(text);
+  while (m !== null) {
+    if (m[1]) {
+      pushRef(m[1], '');
+    }
+    m = winPathRe.exec(text);
+  }
+
+  // 4. Unix / Home 绝对图片路径（排除紧跟 Windows 盘符冒号后的 :/Users/... 片段，防止同一路径被重复匹配）
+  const unixPathRe = /(?:^|[\s"'`(\[{=])((?:~\/|\/(?:Users|home|tmp|var|opt|mnt|Volumes|root|srv|Workspace|workspace|app)\/)[^\s"'<>()\[\]{}`]+?\.(?:png|jpe?g|webp|gif|bmp|heic|heif|avif|svg))/gi;
+  m = unixPathRe.exec(text);
+  while (m !== null) {
+    if (m[1]) {
+      pushRef(m[1], '');
+    }
+    m = unixPathRe.exec(text);
+  }
+
+  // 5. HTTP(S) 图片直链
+  const httpRe = /https?:\/\/[^\s"'<>()\[\]{}`]+?\.(?:png|jpe?g|webp|gif|bmp|webp|avif)(?:[?#][^\s"'<>()\[\]{}`]*)?/gi;
+  m = httpRe.exec(text);
+  while (m !== null) {
+    pushRef(m[0], '');
+    m = httpRe.exec(text);
+  }
+
+  return out;
+}
 
 interface FileReadTarget {
   cwd: string;
@@ -145,16 +263,20 @@ function normalizeLocalHostPath(rawSource: string): string {
     return '';
   }
 
-  const noQf = stripQueryAndFragment(trimmed);
+  const noQf = stripQueryAndFragment(trimmed).replace(/\\\\/g, '\\');
   const extDrive = /^[\\/]{2}\?[\\/]([A-Za-z]:[\\/].*)$/.exec(noQf);
   if (extDrive && extDrive[1]) {
-    return extDrive[1].replace(/\\/g, '/');
+    return extDrive[1].replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  }
+  const leadingSlashDrive = /^\/+([A-Za-z]:[\\/].*)$/.exec(noQf);
+  if (leadingSlashDrive && leadingSlashDrive[1]) {
+    return safeDecodeUriComponent(leadingSlashDrive[1]).replace(/\\/g, '/').replace(/\/{2,}/g, '/');
   }
   if (/^[A-Za-z]:[\\/]/.test(noQf)) {
-    return noQf.replace(/\\/g, '/');
+    return safeDecodeUriComponent(noQf).replace(/\\/g, '/').replace(/\/{2,}/g, '/');
   }
   if (noQf.startsWith('/')) {
-    return noQf;
+    return safeDecodeUriComponent(noQf).replace(/\/{2,}/g, '/');
   }
   if (/^[\\/]{2}/.test(noQf)) {
     return noQf.replace(/\//g, '\\');
@@ -390,6 +512,109 @@ export class NativeImageCacheService {
     const uri = this.writeBytesToDiskCache(ctx, hash, finalExt, fileResult.bytes);
     this.rememberUri(cacheKey, uri);
     return uri;
+  }
+
+  public async saveImageToGallery(
+    ctx: common.UIAbilityContext,
+    resolvedUri: string,
+    altHint: string = ''
+  ): Promise<string> {
+    const uri = resolvedUri.trim();
+    if (uri.length === 0) {
+      throw new Error('图片尚未加载完成');
+    }
+
+    let bytes: Uint8Array;
+    if (/^https?:\/\//i.test(uri)) {
+      bytes = await this.downloadHttpImageBytes(uri);
+    } else if (/^data:image\//i.test(uri)) {
+      const sepIdx = uri.indexOf(';base64,');
+      if (sepIdx < 0) {
+        throw new Error('不支持的图片数据格式');
+      }
+      bytes = decodeBase64(uri.substring(sepIdx + 8));
+    } else {
+      bytes = this.readLocalUriBytes(uri);
+    }
+
+    if (bytes.byteLength === 0) {
+      throw new Error('图片内容为空');
+    }
+
+    let ext = extFromPath(uri);
+    if (ext.length === 0 && altHint.length > 0) {
+      ext = extFromPath(altHint);
+    }
+    if (ext.length === 0 || ext === 'svg') {
+      ext = sniffExtFromBytes(bytes);
+    }
+    if (ext === 'jpeg' || ext.length === 0) {
+      ext = 'jpg';
+    }
+
+    const helper = photoAccessHelper.getPhotoAccessHelper(ctx);
+    const assetUri = await helper.createAsset(photoAccessHelper.PhotoType.IMAGE, ext);
+    let dstFile: fileIo.File | null = null;
+    try {
+      dstFile = fileIo.openSync(assetUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+      const buf: ArrayBuffer = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength
+      );
+      fileIo.writeSync(dstFile.fd, buf);
+      return assetUri;
+    } finally {
+      if (dstFile) {
+        try {
+          fileIo.closeSync(dstFile);
+        } catch (_e) {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private readLocalUriBytes(uri: string): Uint8Array {
+    let srcFile: fileIo.File | null = null;
+    try {
+      srcFile = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      const stat = fileIo.statSync(srcFile.fd);
+      if (stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) {
+        throw new Error('图片文件大小异常');
+      }
+      const buf = new ArrayBuffer(stat.size);
+      const readLen = fileIo.readSync(srcFile.fd, buf);
+      return new Uint8Array(buf, 0, readLen);
+    } finally {
+      if (srcFile) {
+        try {
+          fileIo.closeSync(srcFile);
+        } catch (_e) {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private async downloadHttpImageBytes(url: string): Promise<Uint8Array> {
+    const req = http.createHttp();
+    try {
+      const resp = await req.request(url, {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: 15000,
+        readTimeout: 25000
+      });
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        throw new Error(`下载失败 (HTTP ${resp.responseCode})`);
+      }
+      if (resp.result instanceof ArrayBuffer) {
+        return new Uint8Array(resp.result);
+      }
+      throw new Error('服务端未返回有效图片字节');
+    } finally {
+      req.destroy();
+    }
   }
 
   private rememberUri(key: string, uri: string): void {

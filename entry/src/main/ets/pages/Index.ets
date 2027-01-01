@@ -20,7 +20,6 @@ import {
 } from '../model/PaseoModels';
 import { OFFLINE_VIRTUAL_ORIGIN } from '../service/OfflineAssetService';
 import {
-  CreateSessionResult,
   NativeConnectionState,
   PaseoClientListener,
   PaseoNativeClient
@@ -144,12 +143,12 @@ struct Index {
       },
       onAgentsChanged: (list: Array<AgentSummary>) => {
         this.agents = list;
-        this.syncProjectGroups();
+        this.scheduleSyncProjectGroups();
         this.isRefreshing = false;
       },
       onWorkspacesChanged: (list: Array<WorkspaceSummary>) => {
         this.workspaces = list;
-        this.syncProjectGroups();
+        this.scheduleSyncProjectGroups();
         this.isRefreshing = false;
       },
       onProvidersChanged: (list: Array<ProviderSnapshotItem>) => {
@@ -171,6 +170,19 @@ struct Index {
       this.client.removeListener(this.listener);
       this.listener = null;
     }
+  }
+
+  private projectGroupsSyncScheduled: boolean = false;
+
+  private scheduleSyncProjectGroups(): void {
+    if (this.projectGroupsSyncScheduled) {
+      return;
+    }
+    this.projectGroupsSyncScheduled = true;
+    Promise.resolve().then(() => {
+      this.projectGroupsSyncScheduled = false;
+      this.syncProjectGroups();
+    });
   }
 
   private syncProjectGroups(): void {
@@ -421,6 +433,10 @@ struct Index {
 
   private openChatById(agentId: string, title: string, focusPermission: boolean = false): void {
     this.pathStack.pushPathByName('NativeChatPage', new NativeChatNavParam(agentId, title, focusPermission));
+  }
+
+  private openPendingChat(taskId: string, title: string): void {
+    this.pathStack.pushPathByName('NativeChatPage', new NativeChatNavParam('', title, false, taskId));
   }
 
   private openWorkspacePrimary(ws: WorkspaceSummary): void {
@@ -735,9 +751,9 @@ struct Index {
       return;
     }
     const providerId = this.selectedProvider.length > 0 ? this.selectedProvider : 'claude';
-    this.isSubmittingCreate = true;
-    this.client.createWorkspaceSession(
-      this.targetProjectId,
+    const targetPid = this.targetProjectId;
+    const task = this.client.startWorkspaceSessionCreation(
+      targetPid,
       this.targetProjectRootPath,
       this.sessionIsolation,
       this.newSessionTitle,
@@ -745,27 +761,17 @@ struct Index {
       this.selectedModel,
       this.selectedMode,
       this.initialPromptText
-    )
-      .then((res: CreateSessionResult) => {
-        this.isSubmittingCreate = false;
-        this.closeHomeSheet();
-        if (this.targetProjectId.length > 0 && this.expandedProjectIds.indexOf(this.targetProjectId) < 0) {
-          const next = this.expandedProjectIds.slice();
-          next.push(this.targetProjectId);
-          this.expandedProjectIds = next;
-        }
-        if (res.agentId.length > 0) {
-          this.showToast('新会话已创建');
-          this.openChatById(res.agentId, res.workspaceName);
-        } else {
-          this.showToast('新会话已创建');
-          this.triggerRefresh();
-        }
-      })
-      .catch((err: Error) => {
-        this.isSubmittingCreate = false;
-        this.showToast(`新建会话失败：${err.message}`);
-      });
+    );
+    if (targetPid.length > 0 && this.expandedProjectIds.indexOf(targetPid) < 0) {
+      const next = this.expandedProjectIds.slice();
+      next.push(targetPid);
+      this.expandedProjectIds = next;
+    }
+    this.closeHomeSheet();
+    // 让出 60ms 给 bindSheet 退场帧，避免弹窗收起动画与页面入栈动画抢占主线程导致卡顿
+    setTimeout(() => {
+      this.openPendingChat(task.taskId, task.workspaceName);
+    }, 60);
   }
 
   private submitCreateTab(): void {
@@ -774,30 +780,18 @@ struct Index {
       return;
     }
     const providerId = this.selectedProvider.length > 0 ? this.selectedProvider : 'claude';
-    this.isSubmittingCreate = true;
-    this.client.createAgentInWorkspace(
+    const task = this.client.startAgentTabCreation(
       ws,
       providerId,
       this.selectedModel,
       this.selectedMode,
       this.initialPromptText,
       this.newTabTitle
-    )
-      .then((agentId: string) => {
-        this.isSubmittingCreate = false;
-        this.closeHomeSheet();
-        if (agentId.length > 0) {
-          this.showToast(`已在「${ws.getDisplayName()}」新建标签`);
-          this.openChatById(agentId, this.newTabTitle.trim().length > 0 ? this.newTabTitle.trim() : ws.getDisplayName());
-        } else {
-          this.showToast('标签已创建');
-          this.triggerRefresh();
-        }
-      })
-      .catch((err: Error) => {
-        this.isSubmittingCreate = false;
-        this.showToast(`新建标签失败：${err.message}`);
-      });
+    );
+    this.closeHomeSheet();
+    setTimeout(() => {
+      this.openPendingChat(task.taskId, task.workspaceName);
+    }, 60);
   }
 
   private getAttentionAgents(): Array<AgentSummary> {
