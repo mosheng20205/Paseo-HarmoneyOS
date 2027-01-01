@@ -282,15 +282,19 @@ struct Index {
       sampleAgent = this.agents[0];
     }
     const agentId = sampleAgent ? sampleAgent.id : '';
-    const title = sampleAgent ? sampleAgent.getDisplayTitle() : '测试会话';
+    const title = sampleAgent ? this.getAgentCardPrimaryTitle(sampleAgent) : '测试会话';
     if (agentId.length === 0) {
       this.showToast('当前暂无会话可供直达测试');
       return;
     }
+    const tabSub = sampleAgent ? this.getAgentCardTabSubtitle(sampleAgent) : '';
+    const testBody = tabSub.length > 0
+      ? `${tabSub} · 点击此通知将直接打开该会话页面`
+      : '点击此通知将直接打开该会话页面';
     NotificationService.publishAgentAlert(
       this.abilityContext,
       `${title} · 任务已完成`,
-      '点击此通知将直接打开该会话页面',
+      testBody,
       '通知测试',
       {
         agentId: agentId,
@@ -580,6 +584,7 @@ struct Index {
   }
 
   private openChatById(agentId: string, title: string, focusPermission: boolean = false): void {
+    this.client.clearAgentAttentionIfNeeded(agentId);
     this.pathStack.pushPathByName('NativeChatPage', new NativeChatNavParam(agentId, title, focusPermission));
   }
 
@@ -950,7 +955,6 @@ struct Index {
       const ag = this.agents[i];
       const needsAction =
         ag.pendingPermissions.length > 0 ||
-        ag.status === 'error' ||
         (ag.requiresAttention && ag.status !== 'closed');
       if (!needsAction) {
         continue;
@@ -1123,8 +1127,64 @@ struct Index {
     return PaseoColors.SUCCESS;
   }
 
+  private findWorkspaceById(workspaceId: string): WorkspaceSummary | null {
+    if (workspaceId.length === 0) {
+      return null;
+    }
+    for (let i = 0; i < this.workspaces.length; i++) {
+      if (this.workspaces[i].id === workspaceId) {
+        return this.workspaces[i];
+      }
+    }
+    return this.client.getCachedWorkspaceById(workspaceId);
+  }
+
+  private getAgentWorkspaceName(ag: AgentSummary): string {
+    const ws = this.findWorkspaceById(ag.workspaceId);
+    if (ws) {
+      const name = ws.getDisplayName().trim();
+      if (name.length > 0) {
+        return name;
+      }
+    }
+    return '';
+  }
+
+  private getAgentCardPrimaryTitle(ag: AgentSummary): string {
+    const wsName = this.getAgentWorkspaceName(ag);
+    if (wsName.length > 0) {
+      return wsName;
+    }
+    return ag.getDisplayTitle();
+  }
+
+  private getAgentCardTabSubtitle(ag: AgentSummary): string {
+    const wsName = this.getAgentWorkspaceName(ag);
+    const tabTitle = ag.getDisplayTitle().trim();
+    if (wsName.length > 0 && tabTitle.length > 0 && tabTitle !== wsName) {
+      return tabTitle;
+    }
+    return '';
+  }
+
+  private getAgentProjectLabel(ag: AgentSummary): string {
+    const ws = this.findWorkspaceById(ag.workspaceId);
+    if (ws && ws.projectDisplayName.trim().length > 0) {
+      return ws.projectDisplayName.trim();
+    }
+    if (ag.projectName.trim().length > 0) {
+      return ag.projectName.trim();
+    }
+    return ag.getShortPath();
+  }
+
+  private getAgentBranchLabel(ag: AgentSummary): string {
+    const ws = this.findWorkspaceById(ag.workspaceId);
+    return ws && ws.branch.trim().length > 0 ? ws.branch.trim() : '';
+  }
+
   private matchesAgentQuery(ag: AgentSummary, q: string): boolean {
-    const hay = `${ag.getDisplayTitle()} ${ag.projectName} ${ag.cwd} ${ag.provider} ${ag.model}`.toLowerCase();
+    const hay = `${this.getAgentWorkspaceName(ag)} ${this.getAgentBranchLabel(ag)} ${ag.getDisplayTitle()} ${ag.projectName} ${ag.cwd} ${ag.provider} ${ag.model}`.toLowerCase();
     return hay.indexOf(q) >= 0;
   }
 
@@ -1332,7 +1392,7 @@ struct Index {
 
   @Builder
   private agentCard(item: AgentSummary) {
-    Column({ space: 10 }) {
+    Column({ space: 8 }) {
       Row({ space: 10 }) {
         Row()
           .width(8)
@@ -1345,10 +1405,12 @@ struct Index {
                 ? PaseoColors.ACCENT
                 : (item.status === 'error'
                   ? PaseoColors.DANGER
-                  : (item.status === 'closed' ? PaseoColors.NEUTRAL_DOT : PaseoColors.SUCCESS)))
+                  : (item.requiresAttention && item.status !== 'closed'
+                    ? PaseoColors.WARNING
+                    : (item.status === 'closed' ? PaseoColors.NEUTRAL_DOT : PaseoColors.SUCCESS))))
           )
 
-        Text(item.getDisplayTitle())
+        Text(this.getAgentCardPrimaryTitle(item))
           .fontSize(PaseoType.BODY)
           .fontWeight(FontWeight.Medium)
           .fontColor(PaseoColors.TEXT_PRIMARY)
@@ -1380,6 +1442,15 @@ struct Index {
             .backgroundColor(PaseoColors.DANGER_BG)
             .borderRadius(6)
             .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        } else if (item.requiresAttention && item.status !== 'closed') {
+          Text('待查看')
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.WARNING_TEXT)
+            .backgroundColor(PaseoColors.WARNING_BG)
+            .border({ width: 1, color: PaseoColors.WARNING_BORDER })
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
         }
 
         Row() {
@@ -1398,13 +1469,40 @@ struct Index {
       }
       .width('100%')
 
+      if (this.getAgentCardTabSubtitle(item).length > 0) {
+        Row({ space: 5 }) {
+          SymbolGlyph($r('sys.symbol.rectangle_stack'))
+            .fontSize(12)
+            .fontColor([PaseoColors.TEXT_SUBTLE])
+          Text(this.getAgentCardTabSubtitle(item))
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_SECONDARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+      }
+
       Row({ space: 8 }) {
-        Text(item.projectName.length > 0 ? item.projectName : item.getShortPath())
+        Text(this.getAgentProjectLabel(item))
           .fontSize(PaseoType.CAPTION)
           .fontColor(PaseoColors.TEXT_MUTED)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
+
+        if (this.getAgentBranchLabel(item).length > 0) {
+          Text(this.getAgentBranchLabel(item))
+            .fontSize(10)
+            .fontColor(PaseoColors.TEAL_TEXT)
+            .backgroundColor(PaseoColors.TEAL_BG)
+            .borderRadius(5)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .maxLines(1)
+            .constraintSize({ maxWidth: 100 })
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
 
         if (item.provider.length > 0) {
           Text(item.provider)
@@ -1441,7 +1539,7 @@ struct Index {
         : (this.isAgentPinned(item.id) ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE)
     })
     .onClick(() => {
-      this.openChatById(item.id, item.getDisplayTitle());
+      this.openChatById(item.id, this.getAgentCardPrimaryTitle(item));
     })
   }
 
@@ -2793,6 +2891,37 @@ struct Index {
               }
             })
           } else if (this.actionAgent) {
+            if (
+              this.actionAgent.requiresAttention &&
+              this.actionAgent.pendingPermissions.length === 0 &&
+              this.actionAgent.attentionReason !== 'permission'
+            ) {
+              Row({ space: 10 }) {
+                SymbolGlyph($r('sys.symbol.checkmark_circle'))
+                  .fontSize(17)
+                  .fontColor([PaseoColors.SUCCESS])
+                Text('标为已读（移出待处理）')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .height(46)
+              .padding({ left: 14, right: 14 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.BG_CARD)
+              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+              .onClick(() => {
+                const agId = this.actionAgent ? this.actionAgent.id : '';
+                this.closeHomeSheet();
+                if (agId.length > 0) {
+                  this.client.clearAgentAttentionIfNeeded(agId);
+                  this.showToast('已标记为已读');
+                }
+              })
+            }
+
             Row({ space: 10 }) {
               SymbolGlyph(this.isAgentPinned(this.actionAgent.id) ? $r('sys.symbol.pin_fill') : $r('sys.symbol.pin'))
                 .fontSize(17)
@@ -3400,7 +3529,7 @@ struct Index {
                   ListItem() {
                     this.agentCard(ag)
                   }
-                }, (ag: AgentSummary) => `pin_ag_${ag.id}_${ag.title}_${ag.status}_${ag.updatedAt}`)
+                }, (ag: AgentSummary) => `pin_ag_${ag.id}_${this.getAgentWorkspaceName(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.updatedAt}`)
               }
               .lanes(this.getGridColumns(), 10)
               .width('100%')
@@ -3439,7 +3568,7 @@ struct Index {
                       this.agentCard(ag)
                     }
                   },
-                  (ag: AgentSummary) => `${ag.id}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${this.isAgentPinned(ag.id)}_${ag.updatedAt}`
+                  (ag: AgentSummary) => `${ag.id}_${this.getAgentWorkspaceName(ag)}_${this.getAgentBranchLabel(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${this.isAgentPinned(ag.id)}_${ag.updatedAt}`
                 )
               }
               .lanes(this.getGridColumns(), 10)

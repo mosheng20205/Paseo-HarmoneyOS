@@ -26,6 +26,7 @@ import {
   WorkspaceSummary
 } from '../model/PaseoModels';
 import { NotificationAlertKind, NotificationService } from './NotificationService';
+import { LanTcpWebSocket } from './LanTcpWebSocket';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoNativeClient';
@@ -33,6 +34,8 @@ const APP_VERSION = '0.23.0-ohos-native';
 const LAN_FALLBACK_TIMEOUT_MS = 3200;
 const LATENCY_PROBE_TIMEOUT_MS = 2200;
 const HEARTBEAT_INTERVAL_MS = 10000;
+const AUTO_SWITCH_COOLDOWN_MS = 25000;
+const CHANNEL_WS_FAIL_BACKOFF_MS = 60000;
 const RPC_TIMEOUT_MS = 25000;
 const FILE_UPLOAD_CHUNK_BYTES = 48 * 1024;
 const OPCODE_FILE_BEGIN = 0x10;
@@ -270,6 +273,7 @@ export class PaseoNativeClient {
   private context: common.UIAbilityContext | null = null;
   private profile: NativeHostProfile | null = null;
   private ws: webSocket.WebSocket | null = null;
+  private lanTcpWs: LanTcpWebSocket | null = null;
   private noiseSession: NoiseNkClientSession | null = null;
   private usingRelay: boolean = false;
   private generation: number = 0;
@@ -297,6 +301,7 @@ export class PaseoNativeClient {
   private providersCache: Array<ProviderSnapshotItem> = [];
   private creationTasks: Map<string, CreationTaskSnapshot> = new Map<string, CreationTaskSnapshot>();
   private creationKeyToTaskId: Map<string, string> = new Map<string, string>();
+  private clearingAttentionIds: Set<string> = new Set<string>();
 
   private activeSubscribedAgentId: string = '';
   private heartbeatTimer: number = -1;
@@ -316,6 +321,11 @@ export class PaseoNativeClient {
   private pendingPingSentAt: number = 0;
   private helloSentAt: number = 0;
   private probeSeq: number = 0;
+  private lastAutoSwitchAt: number = 0;
+  private lastDirectWsFailAt: number = 0;
+  private lastRelayWsFailAt: number = 0;
+  private heartbeatTickCount: number = 0;
+  private lanSlowerStreak: number = 0;
 
   public attachContext(ctx: common.UIAbilityContext): void {
     this.context = ctx;
@@ -464,6 +474,22 @@ export class PaseoNativeClient {
     return this.workspacesMap.get(workspaceId) ?? null;
   }
 
+  public getAgentSessionDisplayName(agent: AgentSummary | null): string {
+    if (!agent) {
+      return 'Paseo 会话';
+    }
+    if (agent.workspaceId.length > 0) {
+      const ws = this.workspacesMap.get(agent.workspaceId);
+      if (ws) {
+        const wsName = ws.getDisplayName().trim();
+        if (wsName.length > 0) {
+          return wsName;
+        }
+      }
+    }
+    return agent.getDisplayTitle();
+  }
+
   public getAgentsForWorkspace(workspaceId: string): Array<AgentSummary> {
     const out: Array<AgentSummary> = [];
     if (workspaceId.length === 0) {
@@ -500,6 +526,9 @@ export class PaseoNativeClient {
       this.directLatencyMs = -1;
       this.relayLatencyMs = -1;
       this.latencyUpdatedAt = 0;
+      this.lastAutoSwitchAt = 0;
+      this.lastDirectWsFailAt = 0;
+      this.lastRelayWsFailAt = 0;
     }
     this.isProbingLatency = false;
     this.emitLatencyChanged();
@@ -644,6 +673,50 @@ export class PaseoNativeClient {
       }, LAN_FALLBACK_TIMEOUT_MS);
     }
 
+    if (!useRelay && !this.profile.lanUseTls) {
+      const lanWs = new LanTcpWebSocket({
+        onOpen: () => {
+          if (this.generation !== myGen) {
+            return;
+          }
+          this.lastInboundAt = Date.now();
+          this.clearLanFallbackTimer();
+          this.updateState('handshaking', 'direct', endpointLabel, '', '', '');
+          this.sendDaemonHello();
+        },
+        onMessage: (value: string | ArrayBuffer) => {
+          if (this.generation !== myGen) {
+            return;
+          }
+          this.lastInboundAt = Date.now();
+          this.handleRawInbound(myGen, value);
+        },
+        onClose: (code: number, reason: string) => {
+          if (this.generation !== myGen) {
+            return;
+          }
+          this.handleSocketFailure(
+            myGen,
+            allowFallbackToRelay && this.connState.status !== 'connected',
+            reason.length > 0 ? reason : `连接已关闭 (${code})`
+          );
+        },
+        onError: (code: number, message: string) => {
+          if (this.generation !== myGen) {
+            return;
+          }
+          const msg = message.length > 0
+            ? message
+            : `局域网直连失败 (${code})，请检查同局域网或防火墙放行 6767`;
+          hilog.warn(DOMAIN, TAG, 'LAN TCP WS error (gen=%{public}d, code=%{public}d): %{public}s', myGen, code, msg);
+          this.handleSocketFailure(myGen, allowFallbackToRelay && this.connState.status !== 'connected', msg);
+        }
+      });
+      this.lanTcpWs = lanWs;
+      lanWs.connect(endpointLabel, '/ws', LAN_FALLBACK_TIMEOUT_MS);
+      return;
+    }
+
     const sock = webSocket.createWebSocket();
     this.ws = sock;
 
@@ -698,12 +771,21 @@ export class PaseoNativeClient {
       this.handleSocketFailure(myGen, allowFallbackToRelay && this.connState.status !== 'connected', msg);
     });
 
-    const headerObj: Record<string, string> = {
-      'Origin': 'https://app.paseo.sh'
-    };
-    const opts: webSocket.WebSocketRequestOptions = wsUrl.startsWith('wss://')
-      ? { header: headerObj, skipServerCertVerification: true }
-      : { header: headerObj, proxy: 'no-proxy' };
+    let opts: webSocket.WebSocketRequestOptions;
+    if (useRelay) {
+      const relayHeaders: Record<string, string> = {
+        'Origin': 'https://app.paseo.sh'
+      };
+      opts = wsUrl.startsWith('wss://')
+        ? { header: relayHeaders, skipServerCertVerification: true }
+        : { header: relayHeaders };
+    } else {
+      // 局域网直连不手动追加 Origin：OpenHarmony libwebsockets 默认自带 Origin，
+      // 重复追加会导致服务端收到双 Origin 被判定为 403 Origin not allowed
+      opts = wsUrl.startsWith('wss://')
+        ? { skipServerCertVerification: true, proxy: 'no-proxy' }
+        : { proxy: 'no-proxy' };
+    }
     sock.connect(wsUrl, opts, (err: BusinessError, _ok: boolean) => {
       if (this.generation !== myGen) {
         return;
@@ -945,6 +1027,12 @@ export class PaseoNativeClient {
   }
 
   private sendRawJson(jsonText: string): void {
+    if (!this.usingRelay && this.lanTcpWs) {
+      this.lanTcpWs.sendText(jsonText).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'send LAN plain json failed: %{public}s', err.message);
+      });
+      return;
+    }
     if (!this.ws) {
       throw new Error('WebSocket 未连接');
     }
@@ -971,6 +1059,10 @@ export class PaseoNativeClient {
   }
 
   private async sendBinaryFrame(frameBytes: Uint8Array): Promise<void> {
+    if (!this.usingRelay && this.lanTcpWs) {
+      await this.lanTcpWs.sendBinary(frameBytes);
+      return;
+    }
     if (!this.ws) {
       throw new Error('WebSocket 未连接');
     }
@@ -1103,8 +1195,9 @@ export class PaseoNativeClient {
         version,
         ''
       );
-      this.bootstrapSubscriptions();
+      this.lanSlowerStreak = 0;
       this.sendPingProbe(true);
+      this.bootstrapSubscriptions();
       if (this.profile) {
         this.probeInactiveChannels(this.profile);
       }
@@ -1519,6 +1612,77 @@ export class PaseoNativeClient {
       this.emitAllDirectoryChanged();
     }
     return trimmed;
+  }
+
+  /**
+   * 清除指定标签（Agent）的待处理提醒状态（走 Paseo 官方 clear_agent_attention 协议）。
+   * 若存在未审批的权限请求（permission），则保留待处理状态直至用户完成审批。
+   */
+  public clearAgentAttentionIfNeeded(agentId: string): void {
+    if (agentId.trim().length === 0 || this.connState.status !== 'connected') {
+      return;
+    }
+    const existing = this.agentsMap.get(agentId);
+    if (!existing) {
+      return;
+    }
+    if (!existing.requiresAttention || existing.pendingPermissions.length > 0 || existing.attentionReason === 'permission') {
+      return;
+    }
+    if (this.clearingAttentionIds.has(agentId)) {
+      return;
+    }
+    this.clearAgentAttention(agentId).catch((err: Error) => {
+      hilog.warn(DOMAIN, TAG, 'clearAgentAttention warning: %{public}s', err.message);
+    });
+  }
+
+  public async clearAgentAttention(agentId: string): Promise<void> {
+    if (agentId.trim().length === 0) {
+      return;
+    }
+    if (this.clearingAttentionIds.has(agentId)) {
+      return;
+    }
+    this.clearingAttentionIds.add(agentId);
+
+    const prev = this.agentsMap.get(agentId);
+    if (prev && prev.requiresAttention && prev.pendingPermissions.length === 0 && prev.attentionReason !== 'permission') {
+      const nextAg = prev.clone();
+      nextAg.requiresAttention = false;
+      nextAg.attentionReason = '';
+      this.agentsMap.set(agentId, nextAg);
+      this.emitAllDirectoryChanged();
+    }
+
+    try {
+      const reqId = this.nextRequestId('clratt');
+      const reqObj: Record<string, Object> = {
+        'type': 'clear_agent_attention',
+        'agentId': agentId,
+        'requestId': reqId
+      };
+      const payload = await this.sendRpc(reqId, 'clear_agent_attention_response', reqObj, 15000);
+      const agentsArr = JsonHelper.asArray(payload['agents']);
+      if (agentsArr.length > 0) {
+        for (let i = 0; i < agentsArr.length; i++) {
+          const agRec = JsonHelper.asRecord(agentsArr[i]);
+          if (agRec) {
+            const parsed = this.parseAgent(agRec, null);
+            if (parsed.id.length > 0) {
+              const cached = this.agentsMap.get(parsed.id);
+              if (cached && parsed.projectName.length === 0) {
+                parsed.projectName = cached.projectName;
+              }
+              this.agentsMap.set(parsed.id, parsed);
+            }
+          }
+        }
+        this.scheduleDirectoryChanged();
+      }
+    } finally {
+      this.clearingAttentionIds.delete(agentId);
+    }
   }
 
   public async setAgentMode(agentId: string, modeId: string, expectedProvider: string = ''): Promise<void> {
@@ -2646,7 +2810,11 @@ export class PaseoNativeClient {
               tagText = '执行出错';
             }
 
-            const displayTitle = agent.getDisplayTitle();
+            const displayTitle = this.getAgentSessionDisplayName(agent);
+            const tabTitle = agent.getDisplayTitle().trim();
+            if (alertKind === 'completed' && tabTitle.length > 0 && tabTitle !== displayTitle) {
+              bodyText = `${tabTitle} · 已完成，点击直达会话查看结果`;
+            }
             NotificationService.publishAgentAlert(
               this.context,
               alertKind === 'permission'
@@ -2701,7 +2869,7 @@ export class PaseoNativeClient {
       const isViewingThisAgent = inForeground && this.activeSubscribedAgentId === agentId;
       if (!isViewingThisAgent && !this.notifiedPermissionIds.has(perm.id)) {
         this.notifiedPermissionIds.add(perm.id);
-        const title = existingAgent ? existingAgent.getDisplayTitle() : 'Paseo 会话';
+        const title = this.getAgentSessionDisplayName(existingAgent ?? null);
         const permSummary = perm.title.length > 0 ? perm.title : perm.name;
         NotificationService.publishAgentAlert(
           this.context,
@@ -2739,7 +2907,13 @@ export class PaseoNativeClient {
           kept.push(existingAgent.pendingPermissions[i]);
         }
       }
-      existingAgent.pendingPermissions = kept;
+      const nextAg = existingAgent.clone();
+      nextAg.pendingPermissions = kept;
+      if (kept.length === 0 && nextAg.attentionReason === 'permission') {
+        nextAg.requiresAttention = false;
+        nextAg.attentionReason = '';
+      }
+      this.agentsMap.set(agentId, nextAg);
       this.emitAllDirectoryChanged();
     }
     this.listeners.forEach((l: PaseoClientListener) => {
@@ -3595,14 +3769,20 @@ export class PaseoNativeClient {
     if (this.manualDisconnect || this.authRejected) {
       return;
     }
+    const now = Date.now();
     this.pendingPingSentAt = 0;
     this.helloSentAt = 0;
     this.activeLatencyMs = -1;
+    if (this.usingRelay) {
+      this.lastRelayWsFailAt = now;
+    } else {
+      this.lastDirectWsFailAt = now;
+    }
     if (canFallbackToRelay && this.profile && this.hasRelayConfig(this.profile)) {
       if (!this.usingRelay) {
         this.directLatencyMs = -2;
       }
-      this.latencyUpdatedAt = Date.now();
+      this.latencyUpdatedAt = now;
       this.emitLatencyChanged();
       this.openSocket(true, false);
       return;
@@ -3612,7 +3792,7 @@ export class PaseoNativeClient {
     } else {
       this.directLatencyMs = -2;
     }
-    this.latencyUpdatedAt = Date.now();
+    this.latencyUpdatedAt = now;
     this.emitLatencyChanged();
     this.updateState('error', this.usingRelay ? 'relay' : 'direct', this.connState.endpointLabel, '', '', errorMsg);
     this.scheduleReconnect();
@@ -3637,15 +3817,21 @@ export class PaseoNativeClient {
 
   private startHeartbeat(): void {
     this.clearHeartbeatTimer();
+    this.heartbeatTickCount = 0;
     this.heartbeatTimer = setInterval(() => {
       if (this.connState.status === 'connected') {
         this.sendPingProbe(false);
+        this.heartbeatTickCount += 1;
+        // 自动优先模式下每 30 秒后台探测一次备用通道（例如从 5G 回到 Wi-Fi 时自动切回更低延迟的局域网）
+        if (this.profile && this.profile.preferChannel === 'auto' && this.heartbeatTickCount % 3 === 0 && !this.isProbingLatency) {
+          this.probeInactiveChannels(this.profile);
+        }
       }
     }, HEARTBEAT_INTERVAL_MS);
   }
 
   private sendPingProbe(force: boolean): void {
-    if (this.connState.status !== 'connected' || !this.ws) {
+    if (this.connState.status !== 'connected' || (!this.ws && !this.lanTcpWs)) {
       return;
     }
     const now = Date.now();
@@ -3665,11 +3851,77 @@ export class PaseoNativeClient {
     this.activeLatencyMs = safeRtt;
     if (this.usingRelay) {
       this.relayLatencyMs = safeRtt;
+      this.lastRelayWsFailAt = 0;
     } else {
       this.directLatencyMs = safeRtt;
+      this.lastDirectWsFailAt = 0;
     }
     this.latencyUpdatedAt = Date.now();
     this.emitLatencyChanged();
+    this.maybeAutoSwitchToFasterChannel();
+  }
+
+  /**
+   * 在「自动优先」模式下，根据已测得的双通道延迟自动切换到明显更低延迟的可用通道（带防抖与失败退避）
+   */
+  private maybeAutoSwitchToFasterChannel(): void {
+    if (this.manualDisconnect || this.authRejected || !this.profile) {
+      return;
+    }
+    if (this.profile.preferChannel !== 'auto' || this.connState.status !== 'connected') {
+      return;
+    }
+    if (this.pendingRpcs.size > 0 || this.pendingFileReads.size > 0) {
+      return;
+    }
+    const now = Date.now();
+    if (this.lastAutoSwitchAt > 0 && (now - this.lastAutoSwitchAt) < AUTO_SWITCH_COOLDOWN_MS) {
+      return;
+    }
+
+    if (this.usingRelay) {
+      const hasLan = this.profile.lanEndpoint.trim().length > 0;
+      const lanReady = hasLan && this.directLatencyMs > 0;
+      const lanNotCoolingDown = (now - this.lastDirectWsFailAt) >= CHANNEL_WS_FAIL_BACKOFF_MS;
+      const lanClearlyFaster = this.activeLatencyMs <= 0 ||
+        (this.directLatencyMs + 15 < this.activeLatencyMs);
+      if (lanReady && lanNotCoolingDown && lanClearlyFaster) {
+        hilog.info(
+          DOMAIN,
+          TAG,
+          'Auto-prefer switching Relay (%{public}dms) -> LAN (%{public}dms)',
+          this.activeLatencyMs,
+          this.directLatencyMs
+        );
+        this.lastAutoSwitchAt = now;
+        this.openSocket(false, true);
+      }
+      return;
+    }
+
+    // 当前在局域网直连：仅当自建中继连续 2 次探测均显著更快（至少快 30ms 且低于当前 65%）才切至中继，避免首包突发抖动误切
+    const hasRelay = this.hasRelayConfig(this.profile);
+    const relayReady = hasRelay && this.relayLatencyMs > 0 && this.activeLatencyMs > 0;
+    const relayNotCoolingDown = (now - this.lastRelayWsFailAt) >= CHANNEL_WS_FAIL_BACKOFF_MS;
+    const relayClearlyFaster = (this.relayLatencyMs + 30 < this.activeLatencyMs) &&
+      (this.relayLatencyMs < this.activeLatencyMs * 0.65);
+    if (relayReady && relayNotCoolingDown && relayClearlyFaster) {
+      this.lanSlowerStreak += 1;
+      if (this.lanSlowerStreak >= 2) {
+        hilog.info(
+          DOMAIN,
+          TAG,
+          'Auto-prefer switching LAN (%{public}dms) -> Relay (%{public}dms)',
+          this.activeLatencyMs,
+          this.relayLatencyMs
+        );
+        this.lanSlowerStreak = 0;
+        this.lastAutoSwitchAt = now;
+        this.openSocket(true, false);
+      }
+    } else {
+      this.lanSlowerStreak = 0;
+    }
   }
 
   private probeInactiveChannels(profile: NativeHostProfile): void {
@@ -3735,6 +3987,7 @@ export class PaseoNativeClient {
       this.isProbingLatency = false;
       this.latencyUpdatedAt = Date.now();
       this.emitLatencyChanged();
+      this.maybeAutoSwitchToFasterChannel();
     }).catch(() => {
       if (this.probeSeq !== mySeq) {
         return;
@@ -3800,6 +4053,15 @@ export class PaseoNativeClient {
       this.noiseSession.close();
       this.noiseSession = null;
     }
+    if (this.lanTcpWs) {
+      const lanTarget = this.lanTcpWs;
+      this.lanTcpWs = null;
+      try {
+        lanTarget.close();
+      } catch (_e) {
+        // ignore
+      }
+    }
     if (this.ws) {
       const target = this.ws;
       this.ws = null;
@@ -3828,6 +4090,7 @@ export class PaseoNativeClient {
     });
     this.pendingFileReads.clear();
     this.activeFileDownloads.clear();
+    this.clearingAttentionIds.clear();
   }
 
   private clearHeartbeatTimer(): void {

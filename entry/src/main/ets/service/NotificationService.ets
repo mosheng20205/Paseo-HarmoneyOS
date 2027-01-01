@@ -98,6 +98,8 @@ export class NotificationService {
       };
       const agent: WantAgent = await wantAgent.getWantAgent(wantAgentInfo);
 
+      const resolvedTitle = title && title.length > 0 ? title : 'Paseo 提醒';
+      const resolvedBody = body && body.length > 0 ? body : 'Agent 有新的状态更新，点击查看';
       const request: notificationManager.NotificationRequest = {
         id: id,
         notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
@@ -105,14 +107,16 @@ export class NotificationService {
         content: {
           notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
           normal: {
-            title: title && title.length > 0 ? title : 'Paseo 提醒',
-            text: body && body.length > 0 ? body : 'Agent 有新的状态更新，点击查看',
+            title: resolvedTitle,
+            text: resolvedBody,
             additionalText: tag
           }
         }
       };
 
       await notificationManager.publish(request);
+      hilog.info(DOMAIN, TAG, 'publishAgentAlert ok id=%{public}d title=%{public}s body=%{public}s',
+        id, resolvedTitle, resolvedBody);
       return id;
     } catch (e) {
       const err = e as BusinessError;

@@ -213,6 +213,10 @@ export struct NativeChatPage {
             if (wasRunning && agents[i].status !== 'running') {
               this.refreshObservatoryLiveRate();
             }
+            const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
+            if (inForeground) {
+              this.clearCurrentAgentAttentionIfNeeded(agents[i]);
+            }
             this.maybeAutoOpenPermissionSheet();
             break;
           }
@@ -260,6 +264,7 @@ export struct NativeChatPage {
     if (this.navParam.pendingTaskId.length > 0 && this.currentAgentId.length === 0) {
       this.attachPendingCreationTask(this.navParam.pendingTaskId);
     } else {
+      this.clearCurrentAgentAttentionIfNeeded();
       this.loadInitialTimeline();
     }
   }
@@ -309,6 +314,18 @@ export struct NativeChatPage {
       this.shouldOpenPermissionSheet = false;
       this.openBottomSheet('permissions');
     }
+  }
+
+  private clearCurrentAgentAttentionIfNeeded(targetAgent?: AgentSummary | null): void {
+    const ag = targetAgent ? targetAgent : this.agent;
+    const agentId = ag && ag.id.length > 0 ? ag.id : this.currentAgentId;
+    if (agentId.length === 0) {
+      return;
+    }
+    if (ag && (!ag.requiresAttention || ag.pendingPermissions.length > 0 || ag.attentionReason === 'permission')) {
+      return;
+    }
+    this.client.clearAgentAttentionIfNeeded(agentId);
   }
 
   private syncCurrentAgentFromCache(): void {
@@ -880,6 +897,7 @@ export struct NativeChatPage {
     this.resetRateTrackingForAgentSwitch();
     this.refreshPinState();
     this.syncCurrentAgentFromCache();
+    this.clearCurrentAgentAttentionIfNeeded();
     this.maybeAutoOpenPermissionSheet();
     this.loadInitialTimeline();
   }
@@ -1196,6 +1214,7 @@ export struct NativeChatPage {
           this.selectedProviderId = res.agent.provider;
           this.syncUsageAndMetricsFromAgent(res.agent);
           this.refreshWorkspaceAndSiblings();
+          this.clearCurrentAgentAttentionIfNeeded(res.agent);
           this.maybeAutoOpenPermissionSheet();
         }
         this.timeline = res.entries;
@@ -1951,6 +1970,7 @@ export struct NativeChatPage {
       return;
     }
 
+    this.clearCurrentAgentAttentionIfNeeded();
     this.client.sendAgentMessage(this.currentAgentId, promptToSend, filesToSend)
       .then(() => {
         this.isSending = false;
