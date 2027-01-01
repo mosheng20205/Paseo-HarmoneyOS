@@ -7,8 +7,10 @@ import {
   AgentModeItem,
   AgentSummary,
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
+  APP_STORAGE_DEFAULT_AGENT_PREFS_JSON,
   APP_STORAGE_QUICK_BOOKMARKS_JSON,
   BotSummary,
+  DefaultAgentPrefs,
   formatRelativeTime,
   formatShortDate,
   NativeHostProfile,
@@ -17,6 +19,8 @@ import {
   ProviderModelInfo,
   ProviderSnapshotItem,
   QuickBookmarkItem,
+  ResolvedAgentSelection,
+  resolveDefaultAgentSelection,
   SessionIsolationMode,
   SessionStateBucket,
   TransportChannel,
@@ -61,6 +65,7 @@ struct Index {
   @StorageProp('paseo_nav_target_seq') @Watch('onNotificationDeepLink') navTargetSeq: number = 0;
   @StorageProp(APP_STORAGE_KEEP_ALIVE_ENABLED) keepAliveEnabled: boolean = true;
   @StorageProp(APP_STORAGE_ALWAYS_EXPAND_REASONING) alwaysExpandReasoning: boolean = false;
+  @StorageProp(APP_STORAGE_DEFAULT_AGENT_PREFS_JSON) defaultAgentPrefsJson: string = '';
 
   @State notificationEnabled: boolean = true;
   @State showChannelBar: boolean = false;
@@ -104,6 +109,12 @@ struct Index {
   @State newBookmarkDraft: string = '';
   @State editingBookmarkId: string = '';
   @State editingBookmarkDraft: string = '';
+
+  // 默认 Agent 配置编辑草稿（设置 -> 默认新建配置）
+  @State defaultDraftProvider: string = '';
+  @State defaultDraftModel: string = '';
+  @State defaultDraftMode: string = '';
+  private newFormUserEdited: boolean = false;
 
   // 会话操作（重命名 / 新建标签 / 置顶）弹窗状态
   @State actionWorkspace: WorkspaceSummary | null = null;
@@ -149,6 +160,7 @@ struct Index {
     this.botsPluginAvailable = this.client.isBotsPluginAvailable();
     NativeProfileStore.loadAlwaysExpandReasoning(ctx);
     this.quickBookmarks = NativeProfileStore.loadQuickBookmarks(ctx);
+    NativeProfileStore.loadDefaultAgentPrefs(ctx);
 
     const active = this.getActiveProfile();
     if (active) {
@@ -197,7 +209,11 @@ struct Index {
       },
       onProvidersChanged: (list: Array<ProviderSnapshotItem>) => {
         this.providers = list;
-        this.syncDefaultProviderSelection();
+        if ((this.activeSheetType === 'new_session' || this.activeSheetType === 'new_tab') && !this.newFormUserEdited) {
+          this.applyDefaultAgentPrefsToNewForm();
+        } else {
+          this.syncDefaultProviderSelection();
+        }
       },
       onBotsChanged: (list: Array<BotSummary>, pluginAvailable: boolean) => {
         this.bots = list;
@@ -934,8 +950,32 @@ struct Index {
     if (!matched) {
       matched = this.providers[0];
       this.selectedProvider = matched.provider;
+      this.pickDefaultModelAndModeFor(matched);
+      return;
     }
+    let modelValid = this.selectedModel.length > 0 && matched.models.length === 0;
+    for (let i = 0; i < matched.models.length; i++) {
+      if (matched.models[i].id === this.selectedModel) {
+        modelValid = true;
+        break;
+      }
+    }
+    let modeValid = this.selectedMode.length > 0 && matched.modes.length === 0;
+    for (let i = 0; i < matched.modes.length; i++) {
+      if (matched.modes[i].id === this.selectedMode) {
+        modeValid = true;
+        break;
+      }
+    }
+    const keepModel = modelValid ? this.selectedModel : '';
+    const keepMode = modeValid ? this.selectedMode : '';
     this.pickDefaultModelAndModeFor(matched);
+    if (keepModel.length > 0) {
+      this.selectedModel = keepModel;
+    }
+    if (keepMode.length > 0) {
+      this.selectedMode = keepMode;
+    }
   }
 
   private pickDefaultModelAndModeFor(prov: ProviderSnapshotItem): void {
@@ -969,12 +1009,134 @@ struct Index {
     return null;
   }
 
-  private ensureProvidersLoaded(): void {
-    if (this.providers.length === 0 && this.connStatus === 'connected') {
-      this.client.fetchProvidersSnapshot().catch(() => {});
+  private getDefaultAgentPrefs(): DefaultAgentPrefs {
+    if (this.defaultAgentPrefsJson.length > 0) {
+      return NativeProfileStore.parseDefaultAgentPrefsJson(this.defaultAgentPrefsJson);
+    }
+    if (this.abilityContext) {
+      return NativeProfileStore.loadDefaultAgentPrefs(this.abilityContext);
+    }
+    return new DefaultAgentPrefs();
+  }
+
+  private applyDefaultAgentPrefsToNewForm(): void {
+    const prefs = this.getDefaultAgentPrefs();
+    if (this.providers.length === 0) {
+      if (prefs.isSet()) {
+        this.selectedProvider = prefs.provider;
+        this.selectedModel = prefs.model;
+        this.selectedMode = prefs.mode;
+      }
+      return;
+    }
+    if (prefs.isSet()) {
+      const resolved: ResolvedAgentSelection =
+        resolveDefaultAgentSelection(prefs, this.providers, this.selectedProvider);
+      this.selectedProvider = resolved.provider;
+      this.selectedModel = resolved.model;
+      this.selectedMode = resolved.mode;
     } else {
       this.syncDefaultProviderSelection();
     }
+  }
+
+  private ensureProvidersLoaded(): void {
+    if (this.providers.length === 0 && this.connStatus === 'connected') {
+      this.client.fetchProvidersSnapshot()
+        .then(() => {
+          if (!this.newFormUserEdited &&
+            (this.activeSheetType === 'new_session' || this.activeSheetType === 'new_tab')) {
+            this.applyDefaultAgentPrefsToNewForm();
+          }
+        })
+        .catch(() => {});
+    } else if (!this.newFormUserEdited) {
+      this.applyDefaultAgentPrefsToNewForm();
+    }
+  }
+
+  private openDefaultAgentPrefsEditor(): void {
+    const prefs = this.getDefaultAgentPrefs();
+    this.defaultDraftProvider = prefs.provider;
+    this.defaultDraftModel = prefs.model;
+    this.defaultDraftMode = prefs.mode;
+    if (this.providers.length === 0 && this.connStatus === 'connected') {
+      this.client.fetchProvidersSnapshot().catch(() => {});
+    }
+    this.activeSheetType = 'default_agent';
+    this.showActiveSheet = true;
+  }
+
+  private getDefaultDraftProviderObj(): ProviderSnapshotItem | null {
+    for (let i = 0; i < this.providers.length; i++) {
+      if (this.providers[i].provider === this.defaultDraftProvider) {
+        return this.providers[i];
+      }
+    }
+    return null;
+  }
+
+  private selectDefaultDraftProvider(p: ProviderSnapshotItem): void {
+    this.defaultDraftProvider = p.provider;
+    const resolved: ResolvedAgentSelection =
+      resolveDefaultAgentSelection(new DefaultAgentPrefs(p.provider, '', ''), this.providers, p.provider);
+    this.defaultDraftModel = resolved.model;
+    this.defaultDraftMode = resolved.mode;
+  }
+
+  private saveDefaultAgentPrefsSettings(clearAll: boolean): void {
+    const prefs = (clearAll || this.defaultDraftProvider.trim().length === 0)
+      ? new DefaultAgentPrefs()
+      : new DefaultAgentPrefs(
+        this.defaultDraftProvider.trim(),
+        this.defaultDraftModel.trim(),
+        this.defaultDraftMode.trim()
+      );
+    const json = NativeProfileStore.serializeDefaultAgentPrefs(prefs);
+    AppStorage.setOrCreate<string>(APP_STORAGE_DEFAULT_AGENT_PREFS_JSON, json);
+    this.defaultAgentPrefsJson = json;
+    if (this.abilityContext) {
+      NativeProfileStore.saveDefaultAgentPrefs(this.abilityContext, prefs);
+    }
+    this.showToast(prefs.isSet() ? '已保存默认配置，新建会话/标签将自动引用' : '已恢复为默认自动选择');
+    this.activeSheetType = 'host';
+  }
+
+  private getDefaultAgentPrefsSummary(): string {
+    const prefs = this.getDefaultAgentPrefs();
+    if (!prefs.isSet()) {
+      return '未设置 · 新建时默认跟随当前/首个可用供应商';
+    }
+    let providerLabel = prefs.provider;
+    let modelLabel = prefs.model.length > 0 ? prefs.model : '默认模型';
+    let modeLabel = prefs.mode.length > 0 ? prefs.mode : '默认权限';
+    for (let i = 0; i < this.providers.length; i++) {
+      const prov = this.providers[i];
+      if (prov.provider !== prefs.provider) {
+        continue;
+      }
+      providerLabel = prov.label;
+      for (let j = 0; j < prov.models.length; j++) {
+        if (prov.models[j].id === prefs.model) {
+          modelLabel = prov.models[j].label;
+          break;
+        }
+      }
+      if (prefs.model.length === 0) {
+        modelLabel = '供应商默认模型';
+      }
+      for (let k = 0; k < prov.modes.length; k++) {
+        if (prov.modes[k].id === prefs.mode) {
+          modeLabel = prov.modes[k].getFriendlyLabel();
+          break;
+        }
+      }
+      if (prefs.mode.length === 0) {
+        modeLabel = '供应商默认权限';
+      }
+      break;
+    }
+    return `${providerLabel} · ${modelLabel} · ${modeLabel}`;
   }
 
   private selectTargetProjectForNewSession(grp: ProjectWorkspaceGroup | null): void {
@@ -1004,6 +1166,7 @@ struct Index {
     this.targetWorkspace = null;
     this.newSessionTitle = '';
     this.initialPromptText = '';
+    this.newFormUserEdited = false;
     if (grp) {
       this.selectTargetProjectForNewSession(grp);
     } else if (this.projectGroups.length > 0) {
@@ -1011,6 +1174,10 @@ struct Index {
     } else {
       this.selectTargetProjectForNewSession(null);
     }
+    if (this.abilityContext) {
+      NativeProfileStore.loadDefaultAgentPrefs(this.abilityContext);
+    }
+    this.applyDefaultAgentPrefsToNewForm();
     this.ensureProvidersLoaded();
     this.openHomeSheet('new_session');
   }
@@ -1026,6 +1193,11 @@ struct Index {
     this.targetWorkspace = ws;
     this.newTabTitle = '';
     this.initialPromptText = '';
+    this.newFormUserEdited = false;
+    if (this.abilityContext) {
+      NativeProfileStore.loadDefaultAgentPrefs(this.abilityContext);
+    }
+    this.applyDefaultAgentPrefsToNewForm();
     this.ensureProvidersLoaded();
     this.openHomeSheet('new_tab');
   }
@@ -1665,6 +1837,7 @@ struct Index {
                 color: this.selectedProvider === p.provider ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
               })
               .onClick(() => {
+                this.newFormUserEdited = true;
                 this.selectedProvider = p.provider;
                 this.pickDefaultModelAndModeFor(p);
               })
@@ -1704,6 +1877,7 @@ struct Index {
                   color: this.selectedModel === m.id ? PaseoColors.TEAL : PaseoColors.BORDER_DEFAULT
                 })
                 .onClick(() => {
+                  this.newFormUserEdited = true;
                   this.selectedModel = m.id;
                 })
               }, (m: ProviderModelInfo) => `${this.selectedProvider}_${m.id}`)
@@ -1725,31 +1899,29 @@ struct Index {
             .fontColor(PaseoColors.TEXT_MUTED)
             .width('100%')
 
-          Scroll() {
-            Row({ space: 8 }) {
-              ForEach(this.getSelectedProviderObj()!.modes, (md: AgentModeItem) => {
-                Row() {
-                  Text(md.getFriendlyLabel())
-                    .fontSize(12)
-                    .fontWeight(this.selectedMode === md.id ? FontWeight.Medium : FontWeight.Normal)
-                    .fontColor(this.selectedMode === md.id ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
-                }
-                .height(34)
-                .padding({ left: 12, right: 12 })
-                .borderRadius(PaseoRadius.SM)
-                .backgroundColor(this.selectedMode === md.id ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
-                .border({
-                  width: 1,
-                  color: this.selectedMode === md.id ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_DEFAULT
-                })
-                .onClick(() => {
-                  this.selectedMode = md.id;
-                })
-              }, (md: AgentModeItem) => `${this.selectedProvider}_${md.id}`)
-            }
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.getSelectedProviderObj()!.modes, (md: AgentModeItem) => {
+              Row() {
+                Text(md.getFriendlyLabel())
+                  .fontSize(12)
+                  .fontWeight(this.selectedMode === md.id ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.selectedMode === md.id ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
+              }
+              .height(34)
+              .padding({ left: 12, right: 12 })
+              .margin({ right: 8, bottom: 8 })
+              .borderRadius(PaseoRadius.SM)
+              .backgroundColor(this.selectedMode === md.id ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: this.selectedMode === md.id ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_DEFAULT
+              })
+              .onClick(() => {
+                this.newFormUserEdited = true;
+                this.selectedMode = md.id;
+              })
+            }, (md: AgentModeItem) => `${this.selectedProvider}_${md.id}`)
           }
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
           .width('100%')
         }
         .width('100%')
@@ -2398,6 +2570,56 @@ struct Index {
           .borderRadius(PaseoRadius.MD)
           .backgroundColor(PaseoColors.BG_CARD)
           .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+        }
+        .width('100%')
+
+        // 默认 Agent 新建配置（供应商 / 模型 / 权限模式，新建会话与新建标签自动引用）
+        Column({ space: 8 }) {
+          Text('默认新建配置')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Row({ space: 12 }) {
+            Row() {
+              SymbolGlyph($r('sys.symbol.wand_and_stars'))
+                .fontSize(17)
+                .fontColor([PaseoColors.ACCENT_TEXT])
+            }
+            .width(36)
+            .height(36)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(PaseoRadius.SM)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+
+            Column({ space: 3 }) {
+              Text('默认 Agent 供应商 / 模型 / 权限')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+              Text(this.getDefaultAgentPrefsSummary())
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_MUTED)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(14)
+              .fontColor([PaseoColors.TEXT_MUTED])
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .onClick(() => {
+            this.openDefaultAgentPrefsEditor();
+          })
         }
         .width('100%')
 
@@ -3764,11 +3986,294 @@ struct Index {
   }
 
   @Builder
+  private defaultAgentPrefsSheetBuilder() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Row({ space: 10 }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.chevron_left'))
+              .fontSize(16)
+              .fontColor([PaseoColors.TEXT_PRIMARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.activeSheetType = 'host';
+          })
+
+          Column({ space: 2 }) {
+            Text('默认 Agent 配置')
+              .fontSize(PaseoType.TITLE_MD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('新建独立会话或新建标签时自动预选以下配置')
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(34)
+          .height(34)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .onClick(() => {
+            this.closeHomeSheet();
+          })
+        }
+        .width('100%')
+
+        if (this.providers.length === 0) {
+          Row({ space: 10 }) {
+            Column({ space: 3 }) {
+              Text('供应商列表尚未加载')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+              Text(
+                this.connStatus === 'connected'
+                  ? '可点击下方按钮重新拉取主机支持的供应商、模型与权限模式'
+                  : '请先连接 Paseo 主机以获取可选的模型与权限模式'
+              )
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_MUTED)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Button('拉取')
+              .height(32)
+              .fontSize(12)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+              .backgroundColor(PaseoColors.ACCENT_SOFT)
+              .borderRadius(PaseoRadius.SM)
+              .enabled(this.connStatus === 'connected')
+              .onClick(() => {
+                this.client.fetchProvidersSnapshot().catch(() => {});
+              })
+          }
+          .width('100%')
+          .padding(12)
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD)
+          .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+        }
+
+        // 1. Agent 供应商
+        Column({ space: 8 }) {
+          Text('默认 Agent 供应商')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .width('100%')
+
+          Scroll() {
+            Row({ space: 8 }) {
+              ForEach(this.providers, (p: ProviderSnapshotItem) => {
+                Row() {
+                  Text(p.label)
+                    .fontSize(13)
+                    .fontWeight(this.defaultDraftProvider === p.provider ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.defaultDraftProvider === p.provider ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                }
+                .height(36)
+                .padding({ left: 14, right: 14 })
+                .borderRadius(PaseoRadius.MD)
+                .backgroundColor(this.defaultDraftProvider === p.provider ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.defaultDraftProvider === p.provider ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.selectDefaultDraftProvider(p);
+                })
+              }, (p: ProviderSnapshotItem) => p.provider)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+
+          if (this.defaultDraftProvider.length > 0 && !this.getDefaultDraftProviderObj()) {
+            Text(`已保存供应商：${this.defaultDraftProvider}（当前列表未包含，保存后若主机不支持将回退自动选择）`)
+              .fontSize(11)
+              .fontColor(PaseoColors.WARNING_TEXT)
+              .width('100%')
+          }
+        }
+        .width('100%')
+
+        // 2. 默认模型
+        if (this.defaultDraftProvider.length > 0) {
+          Column({ space: 8 }) {
+            Text('默认模型')
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .width('100%')
+
+            Scroll() {
+              Row({ space: 8 }) {
+                Row() {
+                  Text('供应商默认模型')
+                    .fontSize(12)
+                    .fontWeight(this.defaultDraftModel.length === 0 ? FontWeight.Medium : FontWeight.Normal)
+                    .fontColor(this.defaultDraftModel.length === 0 ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SECONDARY)
+                }
+                .height(34)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(PaseoRadius.SM)
+                .backgroundColor(this.defaultDraftModel.length === 0 ? PaseoColors.TEAL_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.defaultDraftModel.length === 0 ? PaseoColors.TEAL : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.defaultDraftModel = '';
+                })
+
+                if (this.getDefaultDraftProviderObj()) {
+                  ForEach(this.getDefaultDraftProviderObj()!.models, (m: ProviderModelInfo) => {
+                    Row() {
+                      Text(m.label)
+                        .fontSize(12)
+                        .fontWeight(this.defaultDraftModel === m.id ? FontWeight.Medium : FontWeight.Normal)
+                        .fontColor(this.defaultDraftModel === m.id ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SECONDARY)
+                    }
+                    .height(34)
+                    .padding({ left: 12, right: 12 })
+                    .borderRadius(PaseoRadius.SM)
+                    .backgroundColor(this.defaultDraftModel === m.id ? PaseoColors.TEAL_BG : PaseoColors.BG_CARD)
+                    .border({
+                      width: 1,
+                      color: this.defaultDraftModel === m.id ? PaseoColors.TEAL : PaseoColors.BORDER_DEFAULT
+                    })
+                    .onClick(() => {
+                      this.defaultDraftModel = m.id;
+                    })
+                  }, (m: ProviderModelInfo) => `default_${this.defaultDraftProvider}_${m.id}`)
+                }
+              }
+            }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .width('100%')
+          }
+          .width('100%')
+        }
+
+        // 3. 默认权限模式
+        if (this.defaultDraftProvider.length > 0) {
+          Column({ space: 8 }) {
+            Text('默认权限模式')
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .width('100%')
+
+            Flex({ wrap: FlexWrap.Wrap }) {
+              Row() {
+                Text('供应商默认权限')
+                  .fontSize(12)
+                  .fontWeight(this.defaultDraftMode.length === 0 ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.defaultDraftMode.length === 0 ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
+              }
+              .height(34)
+              .padding({ left: 12, right: 12 })
+              .margin({ right: 8, bottom: 8 })
+              .borderRadius(PaseoRadius.SM)
+              .backgroundColor(this.defaultDraftMode.length === 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: this.defaultDraftMode.length === 0 ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_DEFAULT
+              })
+              .onClick(() => {
+                this.defaultDraftMode = '';
+              })
+
+              if (this.getDefaultDraftProviderObj()) {
+                ForEach(this.getDefaultDraftProviderObj()!.modes, (md: AgentModeItem) => {
+                  Row() {
+                    Text(md.getFriendlyLabel())
+                      .fontSize(12)
+                      .fontWeight(this.defaultDraftMode === md.id ? FontWeight.Medium : FontWeight.Normal)
+                      .fontColor(this.defaultDraftMode === md.id ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
+                  }
+                  .height(34)
+                  .padding({ left: 12, right: 12 })
+                  .margin({ right: 8, bottom: 8 })
+                  .borderRadius(PaseoRadius.SM)
+                  .backgroundColor(this.defaultDraftMode === md.id ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+                  .border({
+                    width: 1,
+                    color: this.defaultDraftMode === md.id ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_DEFAULT
+                  })
+                  .onClick(() => {
+                    this.defaultDraftMode = md.id;
+                  })
+                }, (md: AgentModeItem) => `default_${this.defaultDraftProvider}_${md.id}`)
+              }
+            }
+            .width('100%')
+
+            Text('提示：开启新建弹窗后仍可临时修改本次的供应商、模型或权限，不影响此处保存的默认值。')
+              .fontSize(11)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .width('100%')
+          }
+          .width('100%')
+        }
+
+        Row({ space: 10 }) {
+          Button('恢复自动')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(14)
+            .fontColor(PaseoColors.TEXT_SECONDARY)
+            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+            .borderRadius(PaseoRadius.MD)
+            .onClick(() => {
+              this.saveDefaultAgentPrefsSettings(true);
+            })
+
+          Button('保存默认配置')
+            .layoutWeight(2)
+            .height(44)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .backgroundColor(PaseoColors.ACCENT_BG)
+            .borderRadius(PaseoRadius.MD)
+            .onClick(() => {
+              this.saveDefaultAgentPrefsSettings(false);
+            })
+        }
+        .width('100%')
+        .padding({ top: 4 })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+    }
+    .backgroundColor(PaseoColors.BG_SURFACE)
+  }
+
+  @Builder
   private activeHomeSheetBuilder() {
     if (this.activeSheetType === 'host') {
       this.hostManageSheetBuilder()
     } else if (this.activeSheetType === 'bookmarks') {
       this.bookmarksManageSheetBuilder()
+    } else if (this.activeSheetType === 'default_agent') {
+      this.defaultAgentPrefsSheetBuilder()
     } else if (this.activeSheetType === 'new_tab') {
       this.newTabSheetBuilder()
     } else if (this.activeSheetType === 'session_actions') {

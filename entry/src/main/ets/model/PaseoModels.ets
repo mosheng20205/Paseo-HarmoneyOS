@@ -19,9 +19,11 @@ const KEY_ACTIVE_ID = 'active_profile_id';
 const KEY_PINNED_AGENTS = 'pinned_agent_ids_json';
 const KEY_ALWAYS_EXPAND_REASONING = 'always_expand_reasoning';
 const KEY_QUICK_BOOKMARKS = 'quick_bookmarks_json';
+const KEY_DEFAULT_AGENT_PREFS = 'default_agent_prefs_json';
 
 export const APP_STORAGE_ALWAYS_EXPAND_REASONING = 'paseo_always_expand_reasoning';
 export const APP_STORAGE_QUICK_BOOKMARKS_JSON = 'paseo_quick_bookmarks_json';
+export const APP_STORAGE_DEFAULT_AGENT_PREFS_JSON = 'paseo_default_agent_prefs_json';
 
 export const PERSONAL_ASSISTANTS_PLUGIN_ID = 'personal-assistants';
 export const BOT_METADATA_KEY = 'personal-assistants.bot-id';
@@ -1128,6 +1130,128 @@ interface RawQuickBookmarkJson {
   text?: string;
 }
 
+interface RawDefaultAgentPrefsJson {
+  provider?: string;
+  model?: string;
+  mode?: string;
+}
+
+/**
+ * 全局默认 Agent 配置（设置页维护）：新建独立会话 / 新建标签时自动引用。
+ * provider 为空字符串表示未启用自定义默认，回退到原有默认逻辑。
+ * model / mode 为空字符串表示跟随该供应商自身的默认模型 / 默认权限模式。
+ */
+export class DefaultAgentPrefs {
+  provider: string = '';
+  model: string = '';
+  mode: string = '';
+
+  constructor(provider: string = '', model: string = '', mode: string = '') {
+    this.provider = provider;
+    this.model = model;
+    this.mode = mode;
+  }
+
+  public isSet(): boolean {
+    return this.provider.trim().length > 0;
+  }
+
+  public clone(): DefaultAgentPrefs {
+    return new DefaultAgentPrefs(this.provider, this.model, this.mode);
+  }
+}
+
+export interface ResolvedAgentSelection {
+  provider: string;
+  model: string;
+  mode: string;
+}
+
+function pickProviderFallbackModel(prov: ProviderSnapshotItem): string {
+  for (let i = 0; i < prov.models.length; i++) {
+    if (prov.models[i].isDefault) {
+      return prov.models[i].id;
+    }
+  }
+  return prov.models.length > 0 ? prov.models[0].id : '';
+}
+
+function pickProviderFallbackMode(prov: ProviderSnapshotItem): string {
+  if (prov.defaultModeId.length > 0) {
+    return prov.defaultModeId;
+  }
+  return prov.modes.length > 0 ? prov.modes[0].id : '';
+}
+
+/**
+ * 将默认 Agent 配置解析为当前主机可用供应商列表下的具体 provider / model / mode。
+ * 若默认供应商在当前主机不存在，则回退到 fallbackProvider 或首个可用供应商。
+ */
+export function resolveDefaultAgentSelection(
+  prefs: DefaultAgentPrefs,
+  providers: Array<ProviderSnapshotItem>,
+  fallbackProvider: string
+): ResolvedAgentSelection {
+  const result: ResolvedAgentSelection = { provider: '', model: '', mode: '' };
+  const usePrefsProvider = prefs.isSet();
+  let matched: ProviderSnapshotItem | null = null;
+  const wantedProvider = usePrefsProvider ? prefs.provider : fallbackProvider;
+  for (let i = 0; i < providers.length; i++) {
+    if (providers[i].provider === wantedProvider) {
+      matched = providers[i];
+      break;
+    }
+  }
+  if (!matched) {
+    if (providers.length === 0) {
+      result.provider = wantedProvider.length > 0 ? wantedProvider : (fallbackProvider.length > 0 ? fallbackProvider : 'claude');
+      if (usePrefsProvider) {
+        result.model = prefs.model;
+        result.mode = prefs.mode;
+      }
+      return result;
+    }
+    matched = providers[0];
+  }
+
+  result.provider = matched.provider;
+  const matchedPrefsProvider = usePrefsProvider && prefs.provider === matched.provider;
+  const wantModel = matchedPrefsProvider ? prefs.model : '';
+  if (wantModel.length > 0) {
+    if (matched.models.length === 0) {
+      result.model = wantModel;
+    } else {
+      for (let i = 0; i < matched.models.length; i++) {
+        if (matched.models[i].id === wantModel) {
+          result.model = wantModel;
+          break;
+        }
+      }
+    }
+  }
+  if (result.model.length === 0) {
+    result.model = pickProviderFallbackModel(matched);
+  }
+
+  const wantMode = matchedPrefsProvider ? prefs.mode : '';
+  if (wantMode.length > 0) {
+    if (matched.modes.length === 0) {
+      result.mode = wantMode;
+    } else {
+      for (let i = 0; i < matched.modes.length; i++) {
+        if (matched.modes[i].id === wantMode) {
+          result.mode = wantMode;
+          break;
+        }
+      }
+    }
+  }
+  if (result.mode.length === 0) {
+    result.mode = pickProviderFallbackMode(matched);
+  }
+  return result;
+}
+
 export class NativeProfileStore {
   public static createDefaultProfile(): NativeHostProfile {
     return new NativeHostProfile(
@@ -1337,6 +1461,65 @@ export class NativeProfileStore {
     try {
       const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
       pref.putSync(KEY_QUICK_BOOKMARKS, json);
+      pref.flush().catch(() => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  public static parseDefaultAgentPrefsJson(rawJson: string): DefaultAgentPrefs {
+    if (!rawJson || rawJson.trim().length === 0) {
+      return new DefaultAgentPrefs();
+    }
+    try {
+      const parsed = JSON.parse(rawJson) as RawDefaultAgentPrefsJson;
+      if (!parsed) {
+        return new DefaultAgentPrefs();
+      }
+      return new DefaultAgentPrefs(
+        typeof parsed.provider === 'string' ? parsed.provider.trim() : '',
+        typeof parsed.model === 'string' ? parsed.model.trim() : '',
+        typeof parsed.mode === 'string' ? parsed.mode.trim() : ''
+      );
+    } catch (_e) {
+      return new DefaultAgentPrefs();
+    }
+  }
+
+  public static serializeDefaultAgentPrefs(prefs: DefaultAgentPrefs): string {
+    const raw: RawDefaultAgentPrefsJson = {
+      provider: prefs.provider.trim(),
+      model: prefs.model.trim(),
+      mode: prefs.mode.trim()
+    };
+    return JSON.stringify(raw);
+  }
+
+  public static loadDefaultAgentPrefs(context: common.Context): DefaultAgentPrefs {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      const rawJson = pref.getSync(KEY_DEFAULT_AGENT_PREFS, '') as string;
+      const prefs = NativeProfileStore.parseDefaultAgentPrefsJson(rawJson);
+      AppStorage.setOrCreate<string>(
+        APP_STORAGE_DEFAULT_AGENT_PREFS_JSON,
+        NativeProfileStore.serializeDefaultAgentPrefs(prefs)
+      );
+      return prefs;
+    } catch (_e) {
+      AppStorage.setOrCreate<string>(
+        APP_STORAGE_DEFAULT_AGENT_PREFS_JSON,
+        NativeProfileStore.serializeDefaultAgentPrefs(new DefaultAgentPrefs())
+      );
+      return new DefaultAgentPrefs();
+    }
+  }
+
+  public static saveDefaultAgentPrefs(context: common.Context, prefs: DefaultAgentPrefs): void {
+    const json = NativeProfileStore.serializeDefaultAgentPrefs(prefs);
+    AppStorage.setOrCreate<string>(APP_STORAGE_DEFAULT_AGENT_PREFS_JSON, json);
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_DEFAULT_AGENT_PREFS, json);
       pref.flush().catch(() => {});
     } catch (_e) {
       // ignore

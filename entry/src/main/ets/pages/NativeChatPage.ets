@@ -10,6 +10,7 @@ import {
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
   APP_STORAGE_QUICK_BOOKMARKS_JSON,
   BotDelegationTarget,
+  DefaultAgentPrefs,
   formatRelativeTime,
   NativeProfileStore,
   PendingComposerAttachment,
@@ -19,6 +20,8 @@ import {
   ProviderModelInfo,
   ProviderSnapshotItem,
   QuickBookmarkItem,
+  ResolvedAgentSelection,
+  resolveDefaultAgentSelection,
   SessionIsolationMode,
   SessionStateBucket,
   TimelineImageItem,
@@ -179,6 +182,7 @@ export struct NativeChatPage {
   @State createPromptText: string = '';
   @State createIsolation: SessionIsolationMode = 'directory';
   @State isCreatingItem: boolean = false;
+  private pendingCreateDefaultPrefs: DefaultAgentPrefs | null = null;
 
   // 会话分叉（Fork 到新标签页 / 新工作区）状态
   @State forkingItemKey: string = '';
@@ -254,7 +258,11 @@ export struct NativeChatPage {
       },
       onProvidersChanged: (list: Array<ProviderSnapshotItem>) => {
         this.providers = list;
-        this.syncCreateProviderDefaults();
+        if (this.pendingCreateDefaultPrefs !== null) {
+          this.applyPendingCreateDefaultPrefs();
+        } else {
+          this.syncCreateProviderDefaults();
+        }
       },
       onTimelineStream: (update: TimelineStreamUpdate) => {
         if (update.agentId !== this.currentAgentId) {
@@ -978,19 +986,93 @@ export struct NativeChatPage {
     if (this.providers.length === 0) {
       return;
     }
-    const preferred = this.agent && this.agent.provider.length > 0 ? this.agent.provider : this.createProviderId;
     let matched: ProviderSnapshotItem | null = null;
     for (let i = 0; i < this.providers.length; i++) {
-      if (this.providers[i].provider === preferred) {
+      if (this.providers[i].provider === this.createProviderId) {
         matched = this.providers[i];
         break;
+      }
+    }
+    if (!matched && this.agent && this.agent.provider.length > 0) {
+      for (let i = 0; i < this.providers.length; i++) {
+        if (this.providers[i].provider === this.agent.provider) {
+          matched = this.providers[i];
+          break;
+        }
       }
     }
     if (!matched) {
       matched = this.providers[0];
     }
     this.createProviderId = matched.provider;
+    let modelValid = this.createModelId.length > 0 && matched.models.length === 0;
+    for (let i = 0; i < matched.models.length; i++) {
+      if (matched.models[i].id === this.createModelId) {
+        modelValid = true;
+        break;
+      }
+    }
+    let modeValid = this.createModeId.length > 0 && matched.modes.length === 0;
+    for (let i = 0; i < matched.modes.length; i++) {
+      if (matched.modes[i].id === this.createModeId) {
+        modeValid = true;
+        break;
+      }
+    }
+    const keepModel = modelValid ? this.createModelId : '';
+    const keepMode = modeValid ? this.createModeId : '';
     this.pickCreateModelAndModeFor(matched);
+    if (keepModel.length > 0) {
+      this.createModelId = keepModel;
+    }
+    if (keepMode.length > 0) {
+      this.createModeId = keepMode;
+    }
+  }
+
+  private applyPendingCreateDefaultPrefs(): void {
+    const prefs = this.pendingCreateDefaultPrefs;
+    if (!prefs || this.providers.length === 0) {
+      return;
+    }
+    const resolved: ResolvedAgentSelection = resolveDefaultAgentSelection(prefs, this.providers, '');
+    this.createProviderId = resolved.provider;
+    this.createModelId = resolved.model;
+    this.createModeId = resolved.mode;
+    this.pendingCreateDefaultPrefs = null;
+  }
+
+  /**
+   * 打开新建标签 / 新建独立会话弹窗时应用设置页中的默认 Agent 配置。
+   * 未配置默认供应商时保持原有逻辑（沿用当前会话供应商及默认模型/权限）。
+   */
+  private prepareCreateDefaultsForOpen(): void {
+    const prefs = this.abilityContext
+      ? NativeProfileStore.loadDefaultAgentPrefs(this.abilityContext)
+      : new DefaultAgentPrefs();
+    if (prefs.isSet()) {
+      this.pendingCreateDefaultPrefs = prefs;
+      this.createProviderId = prefs.provider;
+      if (this.providers.length > 0) {
+        this.applyPendingCreateDefaultPrefs();
+      } else {
+        this.createModelId = prefs.model;
+        this.createModeId = prefs.mode;
+        this.client.fetchProvidersSnapshot()
+          .then(() => {
+            this.applyPendingCreateDefaultPrefs();
+          })
+          .catch(() => {});
+      }
+    } else {
+      this.pendingCreateDefaultPrefs = null;
+      this.createProviderId = (this.agent && this.agent.provider.length > 0) ? this.agent.provider : 'claude';
+      if (this.providers.length === 0) {
+        this.client.fetchProvidersSnapshot().catch(() => {});
+      } else {
+        this.syncCreateProviderDefaults();
+      }
+    }
   }
 
   private pickCreateModelAndModeFor(prov: ProviderSnapshotItem): void {
@@ -1047,11 +1129,7 @@ export struct NativeChatPage {
     }
     this.createTitleText = '';
     this.createPromptText = '';
-    if (this.providers.length === 0) {
-      this.client.fetchProvidersSnapshot().catch(() => {});
-    } else {
-      this.syncCreateProviderDefaults();
-    }
+    this.prepareCreateDefaultsForOpen();
     this.openBottomSheet('new_tab');
   }
 
@@ -1068,11 +1146,7 @@ export struct NativeChatPage {
     this.createPromptText = '';
     const ws = this.buildWorkspaceFallback();
     this.createIsolation = ws.projectRootPath.length > 0 ? 'directory' : 'managed_directory';
-    if (this.providers.length === 0) {
-      this.client.fetchProvidersSnapshot().catch(() => {});
-    } else {
-      this.syncCreateProviderDefaults();
-    }
+    this.prepareCreateDefaultsForOpen();
     this.openBottomSheet('new_session');
   }
 
@@ -1151,6 +1225,7 @@ export struct NativeChatPage {
 
         // 分叉到新工作区：打开配置面板并预填当前项目/模型/模式与分叉上下文
         this.pendingForkWorkspaceAttachment = forkAtt;
+        this.pendingCreateDefaultPrefs = null;
         this.createTitleText = '';
         this.createPromptText = '';
         this.createProviderId = inheritedProvider;
@@ -2832,6 +2907,7 @@ export struct NativeChatPage {
                 color: this.createProviderId === p.provider ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
               })
               .onClick(() => {
+                this.pendingCreateDefaultPrefs = null;
                 this.createProviderId = p.provider;
                 this.pickCreateModelAndModeFor(p);
               })
@@ -2870,6 +2946,7 @@ export struct NativeChatPage {
                   color: this.createModelId === m.id ? PaseoColors.TEAL : PaseoColors.BORDER_DEFAULT
                 })
                 .onClick(() => {
+                  this.pendingCreateDefaultPrefs = null;
                   this.createModelId = m.id;
                 })
               }, (m: ProviderModelInfo) => `${this.createProviderId}_${m.id}`)
@@ -2890,31 +2967,29 @@ export struct NativeChatPage {
             .fontColor(PaseoColors.TEXT_MUTED)
             .width('100%')
 
-          Scroll() {
-            Row({ space: 8 }) {
-              ForEach(this.getCreateProviderObj()!.modes, (md: AgentModeItem) => {
-                Row() {
-                  Text(md.getFriendlyLabel())
-                    .fontSize(12)
-                    .fontWeight(this.createModeId === md.id ? FontWeight.Medium : FontWeight.Normal)
-                    .fontColor(this.createModeId === md.id ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
-                }
-                .height(34)
-                .padding({ left: 12, right: 12 })
-                .borderRadius(PaseoRadius.SM)
-                .backgroundColor(this.createModeId === md.id ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
-                .border({
-                  width: 1,
-                  color: this.createModeId === md.id ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_DEFAULT
-                })
-                .onClick(() => {
-                  this.createModeId = md.id;
-                })
-              }, (md: AgentModeItem) => `${this.createProviderId}_${md.id}`)
-            }
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.getCreateProviderObj()!.modes, (md: AgentModeItem) => {
+              Row() {
+                Text(md.getFriendlyLabel())
+                  .fontSize(12)
+                  .fontWeight(this.createModeId === md.id ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.createModeId === md.id ? PaseoColors.WARNING_TEXT : PaseoColors.TEXT_SECONDARY)
+              }
+              .height(34)
+              .padding({ left: 12, right: 12 })
+              .margin({ right: 8, bottom: 8 })
+              .borderRadius(PaseoRadius.SM)
+              .backgroundColor(this.createModeId === md.id ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+              .border({
+                width: 1,
+                color: this.createModeId === md.id ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_DEFAULT
+              })
+              .onClick(() => {
+                this.pendingCreateDefaultPrefs = null;
+                this.createModeId = md.id;
+              })
+            }, (md: AgentModeItem) => `${this.createProviderId}_${md.id}`)
           }
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
           .width('100%')
         }
         .width('100%')
