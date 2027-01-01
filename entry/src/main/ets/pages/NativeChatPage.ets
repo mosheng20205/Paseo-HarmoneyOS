@@ -3178,78 +3178,80 @@ export struct NativeChatPage {
 
   @Builder
   private providerPickerSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Column({ space: 2 }) {
-            Text('切换供应商与模型')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('修改当前标签页所使用的 AI 供应商或模型')
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeBottomSheet();
-          })
+    Column({ space: 14 }) {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('切换供应商与模型')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text('修改当前标签页所使用的 AI 供应商或模型')
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
         }
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
 
-        Scroll() {
-          Row({ space: 8 }) {
-            ForEach(this.providers, (p: ProviderSnapshotItem) => {
-              Row() {
-                Text(p.label)
-                  .fontSize(13)
-                  .fontWeight(this.selectedProviderId === p.provider ? FontWeight.Medium : FontWeight.Normal)
-                  .fontColor(this.selectedProviderId === p.provider ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
-              }
-              .height(36)
-              .padding({ left: 14, right: 14 })
-              .borderRadius(PaseoRadius.MD)
-              .backgroundColor(this.selectedProviderId === p.provider ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-              .border({
-                width: 1,
-                color: this.selectedProviderId === p.provider ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
-              })
-              .onClick(() => {
-                this.selectedProviderId = p.provider;
-              })
-            }, (p: ProviderSnapshotItem) => p.provider)
-          }
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeBottomSheet();
+        })
+      }
+      .width('100%')
 
-        if (this.getModelsForSelectedProvider().length === 0) {
-          Button(`切换到 ${this.selectedProviderId}（默认模型）`)
-            .width('100%')
-            .height(44)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-            .backgroundColor(PaseoColors.ACCENT_BG)
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(this.providers, (p: ProviderSnapshotItem) => {
+            Row() {
+              Text(p.label)
+                .fontSize(13)
+                .fontWeight(this.selectedProviderId === p.provider ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.selectedProviderId === p.provider ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+            }
+            .height(36)
+            .padding({ left: 14, right: 14 })
             .borderRadius(PaseoRadius.MD)
-            .enabled(!this.isSwitchingProvider && this.selectedProviderId.length > 0)
-            .onClick(() => {
-              this.applyProviderOrModelSwitch(this.selectedProviderId, '');
+            .backgroundColor(this.selectedProviderId === p.provider ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({
+              width: 1,
+              color: this.selectedProviderId === p.provider ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
             })
-        } else {
+            .onClick(() => {
+              this.selectedProviderId = p.provider;
+            })
+          }, (p: ProviderSnapshotItem) => p.provider)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+
+      if (this.getModelsForSelectedProvider().length === 0) {
+        Button(`切换到 ${this.selectedProviderId}（默认模型）`)
+          .width('100%')
+          .height(44)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(PaseoColors.ACCENT_BG)
+          .borderRadius(PaseoRadius.MD)
+          .enabled(!this.isSwitchingProvider && this.selectedProviderId.length > 0)
+          .onClick(() => {
+            this.applyProviderOrModelSwitch(this.selectedProviderId, '');
+          })
+      } else {
+        // 模型列表独立滚动：外层 Column 固定 100% 高度 + layoutWeight(1)，
+        // 避免 bindSheet 内 Scroll 按内容撑开后无法滚动、底部模型被裁切
+        Scroll() {
           Column({ space: 8 }) {
             ForEach(this.getModelsForSelectedProvider(), (m: ProviderModelInfo) => {
               Row() {
@@ -3292,11 +3294,18 @@ export struct NativeChatPage {
             }, (m: ProviderModelInfo) => `${this.selectedProviderId}_${m.id}`)
           }
           .width('100%')
+          .padding({ bottom: this.safeBottom + 24 })
         }
+        .scrollable(ScrollDirection.Vertical)
+        .scrollBar(BarState.Auto)
+        .align(Alignment.Top)
+        .layoutWeight(1)
+        .width('100%')
       }
-      .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 18, right: 18, top: 18 })
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
