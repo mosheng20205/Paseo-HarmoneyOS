@@ -113,6 +113,7 @@ export function formatTurnSpeedRate(rate: number): string {
 
 export class TurnSpeedMeter {
   private phase: MeterTurnPhase = 'idle';
+  private provisional: boolean = false;
   private turnId: string = '';
   private startedAt: number | null = null;
   private openStep: OpenMeterStep | null = null;
@@ -144,12 +145,17 @@ export class TurnSpeedMeter {
     return this.phase === 'running';
   }
 
+  public isActiveForUsage(): boolean {
+    return this.phase === 'running' || this.provisional;
+  }
+
   public getTurnId(): string {
     return this.turnId;
   }
 
   public resetAll(): void {
     this.phase = 'idle';
+    this.provisional = false;
     this.turnId = '';
     this.startedAt = null;
     this.openStep = null;
@@ -173,6 +179,7 @@ export class TurnSpeedMeter {
   public startTurn(at: number, turnId: string): void {
     // 仅重置本轮步骤状态，保留跨轮累计的 usage 基线与文本长度表（与 turn-speed 一致）
     this.phase = 'running';
+    this.provisional = false;
     this.turnId = turnId;
     this.startedAt = at;
     this.openStep = null;
@@ -434,7 +441,8 @@ export class TurnSpeedMeter {
   }
 
   public endTurn(at: number, kind: MeterTurnPhase, usage: MeterUsageInput | null, provisional: boolean = false): void {
-    if (this.phase !== 'running' && !provisional) {
+    // 与 meter.ts 一致：provisional 只是临时结束，后续真正的非 provisional turn_ended 仍能进来结算 usage
+    if (this.phase !== 'running' && !this.provisional) {
       return;
     }
     if (usage !== null) {
@@ -444,6 +452,7 @@ export class TurnSpeedMeter {
     if (provisional) {
       this.closeOpenStep(at, true, false);
       this.phase = 'completed';
+      this.provisional = true;
       return;
     }
     if (kind === 'completed') {
@@ -458,6 +467,7 @@ export class TurnSpeedMeter {
       }
       this.steps = nextSteps;
       this.phase = 'completed';
+      this.provisional = false;
       return;
     }
     // failed / canceled: 剔除未结算的 step，与 turn-speed 一致
@@ -470,6 +480,7 @@ export class TurnSpeedMeter {
     }
     this.steps = kept;
     this.phase = kind === 'failed' ? 'failed' : 'canceled';
+    this.provisional = false;
   }
 
   public getSummary(): MeterSummary {

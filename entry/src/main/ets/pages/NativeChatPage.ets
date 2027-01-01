@@ -423,7 +423,7 @@ export struct NativeChatPage {
     } as MeterUsageInput;
   }
 
-  private observeMeterUsage(u: AgentUsageSnapshot | null): void {
+  private observeMeterUsage(u: AgentUsageSnapshot | null, at: number = Date.now()): void {
     if (!u || !u.hasData()) {
       return;
     }
@@ -432,7 +432,7 @@ export struct NativeChatPage {
       return;
     }
     this.lastMeterUsageSig = sig;
-    this.speedMeter.onUsage(Date.now(), this.toMeterUsage(u), true);
+    this.speedMeter.onUsage(at, this.toMeterUsage(u), this.speedMeter.isActiveForUsage());
   }
 
   private meterEventTime(ts: string, arrival: number): number {
@@ -457,6 +457,11 @@ export struct NativeChatPage {
     const at = this.meterEventTime(update.timestamp, arrival);
     if (update.eventType === 'turn_started') {
       this.speedMeter.startTurn(at, '');
+      return;
+    }
+    if (update.eventType === 'usage_updated' && update.usage) {
+      // 轮次中途的精确 outputTokens 增量用于即时结算步骤 decodeMs（meter 内部对重复值有去重）
+      this.observeMeterUsage(update.usage, arrival);
       return;
     }
     if (update.eventType === 'turn_completed') {
@@ -510,6 +515,12 @@ export struct NativeChatPage {
       // 与电脑端 turn-speed pill 一致：非实时流阶段展示 sum(outTokens)/sum(decodeMs)
       this.applyTokenSpeed(s.tokPerSecDecode, true, 'turn_speed_decode', false, true);
       return;
+    }
+    // decode 暂不可得时先清掉上一轮残留的 turn_speed_live，避免高优先级挡住兜底指标
+    if (this.tokenSpeedSource === 'turn_speed_live' || this.tokenSpeedSource === 'turn_speed_decode') {
+      this.tokenSpeedValue = 0;
+      this.tokenSpeedSource = '';
+      this.tokenSpeedUpdatedAt = 0;
     }
     if (this.currentMetrics.length > 0) {
       this.tryExtractSpeedFromMetrics(this.currentMetrics, false);
@@ -1522,6 +1533,7 @@ export struct NativeChatPage {
     }
     if (update.eventType === 'usage_updated' && update.usage) {
       this.currentUsage = update.usage.clone();
+      this.syncSpeedFromTurnMeter();
       return;
     }
     if (update.eventType === 'turn_completed') {
