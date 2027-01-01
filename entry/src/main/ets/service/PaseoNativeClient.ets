@@ -1,4 +1,4 @@
-import { webSocket } from '@kit.NetworkKit';
+import { http, webSocket } from '@kit.NetworkKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -31,6 +31,7 @@ const DOMAIN = 0x0000;
 const TAG = 'PaseoNativeClient';
 const APP_VERSION = '0.23.0-ohos-native';
 const LAN_FALLBACK_TIMEOUT_MS = 3200;
+const LATENCY_PROBE_TIMEOUT_MS = 2200;
 const HEARTBEAT_INTERVAL_MS = 10000;
 const RPC_TIMEOUT_MS = 25000;
 const FILE_UPLOAD_CHUNK_BYTES = 48 * 1024;
@@ -52,6 +53,14 @@ export interface NativeConnectionState {
   serverId: string;
   serverVersion: string;
   errorMessage: string;
+}
+
+export interface ChannelLatencySnapshot {
+  activeMs: number;
+  directMs: number;
+  relayMs: number;
+  probing: boolean;
+  updatedAt: number;
 }
 
 export interface TimelineFetchResult {
@@ -77,7 +86,19 @@ export interface TimelineStreamUpdate {
   metrics: Array<AgentMetricItem>;
   seq: number;
   seqStart: number;
+  epoch: string;
   timestamp: string;
+}
+
+export interface ForkContextResult {
+  agentId: string;
+  attachmentTitle: string;
+  attachmentText: string;
+  mimeType: string;
+  itemCount: number;
+  boundaryMessageId: string;
+  boundaryEpoch: string;
+  boundarySeq: number;
 }
 
 export interface AgentTokenRateCache {
@@ -88,6 +109,7 @@ export interface AgentTokenRateCache {
 
 export interface PaseoClientListener {
   onConnectionStateChanged?: (state: NativeConnectionState) => void;
+  onLatencyChanged?: (latency: ChannelLatencySnapshot) => void;
   onWorkspacesChanged?: (workspaces: Array<WorkspaceSummary>) => void;
   onAgentsChanged?: (agents: Array<AgentSummary>) => void;
   onProvidersChanged?: (providers: Array<ProviderSnapshotItem>) => void;
@@ -137,6 +159,7 @@ export class CreationTaskSnapshot {
   errorMessage: string = '';
   idempotencyKey: string = '';
   targetWorkspace: WorkspaceSummary | null = null;
+  initialAttachments: Array<PendingComposerAttachment> = [];
 
   public clone(): CreationTaskSnapshot {
     const c = new CreationTaskSnapshot();
@@ -158,6 +181,9 @@ export class CreationTaskSnapshot {
     c.errorMessage = this.errorMessage;
     c.idempotencyKey = this.idempotencyKey;
     c.targetWorkspace = this.targetWorkspace;
+    for (let i = 0; i < this.initialAttachments.length; i++) {
+      c.initialAttachments.push(this.initialAttachments[i]);
+    }
     return c;
   }
 }
@@ -282,6 +308,14 @@ export class PaseoNativeClient {
   private manualDisconnect: boolean = false;
   private lastInboundAt: number = 0;
   private authRejected: boolean = false;
+  private activeLatencyMs: number = -1;
+  private directLatencyMs: number = -1;
+  private relayLatencyMs: number = -1;
+  private isProbingLatency: boolean = false;
+  private latencyUpdatedAt: number = 0;
+  private pendingPingSentAt: number = 0;
+  private helloSentAt: number = 0;
+  private probeSeq: number = 0;
 
   public attachContext(ctx: common.UIAbilityContext): void {
     this.context = ctx;
@@ -308,6 +342,30 @@ export class PaseoNativeClient {
       serverVersion: this.connState.serverVersion,
       errorMessage: this.connState.errorMessage
     };
+  }
+
+  public getChannelLatency(): ChannelLatencySnapshot {
+    return {
+      activeMs: this.activeLatencyMs,
+      directMs: this.directLatencyMs,
+      relayMs: this.relayLatencyMs,
+      probing: this.isProbingLatency,
+      updatedAt: this.latencyUpdatedAt
+    };
+  }
+
+  public probeAllChannelLatencies(): void {
+    const prof = this.profile;
+    if (!prof) {
+      return;
+    }
+    if (this.connState.status === 'connected') {
+      this.sendPingProbe(true);
+    }
+    if (this.isProbingLatency) {
+      return;
+    }
+    this.probeInactiveChannels(prof);
   }
 
   public getActiveProfile(): NativeHostProfile | null {
@@ -429,10 +487,22 @@ export class PaseoNativeClient {
   }
 
   public connect(profile: NativeHostProfile): void {
+    const sameProfile = this.profile !== null && this.profile.id === profile.id;
     this.profile = profile.clone();
     this.manualDisconnect = false;
     this.authRejected = false;
     this.reconnectAttempt = 0;
+    this.pendingPingSentAt = 0;
+    this.helloSentAt = 0;
+    this.probeSeq += 1;
+    this.activeLatencyMs = -1;
+    if (!sameProfile) {
+      this.directLatencyMs = -1;
+      this.relayLatencyMs = -1;
+      this.latencyUpdatedAt = 0;
+    }
+    this.isProbingLatency = false;
+    this.emitLatencyChanged();
     this.clearReconnectTimer();
 
     const useRelayFirst = this.shouldUseRelayFirst(this.profile);
@@ -441,6 +511,12 @@ export class PaseoNativeClient {
 
   public disconnect(): void {
     this.manualDisconnect = true;
+    this.pendingPingSentAt = 0;
+    this.helloSentAt = 0;
+    this.probeSeq += 1;
+    this.activeLatencyMs = -1;
+    this.isProbingLatency = false;
+    this.emitLatencyChanged();
     this.clearAllTimers();
     this.closeCurrentSocket();
     this.rejectAllPendingRpcs('连接已断开');
@@ -465,7 +541,7 @@ export class PaseoNativeClient {
     }
     if (bgDurationMs >= 4000) {
       const probeAt = Date.now();
-      this.sendRawJson('{"type":"ping"}');
+      this.sendPingProbe(true);
       setTimeout(() => {
         if (!this.manualDisconnect && this.connState.status === 'connected' && this.lastInboundAt < probeAt) {
           hilog.warn(DOMAIN, TAG, 'Foreground ping probe timed out, reconnecting...');
@@ -561,6 +637,9 @@ export class PaseoNativeClient {
           return;
         }
         hilog.info(DOMAIN, TAG, 'LAN connect timed out, falling back to self-hosted E2EE relay');
+        this.directLatencyMs = -2;
+        this.latencyUpdatedAt = Date.now();
+        this.emitLatencyChanged();
         this.openSocket(true, false);
       }, LAN_FALLBACK_TIMEOUT_MS);
     }
@@ -861,6 +940,7 @@ export class PaseoNativeClient {
       };
       helloObj['auth'] = authObj;
     }
+    this.helloSentAt = Date.now();
     this.sendRawJson(JSON.stringify(helloObj));
   }
 
@@ -979,6 +1059,11 @@ export class PaseoNativeClient {
     }
     const envType = JsonHelper.str(root, 'type');
     if (envType === 'pong') {
+      if (this.pendingPingSentAt > 0) {
+        const rtt = Math.max(1, Date.now() - this.pendingPingSentAt);
+        this.pendingPingSentAt = 0;
+        this.recordActiveLatency(rtt);
+      }
       return;
     }
     if (envType === 'hello.rejected') {
@@ -1006,6 +1091,9 @@ export class PaseoNativeClient {
       const serverId = JsonHelper.str(payload, 'serverId');
       const version = JsonHelper.str(payload, 'version');
       this.reconnectAttempt = 0;
+      if (this.helloSentAt > 0) {
+        this.helloSentAt = 0;
+      }
       this.startHeartbeat();
       this.updateState(
         'connected',
@@ -1016,6 +1104,10 @@ export class PaseoNativeClient {
         ''
       );
       this.bootstrapSubscriptions();
+      this.sendPingProbe(true);
+      if (this.profile) {
+        this.probeInactiveChannels(this.profile);
+      }
       return;
     }
 
@@ -1724,6 +1816,8 @@ export class PaseoNativeClient {
     }
 
     const rawEntries = JsonHelper.asArray(payload['entries']);
+    const startCursor = JsonHelper.asRecord(payload['startCursor']);
+    const payloadEpoch = JsonHelper.str(payload, 'epoch', JsonHelper.str(startCursor, 'epoch'));
     const items: Array<TimelineMessageItem> = [];
     for (let i = 0; i < rawEntries.length; i++) {
       const entryRec = JsonHelper.asRecord(rawEntries[i]);
@@ -1735,21 +1829,94 @@ export class PaseoNativeClient {
       const ts = JsonHelper.str(entryRec, 'timestamp');
       const itemRec = JsonHelper.asRecord(entryRec['item']);
       if (itemRec) {
-        const parsedItem = this.parseTimelineItem(itemRec, seqStart, seqEnd, ts);
+        const parsedItem = this.parseTimelineItem(itemRec, seqStart, seqEnd, ts, payloadEpoch);
         if (parsedItem) {
           items.push(parsedItem);
         }
       }
     }
 
-    const startCursor = JsonHelper.asRecord(payload['startCursor']);
     return {
       agent: parsedAgent,
       entries: items,
       hasOlder: JsonHelper.bool(payload, 'hasOlder', false),
-      startCursorEpoch: JsonHelper.str(startCursor, 'epoch', JsonHelper.str(payload, 'epoch')),
+      startCursorEpoch: JsonHelper.str(startCursor, 'epoch', payloadEpoch),
       startCursorSeq: JsonHelper.num(startCursor, 'seq', -1),
-      epoch: JsonHelper.str(payload, 'epoch')
+      epoch: payloadEpoch
+    };
+  }
+
+  /**
+   * 调用 Paseo 协议 agent.fork_context.request 获取指定轮次（或截至当前）的会话分叉上下文附件
+   */
+  public async buildAgentForkContext(
+    agentId: string,
+    boundaryEpoch: string = '',
+    boundarySeq: number = -1,
+    boundaryMessageId: string = ''
+  ): Promise<ForkContextResult> {
+    const requestOnce = async (useCursor: boolean): Promise<Record<string, Object>> => {
+      const reqId = this.nextRequestId('fork');
+      const reqObj: Record<string, Object> = {
+        'type': 'agent.fork_context.request',
+        'requestId': reqId,
+        'agentId': agentId
+      };
+      if (useCursor && boundaryEpoch.length > 0 && boundarySeq >= 0) {
+        const cursorObj: Record<string, Object> = {
+          'epoch': boundaryEpoch,
+          'seq': boundarySeq
+        };
+        reqObj['boundaryCursor'] = cursorObj;
+      }
+      if (boundaryMessageId.length > 0) {
+        reqObj['boundaryMessageId'] = boundaryMessageId;
+      }
+      return await this.sendRpc(reqId, 'agent.fork_context.response', reqObj, 20000);
+    };
+
+    let payload: Record<string, Object>;
+    const canUseCursor = boundaryEpoch.length > 0 && boundarySeq >= 0;
+    try {
+      payload = await requestOnce(canUseCursor);
+      const firstErr = JsonHelper.str(payload, 'error');
+      if (firstErr.length > 0 && canUseCursor && boundaryMessageId.length > 0) {
+        payload = await requestOnce(false);
+      }
+    } catch (e) {
+      if (canUseCursor && boundaryMessageId.length > 0) {
+        payload = await requestOnce(false);
+      } else {
+        throw e instanceof Error ? e : new Error('获取分叉上下文失败');
+      }
+    }
+
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const attRec = JsonHelper.asRecord(payload['attachment']);
+    if (!attRec) {
+      throw new Error('当前会话暂无可分叉的上下文内容');
+    }
+    const attText = JsonHelper.str(attRec, 'text');
+    if (attText.length === 0) {
+      throw new Error('分叉上下文内容为空');
+    }
+    const attTitle = JsonHelper.str(attRec, 'title');
+    const mimeType = JsonHelper.str(attRec, 'mimeType', 'text/plain');
+    const itemCount = JsonHelper.num(payload, 'itemCount', 0);
+    const respBoundaryMsgId = JsonHelper.str(payload, 'boundaryMessageId');
+    const respCursor = JsonHelper.asRecord(payload['boundaryCursor']);
+    return {
+      agentId: JsonHelper.str(payload, 'agentId', agentId),
+      attachmentTitle: attTitle,
+      attachmentText: attText,
+      mimeType: mimeType,
+      itemCount: itemCount,
+      boundaryMessageId: respBoundaryMsgId,
+      boundaryEpoch: JsonHelper.str(respCursor, 'epoch', boundaryEpoch),
+      boundarySeq: JsonHelper.num(respCursor, 'seq', boundarySeq)
     };
   }
 
@@ -1777,7 +1944,18 @@ export class PaseoNativeClient {
 
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i];
-      if (att.isImage && att.base64Data.length > 0 && att.bytes.byteLength <= 4 * 1024 * 1024) {
+      if (att.kind === 'chat_history' && att.contextText.length > 0) {
+        const textAtt: Record<string, Object> = {
+          'type': 'text',
+          'mimeType': 'text/plain',
+          'contextKind': 'chat_history',
+          'text': att.contextText
+        };
+        if (att.contextTitle.length > 0) {
+          textAtt['title'] = att.contextTitle;
+        }
+        uploadedAttachments.push(textAtt);
+      } else if (att.isImage && att.base64Data.length > 0 && att.bytes.byteLength <= 4 * 1024 * 1024) {
         const imgObj: Record<string, Object> = {
           'data': att.base64Data,
           'mimeType': att.mimeType
@@ -1920,7 +2098,8 @@ export class PaseoNativeClient {
     provider: string,
     modelId: string,
     modeId: string,
-    initialPrompt: string
+    initialPrompt: string,
+    initialAttachments: Array<PendingComposerAttachment> = []
   ): CreationTaskSnapshot {
     const task = new CreationTaskSnapshot();
     task.taskId = this.nextRequestId('task_ws');
@@ -1935,6 +2114,9 @@ export class PaseoNativeClient {
     task.modeId = modeId;
     task.initialPrompt = initialPrompt.trim();
     task.title = sessionTitle.trim();
+    for (let i = 0; i < initialAttachments.length; i++) {
+      task.initialAttachments.push(initialAttachments[i]);
+    }
     task.workspaceName = task.title.length > 0
       ? task.title
       : (task.initialPrompt.length > 0
@@ -1955,7 +2137,8 @@ export class PaseoNativeClient {
     modelId: string,
     modeId: string,
     initialPrompt: string,
-    tabTitle: string = ''
+    tabTitle: string = '',
+    initialAttachments: Array<PendingComposerAttachment> = []
   ): CreationTaskSnapshot {
     const task = new CreationTaskSnapshot();
     task.taskId = this.nextRequestId('task_ag');
@@ -1970,6 +2153,9 @@ export class PaseoNativeClient {
     task.initialPrompt = initialPrompt.trim();
     task.title = tabTitle.trim();
     task.targetWorkspace = workspace;
+    for (let i = 0; i < initialAttachments.length; i++) {
+      task.initialAttachments.push(initialAttachments[i]);
+    }
     task.idempotencyKey = `ohos_ag_${Date.now()}_${this.seqCounter++}`;
 
     this.creationTasks.set(task.taskId, task);
@@ -2015,7 +2201,8 @@ export class PaseoNativeClient {
       task.modelId,
       task.modeId,
       task.initialPrompt,
-      task.idempotencyKey
+      task.idempotencyKey,
+      task.initialAttachments
     )
       .then((res: CreateSessionResult) => {
         if (res.workspaceId.length > 0) {
@@ -2055,7 +2242,8 @@ export class PaseoNativeClient {
       task.modelId,
       task.modeId,
       task.initialPrompt,
-      task.title
+      task.title,
+      task.initialAttachments
     )
       .then((newAgentId: string) => {
         task.agentId = newAgentId;
@@ -2159,6 +2347,26 @@ export class PaseoNativeClient {
    * 新建独立会话（创建全新 Workspace + 初始 Agent 标签）：
    * 走 Paseo 官方 workspace.create.request 协议，开启 subscribe 以实时接收创建阶段推送。
    */
+  private buildWireTextAttachments(attachments: Array<PendingComposerAttachment>): Array<Record<string, Object>> {
+    const out: Array<Record<string, Object>> = [];
+    for (let i = 0; i < attachments.length; i++) {
+      const att = attachments[i];
+      if (att.kind === 'chat_history' && att.contextText.length > 0) {
+        const textAtt: Record<string, Object> = {
+          'type': 'text',
+          'mimeType': 'text/plain',
+          'contextKind': 'chat_history',
+          'text': att.contextText
+        };
+        if (att.contextTitle.length > 0) {
+          textAtt['title'] = att.contextTitle;
+        }
+        out.push(textAtt);
+      }
+    }
+    return out;
+  }
+
   public async createWorkspaceSession(
     projectId: string,
     projectRootPath: string,
@@ -2168,7 +2376,8 @@ export class PaseoNativeClient {
     modelId: string,
     modeId: string,
     initialPrompt: string,
-    providedIdempotencyKey: string = ''
+    providedIdempotencyKey: string = '',
+    initialAttachments: Array<PendingComposerAttachment> = []
   ): Promise<CreateSessionResult> {
     const reqId = this.nextRequestId('wsc');
     const idempotencyKey = providedIdempotencyKey.length > 0
@@ -2215,8 +2424,12 @@ export class PaseoNativeClient {
       'config': agentConfig,
       'labels': new Object()
     };
+    const wireTextAttachments = this.buildWireTextAttachments(initialAttachments);
     if (trimmedPrompt.length > 0) {
       agentObj['initialPrompt'] = trimmedPrompt;
+      if (wireTextAttachments.length > 0) {
+        agentObj['attachments'] = wireTextAttachments;
+      }
     }
 
     const reqObj: Record<string, Object> = {
@@ -2274,7 +2487,9 @@ export class PaseoNativeClient {
         provider,
         modelId,
         modeId,
-        trimmedPrompt
+        trimmedPrompt,
+        '',
+        initialAttachments
       );
     }
 
@@ -2295,7 +2510,8 @@ export class PaseoNativeClient {
     modelId: string,
     modeId: string,
     initialPrompt: string,
-    tabTitle: string = ''
+    tabTitle: string = '',
+    initialAttachments: Array<PendingComposerAttachment> = []
   ): Promise<string> {
     const reqId = this.nextRequestId('create');
     const configObj: Record<string, Object> = {
@@ -2319,8 +2535,12 @@ export class PaseoNativeClient {
       'labels': new Object()
     };
     const trimmedPrompt = initialPrompt.trim();
+    const wireTextAttachments = this.buildWireTextAttachments(initialAttachments);
     if (trimmedPrompt.length > 0) {
       reqObj['initialPrompt'] = trimmedPrompt;
+      if (wireTextAttachments.length > 0) {
+        reqObj['attachments'] = wireTextAttachments;
+      }
     }
     if (workspace.id.length > 0) {
       reqObj['workspaceId'] = workspace.id;
@@ -2521,6 +2741,7 @@ export class PaseoNativeClient {
     const eventType = JsonHelper.str(eventRec, 'type');
     const seq = JsonHelper.num(payload, 'seq', 0);
     const seqStart = JsonHelper.num(payload, 'seqStart', seq);
+    const epoch = JsonHelper.str(payload, 'epoch');
     const ts = JsonHelper.str(payload, 'timestamp');
 
     let item: TimelineMessageItem | null = null;
@@ -2536,7 +2757,7 @@ export class PaseoNativeClient {
     if (eventType === 'timeline') {
       const itemRec = JsonHelper.asRecord(eventRec['item']);
       if (itemRec) {
-        item = this.parseTimelineItem(itemRec, seqStart, seq, ts);
+        item = this.parseTimelineItem(itemRec, seqStart, seq, ts, epoch);
       }
       metrics = this.parseMetrics(eventRec['turnMetrics']);
     } else if (eventType === 'usage_updated') {
@@ -2617,6 +2838,7 @@ export class PaseoNativeClient {
       metrics: metrics,
       seq: seq,
       seqStart: seqStart,
+      epoch: epoch,
       timestamp: ts
     };
     this.listeners.forEach((l: PaseoClientListener) => {
@@ -2859,7 +3081,8 @@ export class PaseoNativeClient {
     rec: Record<string, Object>,
     seqStart: number,
     seqEnd: number,
-    timestamp: string
+    timestamp: string,
+    epoch: string = ''
   ): TimelineMessageItem | null {
     const t = JsonHelper.str(rec, 'type');
     if (t === 'user_message') {
@@ -2867,6 +3090,7 @@ export class PaseoNativeClient {
       const rawImgs = JsonHelper.asArray(rec['images']);
       const parsedImages: Array<TimelineImageItem> = [];
       const seenKeys: Set<string> = new Set<string>();
+      let hasForkContext = false;
       for (let i = 0; i < rawImgs.length; i++) {
         const imgRec = JsonHelper.asRecord(rawImgs[i]);
         if (!imgRec) {
@@ -2888,7 +3112,15 @@ export class PaseoNativeClient {
       const rawAtts = JsonHelper.asArray(rec['attachments']);
       for (let i = 0; i < rawAtts.length; i++) {
         const attRec = JsonHelper.asRecord(rawAtts[i]);
-        if (!attRec || JsonHelper.str(attRec, 'type') !== 'uploaded_file') {
+        if (!attRec) {
+          continue;
+        }
+        const attType = JsonHelper.str(attRec, 'type');
+        if (attType === 'text' && JsonHelper.str(attRec, 'contextKind') === 'chat_history') {
+          hasForkContext = true;
+          continue;
+        }
+        if (attType !== 'uploaded_file') {
           continue;
         }
         const mimeType = JsonHelper.str(attRec, 'mimeType');
@@ -2908,9 +3140,16 @@ export class PaseoNativeClient {
           }
         }
       }
-      const subtitle = parsedImages.length > 0
-        ? `附带 ${parsedImages.length} 张图片`
-        : (rawImgs.length > 0 ? `附带 ${rawImgs.length} 张图片` : '');
+      const subtitleParts: Array<string> = [];
+      if (hasForkContext) {
+        subtitleParts.push('附带分叉上下文');
+      }
+      if (parsedImages.length > 0) {
+        subtitleParts.push(`附带 ${parsedImages.length} 张图片`);
+      } else if (rawImgs.length > 0) {
+        subtitleParts.push(`附带 ${rawImgs.length} 张图片`);
+      }
+      const subtitle = subtitleParts.join(' · ');
       return new TimelineMessageItem(
         `u_${seqStart}`,
         seqStart,
@@ -2923,7 +3162,10 @@ export class PaseoNativeClient {
         '',
         '',
         timestamp,
-        parsedImages
+        parsedImages,
+        [],
+        JsonHelper.str(rec, 'messageId'),
+        epoch
       );
     }
     if (t === 'assistant_message') {
@@ -2938,7 +3180,11 @@ export class PaseoNativeClient {
         '',
         '',
         '',
-        timestamp
+        timestamp,
+        [],
+        [],
+        JsonHelper.str(rec, 'messageId'),
+        epoch
       );
     }
     if (t === 'reasoning') {
@@ -3331,10 +3577,25 @@ export class PaseoNativeClient {
     if (this.manualDisconnect || this.authRejected) {
       return;
     }
+    this.pendingPingSentAt = 0;
+    this.helloSentAt = 0;
+    this.activeLatencyMs = -1;
     if (canFallbackToRelay && this.profile && this.hasRelayConfig(this.profile)) {
+      if (!this.usingRelay) {
+        this.directLatencyMs = -2;
+      }
+      this.latencyUpdatedAt = Date.now();
+      this.emitLatencyChanged();
       this.openSocket(true, false);
       return;
     }
+    if (this.usingRelay) {
+      this.relayLatencyMs = -2;
+    } else {
+      this.directLatencyMs = -2;
+    }
+    this.latencyUpdatedAt = Date.now();
+    this.emitLatencyChanged();
     this.updateState('error', this.usingRelay ? 'relay' : 'direct', this.connState.endpointLabel, '', '', errorMsg);
     this.scheduleReconnect();
   }
@@ -3360,13 +3621,160 @@ export class PaseoNativeClient {
     this.clearHeartbeatTimer();
     this.heartbeatTimer = setInterval(() => {
       if (this.connState.status === 'connected') {
-        try {
-          this.sendRawJson('{"type":"ping"}');
-        } catch (_e) {
-          // ignore
-        }
+        this.sendPingProbe(false);
       }
     }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private sendPingProbe(force: boolean): void {
+    if (this.connState.status !== 'connected' || !this.ws) {
+      return;
+    }
+    const now = Date.now();
+    if (!force && this.pendingPingSentAt > 0 && (now - this.pendingPingSentAt) < 5000) {
+      return;
+    }
+    try {
+      this.pendingPingSentAt = now;
+      this.sendRawJson('{"type":"ping"}');
+    } catch (_e) {
+      this.pendingPingSentAt = 0;
+    }
+  }
+
+  private recordActiveLatency(rttMs: number): void {
+    const safeRtt = Math.max(1, Math.round(rttMs));
+    this.activeLatencyMs = safeRtt;
+    if (this.usingRelay) {
+      this.relayLatencyMs = safeRtt;
+    } else {
+      this.directLatencyMs = safeRtt;
+    }
+    this.latencyUpdatedAt = Date.now();
+    this.emitLatencyChanged();
+  }
+
+  private probeInactiveChannels(profile: NativeHostProfile): void {
+    const mySeq = ++this.probeSeq;
+    const tasks: Array<Promise<void>> = [];
+    const lanEndpoint = profile.lanEndpoint.trim();
+    const relayEndpoint = profile.relayEndpoint.trim();
+    const isConnected = this.connState.status === 'connected';
+
+    const shouldProbeDirect = lanEndpoint.length > 0 && !(isConnected && !this.usingRelay);
+    const shouldProbeRelay = this.hasRelayConfig(profile) && relayEndpoint.length > 0 && !(isConnected && this.usingRelay);
+
+    if (lanEndpoint.length === 0) {
+      this.directLatencyMs = -1;
+    }
+    if (!this.hasRelayConfig(profile) || relayEndpoint.length === 0) {
+      this.relayLatencyMs = -1;
+    }
+
+    if (!shouldProbeDirect && !shouldProbeRelay) {
+      this.isProbingLatency = false;
+      this.emitLatencyChanged();
+      return;
+    }
+
+    this.isProbingLatency = true;
+    this.emitLatencyChanged();
+
+    if (shouldProbeDirect) {
+      tasks.push(
+        this.probeHttpEndpoint(lanEndpoint, profile.lanUseTls, true).then((ms: number) => {
+          if (this.probeSeq !== mySeq) {
+            return;
+          }
+          if (!(this.connState.status === 'connected' && !this.usingRelay && this.activeLatencyMs > 0)) {
+            this.directLatencyMs = ms;
+            this.latencyUpdatedAt = Date.now();
+            this.emitLatencyChanged();
+          }
+        })
+      );
+    }
+
+    if (shouldProbeRelay) {
+      tasks.push(
+        this.probeHttpEndpoint(relayEndpoint, profile.relayUseTls, false).then((ms: number) => {
+          if (this.probeSeq !== mySeq) {
+            return;
+          }
+          if (!(this.connState.status === 'connected' && this.usingRelay && this.activeLatencyMs > 0)) {
+            this.relayLatencyMs = ms;
+            this.latencyUpdatedAt = Date.now();
+            this.emitLatencyChanged();
+          }
+        })
+      );
+    }
+
+    Promise.all(tasks).then(() => {
+      if (this.probeSeq !== mySeq) {
+        return;
+      }
+      this.isProbingLatency = false;
+      this.latencyUpdatedAt = Date.now();
+      this.emitLatencyChanged();
+    }).catch(() => {
+      if (this.probeSeq !== mySeq) {
+        return;
+      }
+      this.isProbingLatency = false;
+      this.emitLatencyChanged();
+    });
+  }
+
+  private async probeHttpEndpoint(endpoint: string, useTls: boolean, isLan: boolean): Promise<number> {
+    const scheme = useTls ? 'https' : 'http';
+    const url = `${scheme}://${endpoint}/`;
+    const req = http.createHttp();
+    const startedAt = Date.now();
+    try {
+      const opts: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        connectTimeout: LATENCY_PROBE_TIMEOUT_MS,
+        readTimeout: LATENCY_PROBE_TIMEOUT_MS,
+        usingCache: false,
+        usingProxy: isLan ? false : true,
+        remoteValidation: useTls ? 'skip' : 'system'
+      };
+      const resp = await req.request(url, opts);
+      const wallMs = Math.max(1, Date.now() - startedAt);
+      const pt = resp.performanceTiming;
+      if (pt) {
+        const httpRtt = pt.firstReceiveTiming - pt.firstSendTiming;
+        if (httpRtt > 0 && httpRtt <= wallMs + 50) {
+          return Math.max(1, Math.round(httpRtt));
+        }
+        if (pt.tcpTiming > 0) {
+          const base = pt.dnsTiming > 0 ? pt.dnsTiming : 0;
+          const tcpRtt = pt.tcpTiming - base;
+          if (tcpRtt > 0 && tcpRtt <= wallMs + 50) {
+            return Math.max(1, Math.round(tcpRtt));
+          }
+        }
+      }
+      return wallMs;
+    } catch (_e) {
+      return -2;
+    } finally {
+      try {
+        req.destroy();
+      } catch (_ignore) {
+        // ignore
+      }
+    }
+  }
+
+  private emitLatencyChanged(): void {
+    const snapshot = this.getChannelLatency();
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onLatencyChanged) {
+        l.onLatencyChanged(snapshot);
+      }
+    });
   }
 
   private closeCurrentSocket(): void {

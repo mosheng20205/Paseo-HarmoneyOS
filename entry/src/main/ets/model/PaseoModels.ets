@@ -275,6 +275,10 @@ export class PendingComposerAttachment {
   isImage: boolean = false;
   bytes: Uint8Array = new Uint8Array(0);
   base64Data: string = '';
+  kind: string = 'file'; // 'file' | 'chat_history'
+  contextTitle: string = '';
+  contextText: string = '';
+  contextItemCount: number = 0;
 
   constructor(
     id: string,
@@ -284,7 +288,11 @@ export class PendingComposerAttachment {
     size: number,
     isImage: boolean,
     bytes: Uint8Array,
-    base64Data: string = ''
+    base64Data: string = '',
+    kind: string = 'file',
+    contextTitle: string = '',
+    contextText: string = '',
+    contextItemCount: number = 0
   ) {
     this.id = id;
     this.uri = uri;
@@ -294,9 +302,43 @@ export class PendingComposerAttachment {
     this.isImage = isImage;
     this.bytes = bytes;
     this.base64Data = base64Data;
+    this.kind = kind;
+    this.contextTitle = contextTitle;
+    this.contextText = contextText;
+    this.contextItemCount = contextItemCount;
+  }
+
+  public static createForkContext(
+    id: string,
+    title: string,
+    text: string,
+    itemCount: number
+  ): PendingComposerAttachment {
+    const displayName = title.trim().length > 0 ? title.trim() : '会话分叉上下文';
+    return new PendingComposerAttachment(
+      id,
+      '',
+      displayName,
+      'text/plain',
+      text.length,
+      false,
+      new Uint8Array(0),
+      '',
+      'chat_history',
+      title.trim(),
+      text,
+      itemCount
+    );
+  }
+
+  public isForkContext(): boolean {
+    return this.kind === 'chat_history';
   }
 
   public getSizeLabel(): string {
+    if (this.kind === 'chat_history') {
+      return this.contextItemCount > 0 ? `${this.contextItemCount} 条上下文` : '分叉上下文';
+    }
     if (this.size < 1024) {
       return `${this.size} B`;
     }
@@ -615,6 +657,8 @@ export class TimelineMessageItem {
   expanded: boolean = false;
   images: Array<TimelineImageItem> = [];
   todoItems: Array<PlanStepItem> = [];
+  messageId: string = '';
+  epoch: string = '';
 
   constructor(
     key: string,
@@ -629,7 +673,9 @@ export class TimelineMessageItem {
     callId: string = '',
     timestamp: string = '',
     images: Array<TimelineImageItem> = [],
-    todoItems: Array<PlanStepItem> = []
+    todoItems: Array<PlanStepItem> = [],
+    messageId: string = '',
+    epoch: string = ''
   ) {
     this.key = key;
     this.seqStart = seqStart;
@@ -644,6 +690,8 @@ export class TimelineMessageItem {
     this.timestamp = timestamp;
     this.images = images;
     this.todoItems = todoItems;
+    this.messageId = messageId;
+    this.epoch = epoch;
   }
 }
 

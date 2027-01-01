@@ -20,6 +20,7 @@ import {
 } from '../model/PaseoModels';
 import { OFFLINE_VIRTUAL_ORIGIN } from '../service/OfflineAssetService';
 import {
+  ChannelLatencySnapshot,
   NativeConnectionState,
   PaseoClientListener,
   PaseoNativeClient
@@ -35,6 +36,7 @@ import { PaseoWebPage } from './PaseoWebPage';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoNativeHome';
+const CHANNEL_LATENCY_REFRESH_MS = 10000;
 
 type HomeTab = 'workspaces' | 'pinned' | 'attention' | 'running' | 'recent';
 
@@ -67,6 +69,10 @@ struct Index {
   @State endpointLabel: string = '';
   @State connError: string = '';
   @State serverVersion: string = '';
+  @State activeLatencyMs: number = -1;
+  @State directLatencyMs: number = -1;
+  @State relayLatencyMs: number = -1;
+  @State isProbingLatency: boolean = false;
 
   @State agents: Array<AgentSummary> = [];
   @State workspaces: Array<WorkspaceSummary> = [];
@@ -114,6 +120,7 @@ struct Index {
 
   private abilityContext: common.UIAbilityContext | null = null;
   private hasAutoExpandedFirst: boolean = false;
+  private latencyRefreshTimer: number = -1;
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -130,6 +137,12 @@ struct Index {
       this.preferChannel = active.preferChannel;
     }
 
+    const initialLatency = this.client.getChannelLatency();
+    this.activeLatencyMs = initialLatency.activeMs;
+    this.directLatencyMs = initialLatency.directMs;
+    this.relayLatencyMs = initialLatency.relayMs;
+    this.isProbingLatency = initialLatency.probing;
+
     this.listener = {
       onConnectionStateChanged: (state: NativeConnectionState) => {
         this.connStatus = state.status;
@@ -140,6 +153,13 @@ struct Index {
         if (state.status === 'connected' || state.status === 'error') {
           this.isRefreshing = false;
         }
+        this.syncChannelLatencyRefreshTimer();
+      },
+      onLatencyChanged: (latency: ChannelLatencySnapshot) => {
+        this.activeLatencyMs = latency.activeMs;
+        this.directLatencyMs = latency.directMs;
+        this.relayLatencyMs = latency.relayMs;
+        this.isProbingLatency = latency.probing;
       },
       onAgentsChanged: (list: Array<AgentSummary>) => {
         this.agents = list;
@@ -166,6 +186,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.stopChannelLatencyRefresh();
     if (this.listener) {
       this.client.removeListener(this.listener);
       this.listener = null;
@@ -198,6 +219,9 @@ struct Index {
     if (this.foregroundSeq > 0) {
       this.client.handleForegroundResume(this.lastBgDurationMs);
       this.refreshNotificationStatus();
+      if (this.showChannelBar || this.connStatus === 'error') {
+        this.client.probeAllChannelLatencies();
+      }
     }
   }
 
@@ -416,6 +440,124 @@ struct Index {
     this.showToast(`正在连接 ${profile.name}...`);
   }
 
+  private syncChannelLatencyRefreshTimer(): void {
+    if (this.showChannelBar || this.connStatus === 'error') {
+      if (this.latencyRefreshTimer < 0) {
+        this.startChannelLatencyRefresh();
+      }
+    } else {
+      this.stopChannelLatencyRefresh();
+    }
+  }
+
+  private startChannelLatencyRefresh(): void {
+    this.client.probeAllChannelLatencies();
+    this.stopChannelLatencyRefresh();
+    this.latencyRefreshTimer = setInterval(() => {
+      if (this.showChannelBar || this.connStatus === 'error') {
+        this.client.probeAllChannelLatencies();
+      } else {
+        this.stopChannelLatencyRefresh();
+      }
+    }, CHANNEL_LATENCY_REFRESH_MS);
+  }
+
+  private stopChannelLatencyRefresh(): void {
+    if (this.latencyRefreshTimer >= 0) {
+      clearInterval(this.latencyRefreshTimer);
+      this.latencyRefreshTimer = -1;
+    }
+  }
+
+  private handleChannelSegmentTap(channel: TransportChannel): void {
+    if (this.preferChannel === channel && this.connStatus === 'connected') {
+      this.client.probeAllChannelLatencies();
+      return;
+    }
+    this.switchPreferChannel(channel);
+  }
+
+  private getAutoLatencyMs(): number {
+    if (this.preferChannel === 'auto' && this.connStatus === 'connected' && this.activeLatencyMs > 0) {
+      return this.activeLatencyMs;
+    }
+    const directMs = this.getDirectLatencyMs();
+    if (directMs > 0) {
+      return directMs;
+    }
+    const relayMs = this.getRelayLatencyMs();
+    if (relayMs > 0) {
+      return relayMs;
+    }
+    if (this.connStatus === 'connected' && this.activeLatencyMs > 0) {
+      return this.activeLatencyMs;
+    }
+    if (directMs === -2 && relayMs === -2) {
+      return -2;
+    }
+    return -1;
+  }
+
+  private getDirectLatencyMs(): number {
+    if (this.connStatus === 'connected' && this.activeChannel === 'direct' && this.activeLatencyMs > 0) {
+      return this.activeLatencyMs;
+    }
+    return this.directLatencyMs;
+  }
+
+  private getRelayLatencyMs(): number {
+    if (this.connStatus === 'connected' && this.activeChannel === 'relay' && this.activeLatencyMs > 0) {
+      return this.activeLatencyMs;
+    }
+    return this.relayLatencyMs;
+  }
+
+  private formatLatencyText(ms: number): string {
+    if (ms > 0) {
+      return `${ms}ms`;
+    }
+    if (ms === -2) {
+      return '离线';
+    }
+    return this.isProbingLatency ? '...' : '--';
+  }
+
+  private getLatencyTextColor(ms: number, selected: boolean): string {
+    if (ms > 0) {
+      if (ms < 80) {
+        return selected ? PaseoColors.SUCCESS_TEXT : PaseoColors.SUCCESS;
+      }
+      if (ms < 200) {
+        return selected ? PaseoColors.WARNING_TEXT : PaseoColors.WARNING;
+      }
+      return selected ? PaseoColors.DANGER_TEXT : PaseoColors.DANGER;
+    }
+    return PaseoColors.TEXT_SUBTLE;
+  }
+
+  private getAutoDotColor(): string {
+    if (this.connStatus === 'error' || this.connStatus === 'disconnected') {
+      return PaseoColors.DANGER;
+    }
+    if (this.connStatus === 'connecting' || this.connStatus === 'handshaking') {
+      return PaseoColors.WARNING;
+    }
+    const autoMs = this.getAutoLatencyMs();
+    if (autoMs >= 200) {
+      return PaseoColors.DANGER;
+    }
+    if (autoMs >= 80) {
+      return PaseoColors.WARNING;
+    }
+    return PaseoColors.SUCCESS;
+  }
+
+  private getChannelAccessibilityText(label: string, selected: boolean, ms: number): string {
+    const stateDesc = selected ? '已选中' : '未选中';
+    const latencyDesc = ms > 0 ? `延迟 ${ms} 毫秒` : (ms === -2 ? '通道离线' : '正在测速');
+    return `${label}，${stateDesc}，${latencyDesc}`;
+  }
+
   private switchPreferChannel(channel: TransportChannel): void {
     const active = this.getActiveProfile();
     if (!active || !this.abilityContext) {
@@ -471,6 +613,7 @@ struct Index {
 
   private triggerRefresh(): void {
     this.isRefreshing = true;
+    this.client.probeAllChannelLatencies();
     if (this.connStatus !== 'connected') {
       const active = this.getActiveProfile();
       if (active) {
@@ -2726,10 +2869,13 @@ struct Index {
                   .fontColor(PaseoColors.TEXT_MUTED)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
                 SymbolGlyph(this.showChannelBar ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
                   .fontSize(10)
                   .fontColor([PaseoColors.TEXT_SUBTLE])
+                  .flexShrink(0)
               }
+              .width('100%')
             }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
@@ -2740,6 +2886,7 @@ struct Index {
               this.triggerRefresh();
             } else {
               this.showChannelBar = !this.showChannelBar;
+              this.syncChannelLatencyRefreshTimer();
             }
           })
 
@@ -2808,78 +2955,132 @@ struct Index {
           bottom: 8
         })
 
-        // 折叠式通道分段控制器（点击顶栏连接状态展开/收起，默认收起以释放屏幕空间）
+        // 折叠式通道分段控制器（点击顶栏连接状态展开/收起，单行三段式含实时 ms 延迟）
         if (this.showChannelBar || this.connStatus === 'error') {
           Row() {
-            Row({ space: 4 }) {
-              Row({ space: 4 }) {
+            Row({ space: 2 }) {
+              Row({ space: 3 }) {
                 if (this.preferChannel === 'auto') {
                   Row()
-                    .width(6)
-                    .height(6)
+                    .width(5)
+                    .height(5)
                     .borderRadius(3)
-                    .backgroundColor(PaseoColors.SUCCESS)
+                    .backgroundColor(this.getAutoDotColor())
+                    .flexShrink(0)
                 }
                 Text('自动优先')
-                  .fontSize(12)
+                  .fontSize(11.5)
+                  .minFontSize(9.5)
+                  .maxFontSize(11.5)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .fontWeight(this.preferChannel === 'auto' ? FontWeight.Medium : FontWeight.Normal)
                   .fontColor(this.preferChannel === 'auto' ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
+                Text(this.formatLatencyText(this.getAutoLatencyMs()))
+                  .fontSize(10)
+                  .minFontSize(8.5)
+                  .maxFontSize(10)
+                  .maxLines(1)
+                  .fontFeature('"tnum" on')
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.getLatencyTextColor(this.getAutoLatencyMs(), this.preferChannel === 'auto'))
+                  .flexShrink(0)
               }
-              .layoutWeight(1)
-              .height(32)
+              .layoutWeight(11)
+              .height(36)
+              .padding({ left: 4, right: 4 })
               .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
               .borderRadius(PaseoRadius.SM)
               .backgroundColor(this.preferChannel === 'auto' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
               .border({
                 width: 1,
                 color: this.preferChannel === 'auto' ? PaseoColors.BORDER_STRONG : 'transparent'
               })
+              .animation({ duration: 180, curve: Curve.EaseOut })
+              .accessibilityText(this.getChannelAccessibilityText('自动优先', this.preferChannel === 'auto', this.getAutoLatencyMs()))
               .onClick(() => {
-                this.switchPreferChannel('auto');
+                this.handleChannelSegmentTap('auto');
               })
 
-              Row({ space: 4 }) {
+              Row({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.wifi'))
-                  .fontSize(12)
+                  .fontSize(11)
                   .fontColor([this.preferChannel === 'direct' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE])
+                  .flexShrink(0)
                 Text('局域网')
-                  .fontSize(12)
+                  .fontSize(11.5)
+                  .minFontSize(9.5)
+                  .maxFontSize(11.5)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .fontWeight(this.preferChannel === 'direct' ? FontWeight.Medium : FontWeight.Normal)
                   .fontColor(this.preferChannel === 'direct' ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
+                Text(this.formatLatencyText(this.getDirectLatencyMs()))
+                  .fontSize(10)
+                  .minFontSize(8.5)
+                  .maxFontSize(10)
+                  .maxLines(1)
+                  .fontFeature('"tnum" on')
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.getLatencyTextColor(this.getDirectLatencyMs(), this.preferChannel === 'direct'))
+                  .flexShrink(0)
               }
-              .layoutWeight(1)
-              .height(32)
+              .layoutWeight(10)
+              .height(36)
+              .padding({ left: 4, right: 4 })
               .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
               .borderRadius(PaseoRadius.SM)
               .backgroundColor(this.preferChannel === 'direct' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
               .border({
                 width: 1,
                 color: this.preferChannel === 'direct' ? PaseoColors.TEAL_BORDER : 'transparent'
               })
+              .animation({ duration: 180, curve: Curve.EaseOut })
+              .accessibilityText(this.getChannelAccessibilityText('局域网', this.preferChannel === 'direct', this.getDirectLatencyMs()))
               .onClick(() => {
-                this.switchPreferChannel('direct');
+                this.handleChannelSegmentTap('direct');
               })
 
-              Row({ space: 4 }) {
+              Row({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.icloud'))
-                  .fontSize(12)
+                  .fontSize(11)
                   .fontColor([this.preferChannel === 'relay' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE])
+                  .flexShrink(0)
                 Text('自建中继')
-                  .fontSize(12)
+                  .fontSize(11.5)
+                  .minFontSize(9.5)
+                  .maxFontSize(11.5)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .fontWeight(this.preferChannel === 'relay' ? FontWeight.Medium : FontWeight.Normal)
                   .fontColor(this.preferChannel === 'relay' ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
+                Text(this.formatLatencyText(this.getRelayLatencyMs()))
+                  .fontSize(10)
+                  .minFontSize(8.5)
+                  .maxFontSize(10)
+                  .maxLines(1)
+                  .fontFeature('"tnum" on')
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.getLatencyTextColor(this.getRelayLatencyMs(), this.preferChannel === 'relay'))
+                  .flexShrink(0)
               }
-              .layoutWeight(1)
-              .height(32)
+              .layoutWeight(12)
+              .height(36)
+              .padding({ left: 4, right: 4 })
               .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
               .borderRadius(PaseoRadius.SM)
               .backgroundColor(this.preferChannel === 'relay' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
               .border({
                 width: 1,
                 color: this.preferChannel === 'relay' ? PaseoColors.TEAL_BORDER : 'transparent'
               })
+              .animation({ duration: 180, curve: Curve.EaseOut })
+              .accessibilityText(this.getChannelAccessibilityText('自建中继', this.preferChannel === 'relay', this.getRelayLatencyMs()))
               .onClick(() => {
-                this.switchPreferChannel('relay');
+                this.handleChannelSegmentTap('relay');
               })
             }
             .width('100%')

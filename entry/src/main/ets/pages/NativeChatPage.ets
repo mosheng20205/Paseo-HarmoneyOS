@@ -32,6 +32,7 @@ import { NativeMarkdownView } from '../components/NativeMarkdownView';
 import { NativeImageView } from '../components/NativeImageView';
 import {
   CreationTaskSnapshot,
+  ForkContextResult,
   NativeConnectionState,
   PaseoClientListener,
   PaseoNativeClient,
@@ -158,6 +159,11 @@ export struct NativeChatPage {
   @State createPromptText: string = '';
   @State createIsolation: SessionIsolationMode = 'directory';
   @State isCreatingItem: boolean = false;
+
+  // 会话分叉（Fork 到新标签页 / 新工作区）状态
+  @State forkingItemKey: string = '';
+  @State pendingForkWorkspaceAttachment: PendingComposerAttachment | null = null;
+  private currentTimelineEpoch: string = '';
 
   // 全屏图片预览 Lightbox 状态
   @State previewImageUri: string = '';
@@ -702,6 +708,7 @@ export struct NativeChatPage {
     this.toggledReasoningKeys = [];
     this.olderEpoch = '';
     this.olderSeq = -1;
+    this.currentTimelineEpoch = '';
     this.queuedPromptText = '';
     this.queuedAttachments = [];
     this.resetRateTrackingForAgentSwitch();
@@ -808,6 +815,9 @@ export struct NativeChatPage {
             this.hasOlder = res.hasOlder;
             this.olderEpoch = res.startCursorEpoch;
             this.olderSeq = res.startCursorSeq;
+            if (res.epoch.length > 0) {
+              this.currentTimelineEpoch = res.epoch;
+            }
             this.scrollToBottom();
           }
         })
@@ -865,6 +875,8 @@ export struct NativeChatPage {
     this.toggledReasoningKeys = [];
     this.olderEpoch = '';
     this.olderSeq = -1;
+    this.currentTimelineEpoch = '';
+    this.forkingItemKey = '';
     this.resetRateTrackingForAgentSwitch();
     this.refreshPinState();
     this.syncCurrentAgentFromCache();
@@ -966,6 +978,7 @@ export struct NativeChatPage {
       this.showToast('当前未连接主机');
       return;
     }
+    this.pendingForkWorkspaceAttachment = null;
     this.createTitleText = '';
     this.createPromptText = '';
     const ws = this.buildWorkspaceFallback();
@@ -976,6 +989,98 @@ export struct NativeChatPage {
       this.syncCreateProviderDefaults();
     }
     this.openBottomSheet('new_session');
+  }
+
+  private hasPendingForkAttachment(): boolean {
+    for (let i = 0; i < this.pendingAttachments.length; i++) {
+      if (this.pendingAttachments[i].isForkContext()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 从指定助手消息（或整段对话截至当前）分叉到新标签页 / 新工作区
+   * item 为 null 时不传 boundary，抓取截至当前最新输出（含流式进行中的轮次）
+   */
+  private executeForkFromTurn(item: TimelineMessageItem | null, target: 'tab' | 'workspace'): void {
+    if (this.connStatus !== 'connected') {
+      this.showToast('当前未连接主机');
+      return;
+    }
+    if (this.currentAgentId.length === 0) {
+      this.showToast('会话尚未就绪，暂无法分叉');
+      return;
+    }
+    if (this.forkingItemKey.length > 0) {
+      return;
+    }
+    const lockKey = item ? item.key : '__latest__';
+    this.forkingItemKey = lockKey;
+
+    const boundaryEpoch = item ? (item.epoch.length > 0 ? item.epoch : this.currentTimelineEpoch) : '';
+    const boundarySeq = item && item.seqEnd > 0 ? item.seqEnd : -1;
+    const boundaryMsgId = item ? item.messageId : '';
+
+    const sourceAgent = this.agent;
+    const sourceWorkspace = this.buildWorkspaceFallback();
+    const inheritedProvider = sourceAgent && sourceAgent.provider.length > 0 ? sourceAgent.provider : 'claude';
+    const inheritedModel = sourceAgent ? sourceAgent.model : '';
+    const inheritedMode = sourceAgent ? sourceAgent.currentModeId : '';
+
+    this.client.buildAgentForkContext(this.currentAgentId, boundaryEpoch, boundarySeq, boundaryMsgId)
+      .then((res: ForkContextResult) => {
+        this.forkingItemKey = '';
+        const baseTitle = res.attachmentTitle.length > 0
+          ? res.attachmentTitle
+          : `分叉自 · ${this.getSessionDisplayName()}`;
+        const forkAtt = PendingComposerAttachment.createForkContext(
+          `fork_${Date.now()}`,
+          baseTitle,
+          res.attachmentText,
+          res.itemCount
+        );
+
+        if (target === 'tab') {
+          if (sourceWorkspace.id.length === 0) {
+            this.showToast('当前会话缺少工作区信息，请改用「分叉到新工作区」');
+            return;
+          }
+          const task = this.client.startAgentTabCreation(
+            sourceWorkspace,
+            inheritedProvider,
+            inheritedModel,
+            inheritedMode,
+            '',
+            ''
+          );
+          this.closeBottomSheet();
+          this.currentAgentId = '';
+          this.agent = null;
+          this.attachPendingCreationTask(task.taskId);
+          this.pendingAttachments = [forkAtt];
+          this.showToast(res.itemCount > 0 ? `已分叉到新标签页（携带 ${res.itemCount} 条上下文）` : '已分叉到新标签页');
+          return;
+        }
+
+        // 分叉到新工作区：打开配置面板并预填当前项目/模型/模式与分叉上下文
+        this.pendingForkWorkspaceAttachment = forkAtt;
+        this.createTitleText = '';
+        this.createPromptText = '';
+        this.createProviderId = inheritedProvider;
+        this.createModelId = inheritedModel;
+        this.createModeId = inheritedMode;
+        this.createIsolation = sourceWorkspace.projectRootPath.length > 0 ? 'directory' : 'managed_directory';
+        if (this.providers.length === 0) {
+          this.client.fetchProvidersSnapshot().catch(() => {});
+        }
+        this.openBottomSheet('new_session');
+      })
+      .catch((err: Error) => {
+        this.forkingItemKey = '';
+        this.showToast(`分叉失败：${err.message}`);
+      });
   }
 
   private submitCreateTabInCurrentSession(): void {
@@ -1009,6 +1114,9 @@ export struct NativeChatPage {
     const providerId = this.createProviderId.length > 0
       ? this.createProviderId
       : (this.agent && this.agent.provider.length > 0 ? this.agent.provider : 'claude');
+    const forkAtt = this.pendingForkWorkspaceAttachment;
+    const trimmedPrompt = this.createPromptText.trim();
+    const initAtts: Array<PendingComposerAttachment> = (forkAtt && trimmedPrompt.length > 0) ? [forkAtt] : [];
     const task = this.client.startWorkspaceSessionCreation(
       ws.projectId,
       projectRoot,
@@ -1017,14 +1125,22 @@ export struct NativeChatPage {
       providerId,
       this.createModelId,
       this.createModeId,
-      this.createPromptText
+      this.createPromptText,
+      initAtts
     );
+    this.pendingForkWorkspaceAttachment = null;
     this.closeBottomSheet();
     this.currentAgentId = '';
     this.agent = null;
     this.currentWorkspace = null;
     this.siblingAgents = [];
     this.attachPendingCreationTask(task.taskId);
+    if (forkAtt && trimmedPrompt.length === 0) {
+      this.pendingAttachments = [forkAtt];
+      this.showToast('已创建分叉工作区，输入新指令即可继续');
+    } else if (forkAtt) {
+      this.showToast('已分叉到新工作区并发送首条指令');
+    }
   }
 
   private clonePermissions(list: Array<PermissionRequestItem>): Array<PermissionRequestItem> {
@@ -1088,6 +1204,9 @@ export struct NativeChatPage {
         this.hasOlder = res.hasOlder;
         this.olderEpoch = res.startCursorEpoch;
         this.olderSeq = res.startCursorSeq;
+        if (res.epoch.length > 0) {
+          this.currentTimelineEpoch = res.epoch;
+        }
         this.isLoading = false;
         this.scrollToBottom();
         this.client.setTimelineSubscription([this.currentAgentId]).catch((err: Error) => {
@@ -1209,6 +1328,9 @@ export struct NativeChatPage {
     if (update.eventType !== 'timeline' || !update.item) {
       return;
     }
+    if (update.epoch.length > 0) {
+      this.currentTimelineEpoch = update.epoch;
+    }
     if (update.metrics.length > 0) {
       this.currentMetrics = update.metrics;
       this.tryExtractSpeedFromMetrics(update.metrics);
@@ -1257,7 +1379,11 @@ export struct NativeChatPage {
             cur.kind === 'reasoning' ? mergedText : cur.detailText,
             cur.status,
             cur.callId,
-            incoming.timestamp.length > 0 ? incoming.timestamp : cur.timestamp
+            incoming.timestamp.length > 0 ? incoming.timestamp : cur.timestamp,
+            cur.images,
+            cur.todoItems,
+            incoming.messageId.length > 0 ? incoming.messageId : cur.messageId,
+            incoming.epoch.length > 0 ? incoming.epoch : (cur.epoch.length > 0 ? cur.epoch : this.currentTimelineEpoch)
           );
           updatedExisting = true;
           break;
@@ -1756,7 +1882,10 @@ export struct NativeChatPage {
     this.turnBaselineOutputTokens = this.currentUsage ? this.currentUsage.outputTokens : 0;
     this.turnEstimatedTokens = 0;
     this.streamSamples = [];
-    const promptToSend = trimmed.length > 0 ? trimmed : '请查看我附带的图片/文件。';
+    const hasForkCtx = this.hasPendingForkAttachment();
+    const promptToSend = trimmed.length > 0
+      ? trimmed
+      : (hasForkCtx ? '基于以上对话上下文继续。' : '请查看我附带的图片/文件。');
     const filesToSend: Array<PendingComposerAttachment> = [];
     for (let i = 0; i < this.pendingAttachments.length; i++) {
       filesToSend.push(this.pendingAttachments[i]);
@@ -1767,8 +1896,13 @@ export struct NativeChatPage {
     this.closeComposerPopup();
 
     const optimisticImages: Array<TimelineImageItem> = [];
+    let normalFileCount = 0;
     for (let i = 0; i < filesToSend.length; i++) {
       const f = filesToSend[i];
+      if (f.isForkContext()) {
+        continue;
+      }
+      normalFileCount += 1;
       if (f.isImage) {
         optimisticImages.push(new TimelineImageItem(
           f.id,
@@ -1780,7 +1914,14 @@ export struct NativeChatPage {
         ));
       }
     }
-    const subtitle = filesToSend.length > 0 ? `附带 ${filesToSend.length} 个文件/图片` : '';
+    const subParts: Array<string> = [];
+    if (hasForkCtx) {
+      subParts.push('附带分叉上下文');
+    }
+    if (normalFileCount > 0) {
+      subParts.push(`附带 ${normalFileCount} 个文件/图片`);
+    }
+    const subtitle = subParts.join(' · ');
     const next = this.copyTimeline();
     next.push(new TimelineMessageItem(
       `opt_u_${Date.now()}`,
@@ -2930,26 +3071,33 @@ export struct NativeChatPage {
       Column({ space: 14 }) {
         Row({ space: 10 }) {
           Row() {
-            SymbolGlyph($r('sys.symbol.plus_square_fill'))
+            SymbolGlyph(this.pendingForkWorkspaceAttachment !== null
+              ? $r('sys.symbol.arrow_triangle_divide')
+              : $r('sys.symbol.plus_square_fill'))
               .fontSize(20)
-              .fontColor([PaseoColors.ACCENT_TEXT])
+              .fontColor([this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_TEXT : PaseoColors.ACCENT_TEXT])
           }
           .width(40)
           .height(40)
           .justifyContent(FlexAlign.Center)
           .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.ACCENT_SOFT)
-          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+          .backgroundColor(this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BG : PaseoColors.ACCENT_SOFT)
+          .border({
+            width: 1,
+            color: this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BORDER : PaseoColors.ACCENT_BORDER
+          })
 
           Column({ space: 2 }) {
-            Text('新建独立会话')
+            Text(this.pendingForkWorkspaceAttachment !== null ? '分叉到新工作区' : '新建独立会话')
               .fontSize(PaseoType.TITLE_MD)
               .fontWeight(FontWeight.Bold)
               .fontColor(PaseoColors.TEXT_PRIMARY)
             Text(
-              this.currentWorkspace && this.currentWorkspace.projectDisplayName.length > 0
-                ? `在项目「${this.currentWorkspace.projectDisplayName}」创建全新会话工作区`
-                : '创建全新独立会话工作区，不影响当前会话'
+              this.pendingForkWorkspaceAttachment !== null
+                ? '携带所选节点之前的对话上下文创建新工作区'
+                : (this.currentWorkspace && this.currentWorkspace.projectDisplayName.length > 0
+                  ? `在项目「${this.currentWorkspace.projectDisplayName}」创建全新会话工作区`
+                  : '创建全新独立会话工作区，不影响当前会话')
             )
               .fontSize(PaseoType.CAPTION)
               .fontColor(PaseoColors.TEXT_MUTED)
@@ -2970,10 +3118,39 @@ export struct NativeChatPage {
           .borderRadius(PaseoRadius.PILL)
           .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
           .onClick(() => {
+            this.pendingForkWorkspaceAttachment = null;
             this.closeBottomSheet();
           })
         }
         .width('100%')
+
+        if (this.pendingForkWorkspaceAttachment !== null) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEAL_TEXT])
+            Column({ space: 1 }) {
+              Text(this.pendingForkWorkspaceAttachment.fileName)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(`已准备 ${this.pendingForkWorkspaceAttachment.getSizeLabel()} · 留空首条指令将在新工作区输入框预挂载`)
+                .fontSize(10)
+                .fontColor(PaseoColors.TEAL_TEXT)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.TEAL_BG)
+          .border({ width: 1, color: PaseoColors.TEAL_BORDER })
+        }
 
         if (this.buildWorkspaceFallback().projectRootPath.length > 0) {
           Row({ space: 8 }) {
@@ -3080,20 +3257,23 @@ export struct NativeChatPage {
             .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
             .borderRadius(PaseoRadius.MD)
             .onClick(() => {
+              this.pendingForkWorkspaceAttachment = null;
               this.closeBottomSheet();
             })
 
           Button(
             this.isCreatingItem
               ? '创建会话中...'
-              : (this.createPromptText.trim().length > 0 ? '创建会话并发送' : '立即新建会话')
+              : (this.pendingForkWorkspaceAttachment !== null
+                ? (this.createPromptText.trim().length > 0 ? '分叉并发送指令' : '分叉到新工作区')
+                : (this.createPromptText.trim().length > 0 ? '创建会话并发送' : '立即新建会话'))
           )
             .layoutWeight(2)
             .height(44)
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .fontColor('#FFFFFF')
-            .backgroundColor(PaseoColors.ACCENT_BG)
+            .backgroundColor(this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BORDER : PaseoColors.ACCENT_BG)
             .borderRadius(PaseoRadius.MD)
             .enabled(!this.isCreatingItem)
             .onClick(() => {
@@ -3352,7 +3532,53 @@ export struct NativeChatPage {
         .backgroundColor(PaseoColors.BG_CARD)
         .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
 
-        // 4. 快捷操作网格（新建标签 / 新建会话 / 置顶 / 全部标签 / Web 版）
+        // 4. 分叉当前会话（支持随时分叉截至最新内容，含流式进行中的回复）
+        if (this.currentAgentId.length > 0) {
+          Row({ space: 8 }) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
+                .fontSize(14)
+                .fontColor([PaseoColors.TEAL_TEXT])
+              Text('分叉到新标签页')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEAL_TEXT)
+            }
+            .layoutWeight(1)
+            .height(40)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({ width: 1, color: PaseoColors.TEAL_BORDER })
+            .onClick(() => {
+              this.closeBottomSheet();
+              this.executeForkFromTurn(null, 'tab');
+            })
+
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
+                .fontSize(14)
+                .fontColor([PaseoColors.ACCENT_TEXT])
+              Text('分叉到新工作区')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+            }
+            .layoutWeight(1)
+            .height(40)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.BG_CARD)
+            .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+            .onClick(() => {
+              this.closeBottomSheet();
+              this.executeForkFromTurn(null, 'workspace');
+            })
+          }
+          .width('100%')
+        }
+
+        // 5. 快捷操作网格（新建标签 / 新建会话 / 置顶 / 全部标签 / Web 版）
         Row({ space: 8 }) {
           Row({ space: 6 }) {
             SymbolGlyph($r('sys.symbol.plus_square_on_square'))
@@ -3702,6 +3928,49 @@ export struct NativeChatPage {
   }
 
   @Builder
+  private forkTurnMenuBuilder(item: TimelineMessageItem) {
+    Column({ space: 2 }) {
+      Row({ space: 10 }) {
+        SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
+          .fontSize(16)
+          .fontColor([PaseoColors.TEXT_PRIMARY])
+        Text('分叉到新标签页')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PaseoColors.TEXT_PRIMARY)
+      }
+      .width(196)
+      .height(44)
+      .padding({ left: 14, right: 14 })
+      .borderRadius(PaseoRadius.SM)
+      .onClick(() => {
+        this.executeForkFromTurn(item, 'tab');
+      })
+
+      Row({ space: 10 }) {
+        SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
+          .fontSize(16)
+          .fontColor([PaseoColors.TEXT_PRIMARY])
+        Text('分叉到新工作区')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PaseoColors.TEXT_PRIMARY)
+      }
+      .width(196)
+      .height(44)
+      .padding({ left: 14, right: 14 })
+      .borderRadius(PaseoRadius.SM)
+      .onClick(() => {
+        this.executeForkFromTurn(item, 'workspace');
+      })
+    }
+    .padding(6)
+    .backgroundColor(PaseoColors.BG_CARD)
+    .borderRadius(PaseoRadius.MD)
+    .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+  }
+
+  @Builder
   private timelineRow(item: TimelineMessageItem) {
     if (item.kind === 'user') {
       Row() {
@@ -3768,21 +4037,6 @@ export struct NativeChatPage {
               .fontSize(11)
               .fontColor(PaseoColors.TEXT_SUBTLE)
           }
-
-          Row({ space: 3 }) {
-            SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
-              .fontSize(12)
-              .fontColor([PaseoColors.ACCENT_TEXT])
-            Text('复制')
-              .fontSize(11)
-              .fontColor(PaseoColors.ACCENT_TEXT)
-          }
-          .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-          .borderRadius(6)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.copyContent(item.text);
-          })
         }
         .width('100%')
 
@@ -3796,9 +4050,60 @@ export struct NativeChatPage {
             this.openImageSourcePreview(source, alt);
           }
         })
+
+        // 底部左侧快捷操作栏（复制 + 分叉到新标签页/新工作区，对齐 Paseo 官方交互）
+        Row({ space: 6 }) {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
+              .fontSize(13)
+              .fontColor([PaseoColors.TEXT_MUTED])
+            Text('复制')
+              .fontSize(11)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .height(28)
+          .padding({ left: 8, right: 9 })
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
+          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .accessibilityText('复制此回复')
+          .onClick(() => {
+            this.copyContent(item.text);
+          })
+
+          Row({ space: 4 }) {
+            if (this.forkingItemKey === item.key) {
+              LoadingProgress()
+                .width(13)
+                .height(13)
+                .color(PaseoColors.TEAL_TEXT)
+            } else {
+              SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
+                .fontSize(13)
+                .fontColor([PaseoColors.TEAL_TEXT])
+            }
+            Text(this.forkingItemKey === item.key ? '分叉中…' : '分叉')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEAL_TEXT)
+          }
+          .height(28)
+          .padding({ left: 8, right: 9 })
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
+          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .accessibilityText('分叉此回复到新标签页或新工作区')
+          .bindMenu(this.forkTurnMenuBuilder(item), {
+            placement: Placement.BottomLeft,
+            backgroundColor: PaseoColors.BG_CARD,
+            backgroundBlurStyle: BlurStyle.NONE
+          })
+        }
+        .width('100%')
+        .padding({ top: 2 })
       }
       .width('100%')
-      .padding({ left: 14, right: 14, top: 12, bottom: 13 })
+      .padding({ left: 14, right: 14, top: 12, bottom: 11 })
       .borderRadius(PaseoRadius.LG)
       .backgroundColor(PaseoColors.BG_CARD)
       .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
@@ -5212,7 +5517,7 @@ export struct NativeChatPage {
                 ListItem() {
                   this.timelineRow(item)
                 }
-              }, (item: TimelineMessageItem) => `${item.key}_${item.text.length}_${item.status}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}`)
+              }, (item: TimelineMessageItem) => `${item.key}_${item.text.length}_${item.status}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.forkingItemKey === item.key}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}`)
             }
             .width('100%')
             .layoutWeight(1)
@@ -5401,7 +5706,18 @@ export struct NativeChatPage {
                   Row({ space: 8 }) {
                     ForEach(this.pendingAttachments, (att: PendingComposerAttachment) => {
                       Row({ space: 8 }) {
-                        if (att.isImage && att.uri.length > 0) {
+                        if (att.isForkContext()) {
+                          Row() {
+                            SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
+                              .fontSize(16)
+                              .fontColor([PaseoColors.TEAL_TEXT])
+                          }
+                          .width(32)
+                          .height(32)
+                          .justifyContent(FlexAlign.Center)
+                          .borderRadius(8)
+                          .backgroundColor(PaseoColors.TEAL_BG)
+                        } else if (att.isImage && att.uri.length > 0) {
                           Image(att.uri)
                             .width(38)
                             .height(38)
@@ -5427,11 +5743,11 @@ export struct NativeChatPage {
                             .fontSize(12)
                             .fontColor(PaseoColors.TEXT_PRIMARY)
                             .maxLines(1)
-                            .constraintSize({ maxWidth: 112 })
+                            .constraintSize({ maxWidth: att.isForkContext() ? 148 : 112 })
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                           Text(att.getSizeLabel())
                             .fontSize(10)
-                            .fontColor(PaseoColors.TEXT_MUTED)
+                            .fontColor(att.isForkContext() ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_MUTED)
                         }
                         .alignItems(HorizontalAlign.Start)
 
@@ -5451,13 +5767,17 @@ export struct NativeChatPage {
                       }
                       .padding({ left: 6, right: 6, top: 5, bottom: 5 })
                       .borderRadius(PaseoRadius.MD)
-                      .backgroundColor(PaseoColors.BG_SURFACE)
-                      .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+                      .backgroundColor(att.isForkContext() ? PaseoColors.TEAL_BG : PaseoColors.BG_SURFACE)
+                      .border({
+                        width: 1,
+                        color: att.isForkContext() ? PaseoColors.TEAL_BORDER : PaseoColors.BORDER_SUBTLE
+                      })
                     }, (att: PendingComposerAttachment) => att.id)
                   }
                 }
                 .scrollable(ScrollDirection.Horizontal)
                 .scrollBar(BarState.Off)
+                .align(Alignment.Start)
                 .width('100%')
                 .padding({ left: 12, right: 12, top: 10, bottom: 2 })
               }
@@ -5465,8 +5785,8 @@ export struct NativeChatPage {
               // 全宽输入区：占满整个卡片宽度，彻底解决窄框折行问题
               TextArea({
                 placeholder: this.pendingCreationTaskId.length > 0
-                  ? '会话初始化中，可先输入指令…'
-                  : '给 Agent 发消息，@ 文件 · / 指令',
+                  ? (this.hasPendingForkAttachment() ? '已附带分叉上下文，输入新方向指令…' : '会话初始化中，可先输入指令…')
+                  : (this.hasPendingForkAttachment() ? '已附带分叉上下文，输入新方向指令…' : '给 Agent 发消息，@ 文件 · / 指令'),
                 text: this.inputText
               })
                 .width('100%')
