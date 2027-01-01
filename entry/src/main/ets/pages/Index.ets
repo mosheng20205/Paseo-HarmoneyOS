@@ -3006,23 +3006,23 @@ struct Index {
   }
 
   @Builder
-  private projectGroupSection(grp: ProjectWorkspaceGroup) {
+  private projectGroupSection(grp: ProjectWorkspaceGroup, index: number = 0, total: number = 1) {
     Column({ space: 0 }) {
       // 项目折叠头部：彩色字母徽章 + 项目名 + 状态胶囊 + 新建独立会话按钮 + 展开箭头
       Row({ space: 10 }) {
         Row() {
           Text(this.liveFilteredGroup(grp.projectId, grp).badgeLetter)
-            .fontSize(14)
+            .fontSize(13)
             .fontWeight(FontWeight.Bold)
             .fontColor('#FFFFFF')
         }
-        .width(32)
-        .height(32)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
-        .borderRadius(9)
+        .borderRadius(8)
         .backgroundColor(this.liveFilteredGroup(grp.projectId, grp).badgeColor)
 
-        Column({ space: 2 }) {
+        Column({ space: 1 }) {
           Text(this.liveFilteredGroup(grp.projectId, grp).projectName)
             .fontSize(PaseoType.BODY)
             .fontWeight(FontWeight.Medium)
@@ -3058,7 +3058,7 @@ struct Index {
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         }
 
-        // 在该项目下直接新建独立会话（紧凑图标按钮，释放项目标题空间）；移除中显示进度
+        // 在该项目下直接新建独立会话（轻量图标按钮，降低列表视觉噪音）；移除中显示进度
         if (this.isProjectRemoving(grp.projectId)) {
           LoadingProgress()
             .width(24)
@@ -3068,30 +3068,29 @@ struct Index {
         } else {
           Row() {
             SymbolGlyph($r('sys.symbol.plus'))
-              .fontSize(15)
+              .fontSize(16)
               .fontColor([PaseoColors.ACCENT_TEXT])
           }
           .width(32)
           .height(32)
           .justifyContent(FlexAlign.Center)
           .borderRadius(PaseoRadius.SM)
-          .backgroundColor(PaseoColors.ACCENT_SOFT)
-          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
           .onClick(() => {
             this.openNewSessionModal(this.liveFilteredGroup(grp.projectId, grp));
           })
         }
         Row() {
           SymbolGlyph(this.isProjectExpanded(grp.projectId) ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_MUTED])
         }
-        .width(28)
+        .width(20)
         .height(32)
         .justifyContent(FlexAlign.Center)
       }
       .width('100%')
-      .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+      .padding({ left: 14, right: 12, top: 8, bottom: 8 })
       .onClick(() => {
         this.toggleProjectExpanded(grp.projectId);
       })
@@ -3200,13 +3199,31 @@ struct Index {
         .width('100%')
         .padding({ left: 8, right: 8, top: 6, bottom: 8 })
       }
+
+      // 分组内细分隔线：折叠时与标题左对齐内缩，展开时通栏分隔，消除项目间的黑色间隙
+      if (index < total - 1) {
+        Divider()
+          .color(PaseoColors.BORDER_SUBTLE)
+          .strokeWidth(0.5)
+          .margin({ left: this.isProjectExpanded(grp.projectId) ? 0 : 54 })
+      }
     }
     .width('100%')
-    .borderRadius(PaseoRadius.LG)
-    .backgroundColor(PaseoColors.BG_CARD)
+    .borderRadius({
+      topLeft: index === 0 ? PaseoRadius.MD : 0,
+      topRight: index === 0 ? PaseoRadius.MD : 0,
+      bottomLeft: index === total - 1 ? PaseoRadius.MD : 0,
+      bottomRight: index === total - 1 ? PaseoRadius.MD : 0
+    })
+    .backgroundColor(this.isProjectExpanded(grp.projectId) ? PaseoColors.BG_CARD : PaseoColors.BG_SURFACE)
     .border({
-      width: 1,
-      color: this.isProjectExpanded(grp.projectId) ? PaseoColors.BORDER_DEFAULT : PaseoColors.BORDER_SUBTLE
+      width: {
+        left: 1,
+        right: 1,
+        top: index === 0 ? 1 : 0,
+        bottom: index === total - 1 ? 1 : 0
+      },
+      color: PaseoColors.BORDER_SUBTLE
     })
   }
 
@@ -5911,10 +5928,10 @@ struct Index {
               .height('100%')
               .justifyContent(FlexAlign.Center)
             } else {
-              List({ space: 10 }) {
-                ForEach(this.getFilteredProjectGroups(), (grp: ProjectWorkspaceGroup) => {
+              List({ space: 0 }) {
+                ForEach(this.getFilteredProjectGroups(), (grp: ProjectWorkspaceGroup, index: number) => {
                   ListItem() {
-                    this.projectGroupSection(grp)
+                    this.projectGroupSection(grp, index, this.getFilteredProjectGroups().length)
                   }
                 }, (grp: ProjectWorkspaceGroup) => grp.projectId)
               }
