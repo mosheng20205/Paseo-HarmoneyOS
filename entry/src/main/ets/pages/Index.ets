@@ -15,9 +15,11 @@ import {
   ProviderModelInfo,
   ProviderSnapshotItem,
   SessionIsolationMode,
+  SessionStateBucket,
   TransportChannel,
   WorkspaceSummary
 } from '../model/PaseoModels';
+import { SessionStatusIndicator } from '../components/SessionStatusIndicator';
 import { OFFLINE_VIRTUAL_ORIGIN } from '../service/OfflineAssetService';
 import {
   ChannelLatencySnapshot,
@@ -953,9 +955,8 @@ struct Index {
     const out: Array<AgentSummary> = [];
     for (let i = 0; i < this.agents.length; i++) {
       const ag = this.agents[i];
-      const needsAction =
-        ag.pendingPermissions.length > 0 ||
-        (ag.requiresAttention && ag.status !== 'closed');
+      const bucket = ag.deriveStateBucket();
+      const needsAction = bucket === 'needs_input' || bucket === 'failed' || bucket === 'attention';
       if (!needsAction) {
         continue;
       }
@@ -1111,20 +1112,24 @@ struct Index {
     return out;
   }
 
-  private getWorkspaceStatusDotColor(ws: WorkspaceSummary): string {
-    if (ws.pendingPermissionCount > 0) {
-      return PaseoColors.WARNING;
-    }
-    if (ws.runningCount > 0) {
-      return PaseoColors.ACCENT;
-    }
-    if (ws.status === 'failed') {
-      return PaseoColors.DANGER;
-    }
-    if (ws.status === 'needs_input' || ws.status === 'attention') {
-      return PaseoColors.WARNING;
-    }
-    return PaseoColors.SUCCESS;
+  private markWorkspaceReadAction(ws: WorkspaceSummary): void {
+    this.client.clearWorkspaceAttention(ws.id)
+      .then(() => {
+        this.showToast('已标记为已读');
+      })
+      .catch((err: Error) => {
+        this.showToast(`标记已读失败：${err.message}`);
+      });
+  }
+
+  private markWorkspaceUnreadAction(ws: WorkspaceSummary): void {
+    this.client.markWorkspaceUnread(ws.id)
+      .then(() => {
+        this.showToast('已标记为未读');
+      })
+      .catch((err: Error) => {
+        this.showToast(`标记未读失败：${err.message}`);
+      });
   }
 
   private findWorkspaceById(workspaceId: string): WorkspaceSummary | null {
@@ -1394,39 +1399,28 @@ struct Index {
   private agentCard(item: AgentSummary) {
     Column({ space: 8 }) {
       Row({ space: 10 }) {
-        Row()
-          .width(8)
-          .height(8)
-          .borderRadius(4)
-          .backgroundColor(
-            item.pendingPermissions.length > 0
-              ? PaseoColors.WARNING
-              : (item.status === 'running'
-                ? PaseoColors.ACCENT
-                : (item.status === 'error'
-                  ? PaseoColors.DANGER
-                  : (item.requiresAttention && item.status !== 'closed'
-                    ? PaseoColors.WARNING
-                    : (item.status === 'closed' ? PaseoColors.NEUTRAL_DOT : PaseoColors.SUCCESS))))
-          )
+        SessionStatusIndicator({
+          bucket: item.deriveStateBucket(),
+          indicatorSize: 14
+        })
 
         Text(this.getAgentCardPrimaryTitle(item))
           .fontSize(PaseoType.BODY)
-          .fontWeight(FontWeight.Medium)
+          .fontWeight(item.deriveStateBucket() !== 'done' ? FontWeight.Medium : FontWeight.Normal)
           .fontColor(PaseoColors.TEXT_PRIMARY)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
 
-        if (item.pendingPermissions.length > 0) {
-          Text(`待审批 ${item.pendingPermissions.length}`)
+        if (item.deriveStateBucket() === 'needs_input') {
+          Text(item.pendingPermissions.length > 0 ? `待审批 ${item.pendingPermissions.length}` : '待处理')
             .fontSize(PaseoType.MICRO)
             .fontWeight(FontWeight.Bold)
             .fontColor(PaseoColors.WARNING_CHIP_TEXT)
             .backgroundColor(PaseoColors.WARNING_CHIP_BG)
             .borderRadius(6)
             .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-        } else if (item.status === 'running') {
+        } else if (item.deriveStateBucket() === 'running') {
           Text('运行中')
             .fontSize(PaseoType.MICRO)
             .fontWeight(FontWeight.Medium)
@@ -1434,7 +1428,15 @@ struct Index {
             .backgroundColor(PaseoColors.ACCENT_SOFT)
             .borderRadius(6)
             .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-        } else if (item.status === 'error') {
+        } else if (item.deriveStateBucket() === 'waiting') {
+          Text('等待中')
+            .fontSize(PaseoType.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.ACCENT_TEXT)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .borderRadius(6)
+            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        } else if (item.deriveStateBucket() === 'failed') {
           Text('出错')
             .fontSize(PaseoType.MICRO)
             .fontWeight(FontWeight.Medium)
@@ -1442,13 +1444,13 @@ struct Index {
             .backgroundColor(PaseoColors.DANGER_BG)
             .borderRadius(6)
             .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-        } else if (item.requiresAttention && item.status !== 'closed') {
-          Text('待查看')
+        } else if (item.deriveStateBucket() === 'attention') {
+          Text('已完成')
             .fontSize(PaseoType.MICRO)
             .fontWeight(FontWeight.Medium)
-            .fontColor(PaseoColors.WARNING_TEXT)
-            .backgroundColor(PaseoColors.WARNING_BG)
-            .border({ width: 1, color: PaseoColors.WARNING_BORDER })
+            .fontColor(PaseoColors.SUCCESS_TEXT)
+            .backgroundColor(PaseoColors.SUCCESS_BG)
+            .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
             .borderRadius(6)
             .padding({ left: 7, right: 7, top: 2, bottom: 2 })
         }
@@ -1584,18 +1586,14 @@ struct Index {
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         } else if (grp.runningCount > 0) {
           Row({ space: 4 }) {
-            Row()
-              .width(6)
-              .height(6)
-              .borderRadius(3)
-              .backgroundColor(PaseoColors.SUCCESS)
+            SessionStatusIndicator({ bucket: 'running', indicatorSize: 11 })
             Text(`${grp.runningCount} 运行`)
               .fontSize(10)
               .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.SUCCESS_TEXT)
+              .fontColor(PaseoColors.ACCENT_TEXT)
           }
-          .backgroundColor(PaseoColors.SUCCESS_BG)
-          .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+          .backgroundColor(PaseoColors.ACCENT_SOFT)
+          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
           .borderRadius(6)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         }
@@ -1650,11 +1648,10 @@ struct Index {
           } else {
             ForEach(grp.workspaces, (ws: WorkspaceSummary) => {
               Row({ space: 10 }) {
-                Row()
-                  .width(8)
-                  .height(8)
-                  .borderRadius(4)
-                  .backgroundColor(this.getWorkspaceStatusDotColor(ws))
+                SessionStatusIndicator({
+                  bucket: ws.getStateBucket(),
+                  indicatorSize: 14
+                })
 
                 Column({ space: 3 }) {
                   Row({ space: 5 }) {
@@ -1665,7 +1662,7 @@ struct Index {
                     }
                     Text(ws.getDisplayName())
                       .fontSize(PaseoType.BODY_SM)
-                      .fontWeight(ws.runningCount > 0 || ws.pendingPermissionCount > 0 ? FontWeight.Medium : FontWeight.Normal)
+                      .fontWeight(ws.getStateBucket() !== 'done' ? FontWeight.Medium : FontWeight.Normal)
                       .fontColor(PaseoColors.TEXT_PRIMARY)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1730,7 +1727,7 @@ struct Index {
               .onClick(() => {
                 this.openWorkspacePrimary(ws);
               })
-            }, (ws: WorkspaceSummary) => `${ws.id}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.agentCount}_${ws.status}_${ws.activityAt}`)
+            }, (ws: WorkspaceSummary) => `${ws.id}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.agentCount}_${ws.status}_${ws.waitingOn}_${ws.activityAt}`)
           }
 
           // 底部明确的新建独立会话入口
@@ -1768,11 +1765,10 @@ struct Index {
   private workspaceCard(ws: WorkspaceSummary) {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        Row()
-          .width(8)
-          .height(8)
-          .borderRadius(4)
-          .backgroundColor(this.getWorkspaceStatusDotColor(ws))
+        SessionStatusIndicator({
+          bucket: ws.getStateBucket(),
+          indicatorSize: 14
+        })
 
         if (ws.isPinned()) {
           Text('置顶')
@@ -1787,25 +1783,47 @@ struct Index {
 
         Text(ws.getDisplayName())
           .fontSize(PaseoType.BODY)
-          .fontWeight(FontWeight.Medium)
+          .fontWeight(ws.getStateBucket() !== 'done' ? FontWeight.Medium : FontWeight.Normal)
           .fontColor(PaseoColors.TEXT_PRIMARY)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
 
-        if (ws.pendingPermissionCount > 0) {
-          Text(`待审批 ${ws.pendingPermissionCount}`)
+        if (ws.getStateBucket() === 'needs_input') {
+          Text(ws.pendingPermissionCount > 0 ? `待审批 ${ws.pendingPermissionCount}` : '待处理')
             .fontSize(10)
             .fontWeight(FontWeight.Bold)
             .fontColor(PaseoColors.WARNING_CHIP_TEXT)
             .backgroundColor(PaseoColors.WARNING_CHIP_BG)
             .borderRadius(6)
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-        } else if (ws.runningCount > 0) {
-          Text(`${ws.runningCount} 运行中`)
+        } else if (ws.getStateBucket() === 'running') {
+          Text(`${Math.max(1, ws.runningCount)} 运行中`)
             .fontSize(10)
             .fontColor(PaseoColors.ACCENT_TEXT)
             .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        } else if (ws.getStateBucket() === 'waiting') {
+          Text('等待中')
+            .fontSize(10)
+            .fontColor(PaseoColors.ACCENT_TEXT)
+            .backgroundColor(PaseoColors.ACCENT_SOFT)
+            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        } else if (ws.getStateBucket() === 'failed') {
+          Text('出错')
+            .fontSize(10)
+            .fontColor(PaseoColors.DANGER_TEXT)
+            .backgroundColor(PaseoColors.DANGER_BG)
+            .borderRadius(6)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+        } else if (ws.getStateBucket() === 'attention') {
+          Text('已完成')
+            .fontSize(10)
+            .fontColor(PaseoColors.SUCCESS_TEXT)
+            .backgroundColor(PaseoColors.SUCCESS_BG)
+            .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
             .borderRadius(6)
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         }
@@ -2607,11 +2625,10 @@ struct Index {
         // 所属会话上下文卡
         if (this.targetWorkspace) {
           Row({ space: 10 }) {
-            Row()
-              .width(8)
-              .height(8)
-              .borderRadius(4)
-              .backgroundColor(this.getWorkspaceStatusDotColor(this.targetWorkspace))
+            SessionStatusIndicator({
+              bucket: this.targetWorkspace.getStateBucket(),
+              indicatorSize: 14
+            })
 
             Column({ space: 2 }) {
               Text(`所属会话：${this.targetWorkspace.getDisplayName()}`)
@@ -2841,6 +2858,56 @@ struct Index {
         // 快捷操作列表
         Column({ space: 8 }) {
           if (this.actionWorkspace && !this.actionAgent) {
+            if (this.actionWorkspace.hasClearableAttention()) {
+              Row({ space: 10 }) {
+                SymbolGlyph($r('sys.symbol.checkmark_circle'))
+                  .fontSize(17)
+                  .fontColor([PaseoColors.STATUS_SUCCESS])
+                Text('标为已读')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .height(46)
+              .padding({ left: 14, right: 14 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.BG_CARD)
+              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+              .onClick(() => {
+                const ws = this.actionWorkspace;
+                this.closeHomeSheet();
+                if (ws) {
+                  this.markWorkspaceReadAction(ws);
+                }
+              })
+            } else if (this.actionWorkspace.canMarkUnread()) {
+              Row({ space: 10 }) {
+                SymbolGlyph($r('sys.symbol.circle_lefthalf_inset_filled'))
+                  .fontSize(17)
+                  .fontColor([PaseoColors.STATUS_SUCCESS])
+                Text('标为未读')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .height(46)
+              .padding({ left: 14, right: 14 })
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.BG_CARD)
+              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+              .onClick(() => {
+                const ws = this.actionWorkspace;
+                this.closeHomeSheet();
+                if (ws) {
+                  this.markWorkspaceUnreadAction(ws);
+                }
+              })
+            }
+
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.plus_square_on_square'))
                 .fontSize(17)
@@ -3392,8 +3459,8 @@ struct Index {
                 Text(`${this.getRunningAgents().length}`)
                   .fontSize(10)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(this.activeTab === 'running' ? '#FFFFFF' : PaseoColors.SUCCESS_TEXT)
-                  .backgroundColor(this.activeTab === 'running' ? '#1D4ED8' : PaseoColors.SUCCESS_BG)
+                  .fontColor(this.activeTab === 'running' ? '#FFFFFF' : PaseoColors.ACCENT_TEXT)
+                  .backgroundColor(this.activeTab === 'running' ? '#1D4ED8' : PaseoColors.ACCENT_SOFT)
                   .borderRadius(8)
                   .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               }
@@ -3523,13 +3590,13 @@ struct Index {
                   ListItem() {
                     this.workspaceCard(ws)
                   }
-                }, (ws: WorkspaceSummary) => `pin_ws_${ws.id}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.activityAt}_${ws.agentCount}`)
+                }, (ws: WorkspaceSummary) => `pin_ws_${ws.id}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.status}_${ws.waitingOn}_${ws.activityAt}_${ws.agentCount}`)
 
                 ForEach(this.getPinnedAgents(), (ag: AgentSummary) => {
                   ListItem() {
                     this.agentCard(ag)
                   }
-                }, (ag: AgentSummary) => `pin_ag_${ag.id}_${this.getAgentWorkspaceName(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.updatedAt}`)
+                }, (ag: AgentSummary) => `pin_ag_${ag.id}_${this.getAgentWorkspaceName(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.updatedAt}`)
               }
               .lanes(this.getGridColumns(), 10)
               .width('100%')
@@ -3568,7 +3635,7 @@ struct Index {
                       this.agentCard(ag)
                     }
                   },
-                  (ag: AgentSummary) => `${ag.id}_${this.getAgentWorkspaceName(ag)}_${this.getAgentBranchLabel(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${this.isAgentPinned(ag.id)}_${ag.updatedAt}`
+                  (ag: AgentSummary) => `${ag.id}_${this.getAgentWorkspaceName(ag)}_${this.getAgentBranchLabel(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${this.isAgentPinned(ag.id)}_${ag.updatedAt}`
                 )
               }
               .lanes(this.getGridColumns(), 10)

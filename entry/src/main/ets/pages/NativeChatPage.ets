@@ -17,11 +17,13 @@ import {
   ProviderModelInfo,
   ProviderSnapshotItem,
   SessionIsolationMode,
+  SessionStateBucket,
   TimelineImageItem,
   TimelineMessageItem,
   WorkspaceFileSuggestion,
   WorkspaceSummary
 } from '../model/PaseoModels';
+import { SessionStatusIndicator } from '../components/SessionStatusIndicator';
 import { FilePickerService } from '../service/FilePickerService';
 import {
   ExtractedImageRef,
@@ -2334,20 +2336,20 @@ export struct NativeChatPage {
     return `标签 ${index + 1}`;
   }
 
-  private getAgentDotColor(ag: AgentSummary): string {
-    if (ag.pendingPermissions.length > 0) {
-      return PaseoColors.WARNING;
+  private getCurrentStateBucket(): SessionStateBucket {
+    if (this.pendingPermissions.length > 0) {
+      return 'needs_input';
     }
-    if (ag.status === 'running') {
-      return PaseoColors.ACCENT;
+    if (this.creationPhase === 'failed') {
+      return 'failed';
     }
-    if (ag.status === 'error') {
-      return PaseoColors.DANGER;
+    if (this.pendingCreationTaskId.length > 0) {
+      return 'running';
     }
-    if (ag.status === 'closed') {
-      return PaseoColors.NEUTRAL_DOT;
+    if (!this.agent) {
+      return 'done';
     }
-    return PaseoColors.SUCCESS;
+    return this.agent.deriveStateBucket();
   }
 
   private getModeBadgeBg(): string {
@@ -2406,31 +2408,6 @@ export struct NativeChatPage {
     return this.agent !== null && this.agent.status === 'running';
   }
 
-  private getStatusColor(): string {
-    if (this.pendingPermissions.length > 0) {
-      return PaseoColors.WARNING;
-    }
-    if (this.creationPhase === 'failed') {
-      return PaseoColors.DANGER;
-    }
-    if (this.pendingCreationTaskId.length > 0) {
-      return PaseoColors.ACCENT;
-    }
-    if (!this.agent) {
-      return PaseoColors.NEUTRAL_DOT;
-    }
-    if (this.agent.status === 'running') {
-      return PaseoColors.ACCENT;
-    }
-    if (this.agent.status === 'error') {
-      return PaseoColors.DANGER;
-    }
-    if (this.agent.status === 'closed') {
-      return PaseoColors.NEUTRAL_DOT;
-    }
-    return PaseoColors.SUCCESS;
-  }
-
   private getStatusLabel(): string {
     if (this.pendingPermissions.length > 0) {
       return '待审批';
@@ -2446,6 +2423,9 @@ export struct NativeChatPage {
     }
     if (this.agent.status === 'running') {
       return '运行中';
+    }
+    if (this.agent.waitingOn > 0) {
+      return '等待中';
     }
     if (this.agent.status === 'error') {
       return '出错';
@@ -2900,11 +2880,10 @@ export struct NativeChatPage {
 
         ForEach(this.siblingAgents, (ag: AgentSummary, idx: number) => {
           Row({ space: 10 }) {
-            Row()
-              .width(8)
-              .height(8)
-              .borderRadius(4)
-              .backgroundColor(this.getAgentDotColor(ag))
+            SessionStatusIndicator({
+              bucket: ag.deriveStateBucket(),
+              indicatorSize: 13
+            })
             Column({ space: 3 }) {
               Text(ag.title.trim().length > 0 ? ag.title.trim() : `标签 ${idx + 1}`)
                 .fontSize(PaseoType.BODY_SM)
@@ -2940,7 +2919,7 @@ export struct NativeChatPage {
           .onClick(() => {
             this.switchToSiblingAgent(ag);
           })
-        }, (ag: AgentSummary) => `${ag.id}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.updatedAt}`)
+        }, (ag: AgentSummary) => `${ag.id}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.updatedAt}`)
       }
       .width('100%')
       .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
@@ -5100,11 +5079,10 @@ export struct NativeChatPage {
 
               Column({ space: 2 }) {
                 Row({ space: 6 }) {
-                  Row()
-                    .width(7)
-                    .height(7)
-                    .borderRadius(4)
-                    .backgroundColor(this.getStatusColor())
+                  SessionStatusIndicator({
+                    bucket: this.getCurrentStateBucket(),
+                    indicatorSize: 13
+                  })
 
                   Text(this.getSessionDisplayName())
                     .fontSize(PaseoType.TITLE_SM)
@@ -5180,11 +5158,10 @@ export struct NativeChatPage {
                   Row({ space: 6 }) {
                     ForEach(this.siblingAgents, (ag: AgentSummary, idx: number) => {
                       Row({ space: 6 }) {
-                        Row()
-                          .width(6)
-                          .height(6)
-                          .borderRadius(3)
-                          .backgroundColor(this.getAgentDotColor(ag))
+                        SessionStatusIndicator({
+                          bucket: ag.deriveStateBucket(),
+                          indicatorSize: 11
+                        })
                         Text(this.getTabLabel(ag, idx))
                           .fontSize(12)
                           .fontWeight(ag.id === this.currentAgentId ? FontWeight.Medium : FontWeight.Normal)
@@ -5204,7 +5181,7 @@ export struct NativeChatPage {
                       .onClick(() => {
                         this.switchToAgentId(ag.id);
                       })
-                    }, (ag: AgentSummary, idx: number) => `${ag.id}_${idx}_${ag.status}_${ag.pendingPermissions.length}_${ag.title}`)
+                    }, (ag: AgentSummary, idx: number) => `${ag.id}_${idx}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.title}`)
                   }
                 }
                 .scrollable(ScrollDirection.Horizontal)

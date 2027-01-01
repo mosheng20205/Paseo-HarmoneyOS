@@ -10,7 +10,9 @@ import {
   AgentSlashCommandItem,
   AgentSummary,
   AgentUsageSnapshot,
+  getStateBucketPriority,
   NativeHostProfile,
+  normalizeStateBucket,
   PendingComposerAttachment,
   PermissionActionOption,
   PermissionRequestItem,
@@ -19,6 +21,7 @@ import {
   ProviderModelInfo,
   ProviderSnapshotItem,
   SessionIsolationMode,
+  SessionStateBucket,
   TimelineImageItem,
   TimelineMessageItem,
   UploadedFileRecord,
@@ -1685,6 +1688,119 @@ export class PaseoNativeClient {
     }
   }
 
+  /**
+   * 标为已读（清除整个工作区下所有可清除的未读提醒，走 Paseo 官方 workspace.clear_attention.request 协议，
+   * 若旧版守护进程不支持则自动回退到逐个 Agent 调用 clear_agent_attention）。
+   */
+  public async clearWorkspaceAttention(workspaceId: string): Promise<void> {
+    if (workspaceId.trim().length === 0) {
+      return;
+    }
+    const ws = this.workspacesMap.get(workspaceId);
+    if (ws) {
+      const nextWs = ws.clone();
+      if (nextWs.serverStatus === 'attention' || nextWs.serverStatus === 'failed') {
+        nextWs.serverStatus = 'done';
+      }
+      if (nextWs.status === 'attention' || nextWs.status === 'failed') {
+        nextWs.status = 'done';
+      }
+      this.workspacesMap.set(workspaceId, nextWs);
+    }
+
+    const clearableAgentIds: Array<string> = [];
+    this.agentsMap.forEach((ag: AgentSummary, agId: string) => {
+      if (
+        ag.workspaceId === workspaceId &&
+        ag.requiresAttention &&
+        ag.pendingPermissions.length === 0 &&
+        ag.attentionReason !== 'permission'
+      ) {
+        clearableAgentIds.push(agId);
+        const nextAg = ag.clone();
+        nextAg.requiresAttention = false;
+        nextAg.attentionReason = '';
+        this.agentsMap.set(agId, nextAg);
+      }
+    });
+    this.emitAllDirectoryChanged();
+
+    try {
+      const reqId = this.nextRequestId('wclr');
+      const reqObj: Record<string, Object> = {
+        'type': 'workspace.clear_attention.request',
+        'workspaceId': workspaceId,
+        'requestId': reqId
+      };
+      const payload = await this.sendRpc(reqId, 'workspace.clear_attention.response', reqObj, 15000);
+      if (!JsonHelper.bool(payload, 'success', true)) {
+        throw new Error(JsonHelper.str(payload, 'error', '标记已读失败'));
+      }
+    } catch (err) {
+      if (clearableAgentIds.length > 0) {
+        for (let i = 0; i < clearableAgentIds.length; i++) {
+          await this.clearAgentAttention(clearableAgentIds[i]).catch(() => {});
+        }
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      hilog.warn(DOMAIN, TAG, 'clearWorkspaceAttention warning: %{public}s', message);
+      throw new Error(message);
+    }
+  }
+
+  /**
+   * 标为未读（走 Paseo 官方 workspace.mark_unread.request 协议，将已完成且已读的会话切回绿色未读态）。
+   */
+  public async markWorkspaceUnread(workspaceId: string): Promise<void> {
+    if (workspaceId.trim().length === 0) {
+      return;
+    }
+    const prevWs = this.workspacesMap.get(workspaceId);
+    const prevWsClone = prevWs ? prevWs.clone() : null;
+    const prevPrimaryId = prevWs ? prevWs.primaryAgentId : '';
+    const prevPrimaryAgent = prevPrimaryId.length > 0 ? this.agentsMap.get(prevPrimaryId) : undefined;
+    const prevPrimaryClone = prevPrimaryAgent ? prevPrimaryAgent.clone() : null;
+
+    if (prevWs) {
+      const nextWs = prevWs.clone();
+      nextWs.serverStatus = 'attention';
+      nextWs.status = 'attention';
+      this.workspacesMap.set(workspaceId, nextWs);
+    }
+    if (prevPrimaryAgent && prevPrimaryAgent.status !== 'running' && prevPrimaryAgent.pendingPermissions.length === 0) {
+      const nextAg = prevPrimaryAgent.clone();
+      nextAg.requiresAttention = true;
+      nextAg.attentionReason = 'finished';
+      this.agentsMap.set(prevPrimaryId, nextAg);
+    }
+    this.emitAllDirectoryChanged();
+
+    try {
+      const reqId = this.nextRequestId('wunrd');
+      const reqObj: Record<string, Object> = {
+        'type': 'workspace.mark_unread.request',
+        'workspaceId': workspaceId,
+        'requestId': reqId
+      };
+      const payload = await this.sendRpc(reqId, 'workspace.mark_unread.response', reqObj, 15000);
+      if (!JsonHelper.bool(payload, 'success', true)) {
+        throw new Error(JsonHelper.str(payload, 'error', '标记未读失败'));
+      }
+    } catch (err) {
+      if (prevWsClone) {
+        this.workspacesMap.set(workspaceId, prevWsClone);
+      }
+      if (prevPrimaryClone && prevPrimaryId.length > 0) {
+        this.agentsMap.set(prevPrimaryId, prevPrimaryClone);
+      }
+      this.emitAllDirectoryChanged();
+      const message = err instanceof Error ? err.message : String(err);
+      hilog.warn(DOMAIN, TAG, 'markWorkspaceUnread warning: %{public}s', message);
+      throw new Error(message);
+    }
+  }
+
   public async setAgentMode(agentId: string, modeId: string, expectedProvider: string = ''): Promise<void> {
     const reqId = this.nextRequestId('mode');
     const reqObj: Record<string, Object> = {
@@ -3051,6 +3167,7 @@ export class PaseoNativeClient {
     ws.workspaceKind = JsonHelper.str(rec, 'workspaceKind');
     ws.branch = JsonHelper.str(rec, 'branch');
     ws.status = JsonHelper.str(rec, 'status', 'done');
+    ws.serverStatus = ws.status;
     ws.workspaceDirectory = JsonHelper.str(rec, 'workspaceDirectory', ws.projectRootPath);
     if (ws.projectRootPath.length === 0) {
       ws.projectRootPath = ws.workspaceDirectory;
@@ -3080,6 +3197,18 @@ export class PaseoNativeClient {
     ag.archivedAt = JsonHelper.str(rec, 'archivedAt');
     ag.background = JsonHelper.bool(rec, 'background', false);
     ag.providerUnavailable = JsonHelper.bool(rec, 'providerUnavailable', false);
+    const rawWaitingOn = JsonHelper.num(rec, 'waitingOn', -1);
+    if (rawWaitingOn >= 0) {
+      ag.waitingOn = rawWaitingOn;
+    } else {
+      const bgRec = JsonHelper.asRecord(rec['backgroundWork']);
+      if (bgRec) {
+        const bgRunning = JsonHelper.num(bgRec, 'runningCount', -1);
+        ag.waitingOn = bgRunning >= 0 ? bgRunning : JsonHelper.num(bgRec, 'count', 0);
+      } else {
+        ag.waitingOn = 0;
+      }
+    }
 
     if (projectRec) {
       ag.projectName = JsonHelper.str(projectRec, 'projectDisplayName', JsonHelper.str(projectRec, 'projectName'));
@@ -3611,21 +3740,38 @@ export class PaseoNativeClient {
         if (a.providerUnavailable !== b.providerUnavailable) {
           return a.providerUnavailable ? 1 : -1;
         }
-        const pa = a.pendingPermissions.length > 0 ? 3 : (a.status === 'running' ? 2 : (a.status === 'closed' ? 0 : 1));
-        const pb = b.pendingPermissions.length > 0 ? 3 : (b.status === 'running' ? 2 : (b.status === 'closed' ? 0 : 1));
+        const pa = getStateBucketPriority(a.deriveStateBucket());
+        const pb = getStateBucketPriority(b.deriveStateBucket());
         if (pa !== pb) {
-          return pb - pa;
+          return pa - pb;
+        }
+        const closedA = a.status === 'closed' ? 1 : 0;
+        const closedB = b.status === 'closed' ? 1 : 0;
+        if (closedA !== closedB) {
+          return closedA - closedB;
         }
         return (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
       });
       let running = 0;
       let perms = 0;
+      let bestBucket: SessionStateBucket = ags.length > 0 ? 'done' : normalizeStateBucket(ws.serverStatus);
+      let bestRank = getStateBucketPriority(bestBucket);
       for (let i = 0; i < ags.length; i++) {
         if (ags[i].status === 'running') {
           running += 1;
         }
         perms += ags[i].pendingPermissions.length;
+        const b = ags[i].deriveStateBucket();
+        const r = getStateBucketPriority(b);
+        if (r < bestRank) {
+          bestRank = r;
+          bestBucket = b;
+        }
       }
+      if (ws.waitingOn > 0 && bestRank > getStateBucketPriority('waiting')) {
+        bestBucket = 'waiting';
+      }
+      ws.status = bestBucket;
       ws.agentCount = ags.length;
       ws.runningCount = running;
       ws.pendingPermissionCount = perms;

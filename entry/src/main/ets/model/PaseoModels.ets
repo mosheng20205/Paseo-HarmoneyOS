@@ -23,6 +23,43 @@ export const APP_STORAGE_ALWAYS_EXPAND_REASONING = 'paseo_always_expand_reasonin
 
 export type TransportChannel = 'auto' | 'direct' | 'relay';
 export type SessionIsolationMode = 'directory' | 'worktree' | 'managed_directory';
+export type SessionStateBucket = 'needs_input' | 'failed' | 'running' | 'waiting' | 'attention' | 'done';
+
+export function normalizeStateBucket(raw: string): SessionStateBucket {
+  if (raw === 'needs_input') {
+    return 'needs_input';
+  }
+  if (raw === 'failed') {
+    return 'failed';
+  }
+  if (raw === 'running') {
+    return 'running';
+  }
+  if (raw === 'waiting') {
+    return 'waiting';
+  }
+  if (raw === 'attention') {
+    return 'attention';
+  }
+  return 'done';
+}
+
+export function getStateBucketPriority(bucket: SessionStateBucket): number {
+  switch (bucket) {
+    case 'needs_input':
+      return 0;
+    case 'failed':
+      return 1;
+    case 'running':
+      return 2;
+    case 'waiting':
+      return 3;
+    case 'attention':
+      return 4;
+    default:
+      return 5;
+  }
+}
 
 export class NativeHostProfile {
   id: string = '';
@@ -451,8 +488,32 @@ export class AgentSummary {
   archivedAt: string = '';
   background: boolean = false;
   providerUnavailable: boolean = false;
+  waitingOn: number = 0;
   lastUsage: AgentUsageSnapshot | null = null;
   sessionMetrics: Array<AgentMetricItem> = [];
+
+  /**
+   * 推导单个 Agent 的 6 态状态桶（与 Paseo 电脑端 deriveAgentStateBucket 完全对齐）
+   * 优先级：needs_input > failed(未读报错) > running > waiting > attention(完成未读) > done(已完成已读)
+   */
+  public deriveStateBucket(): SessionStateBucket {
+    if (this.pendingPermissions.length > 0 || this.attentionReason === 'permission') {
+      return 'needs_input';
+    }
+    if (this.requiresAttention && this.attentionReason === 'error') {
+      return 'failed';
+    }
+    if (this.status === 'running') {
+      return 'running';
+    }
+    if (this.waitingOn > 0) {
+      return 'waiting';
+    }
+    if (this.requiresAttention && this.status !== 'closed') {
+      return 'attention';
+    }
+    return 'done';
+  }
 
   public getDisplayTitle(): string {
     if (this.title.trim().length > 0) {
@@ -519,6 +580,7 @@ export class AgentSummary {
     copy.archivedAt = this.archivedAt;
     copy.background = this.background;
     copy.providerUnavailable = this.providerUnavailable;
+    copy.waitingOn = this.waitingOn;
     copy.lastUsage = this.lastUsage;
     copy.sessionMetrics = this.sessionMetrics.slice();
     return copy;
@@ -536,6 +598,7 @@ export class WorkspaceSummary {
   workspaceKind: string = '';
   branch: string = '';
   status: string = 'done';
+  serverStatus: string = 'done';
   workspaceDirectory: string = '';
   activityAt: string = '';
   updatedAt: string = '';
@@ -550,6 +613,32 @@ export class WorkspaceSummary {
 
   public isPinned(): boolean {
     return this.pinnedAt.length > 0;
+  }
+
+  public getStateBucket(): SessionStateBucket {
+    if (this.pendingPermissionCount > 0) {
+      return 'needs_input';
+    }
+    const normalized = normalizeStateBucket(this.status);
+    if (normalized === 'needs_input' || normalized === 'failed') {
+      return normalized;
+    }
+    if (this.runningCount > 0 || normalized === 'running') {
+      return 'running';
+    }
+    if (this.waitingOn > 0 || normalized === 'waiting') {
+      return 'waiting';
+    }
+    return normalized;
+  }
+
+  public hasClearableAttention(): boolean {
+    const bucket = this.getStateBucket();
+    return bucket === 'attention' || bucket === 'failed';
+  }
+
+  public canMarkUnread(): boolean {
+    return this.getStateBucket() === 'done';
   }
 
   public isGitProject(): boolean {
@@ -581,6 +670,7 @@ export class WorkspaceSummary {
     copy.workspaceKind = this.workspaceKind;
     copy.branch = this.branch;
     copy.status = this.status;
+    copy.serverStatus = this.serverStatus;
     copy.workspaceDirectory = this.workspaceDirectory;
     copy.activityAt = this.activityAt;
     copy.updatedAt = this.updatedAt;
@@ -634,7 +724,7 @@ export class ProjectWorkspaceGroup {
     const wsParts: Array<string> = [];
     for (let i = 0; i < this.workspaces.length; i++) {
       const ws = this.workspaces[i];
-      wsParts.push(`${ws.id}:${ws.title}:${ws.name}:${ws.branch}:${ws.pinnedAt}:${ws.runningCount}:${ws.pendingPermissionCount}:${ws.agentCount}:${ws.status}:${ws.activityAt}`);
+      wsParts.push(`${ws.id}:${ws.title}:${ws.name}:${ws.branch}:${ws.pinnedAt}:${ws.runningCount}:${ws.pendingPermissionCount}:${ws.agentCount}:${ws.status}:${ws.waitingOn}:${ws.activityAt}`);
     }
     return `${this.projectId}_${this.projectName}_${this.workspaces.length}_${this.runningCount}_${this.pendingPermissionCount}_${this.pinnedCount}_${expanded}_${wsParts.join('|')}`;
   }

@@ -73,6 +73,13 @@ export class PaseoColors {
 
   // Neutral / Closed
   public static readonly NEUTRAL_DOT: string = '#64748B';
+
+  // Paseo Desktop aligned 6-state session indicator palette (OLED dark calibrated)
+  public static readonly STATUS_RUNNING: string = '#5CAAF6';
+  public static readonly STATUS_SUCCESS: string = '#35C264';
+  public static readonly STATUS_WARNING: string = '#DB932E';
+  public static readonly STATUS_DANGER: string = '#F7796D';
+  public static readonly STATUS_DONE: string = '#64748B';
 }
 
 export class PaseoSpace {
