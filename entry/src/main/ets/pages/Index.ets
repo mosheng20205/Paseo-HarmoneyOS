@@ -3110,7 +3110,7 @@ struct Index {
         Column({ space: 4 }) {
           if (this.liveFilteredGroup(grp.projectId, grp).workspaces.length === 0) {
             Row({ space: 8 }) {
-              Text('该项目暂无会话，点击下方创建首个独立会话')
+              Text('该项目暂无会话，点击右上角 + 创建首个会话')
                 .fontSize(PaseoType.CAPTION)
                 .fontColor(PaseoColors.TEXT_SUBTLE)
             }
@@ -3147,24 +3147,6 @@ struct Index {
               )
             }, (ws: WorkspaceSummary) => ws.id)
           }
-
-          // 底部明确的新建独立会话入口
-          Row({ space: 6 }) {
-            SymbolGlyph($r('sys.symbol.plus_square_fill'))
-              .fontSize(14)
-              .fontColor([PaseoColors.ACCENT])
-            Text(`在「${this.liveFilteredGroup(grp.projectId, grp).projectName}」中新建会话`)
-              .fontSize(PaseoType.CAPTION)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.ACCENT_TEXT)
-          }
-          .width('100%')
-          .height(38)
-          .padding({ left: 14, right: 14 })
-          .borderRadius(PaseoRadius.MD)
-          .onClick(() => {
-            this.openNewSessionModal(this.liveFilteredGroup(grp.projectId, grp));
-          })
 
           // 移除项目入口（仅主机上真实存在的项目）
           if (this.isProjectRemovable(grp)) {
