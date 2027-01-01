@@ -569,6 +569,42 @@ export class PaseoNativeClient {
     return this.workspacesMap.get(workspaceId) ?? null;
   }
 
+  public isWorkspacePendingUndo(workspaceId: string): boolean {
+    return workspaceId.length > 0 && this.pendingUndoWorkspaceIds.has(workspaceId);
+  }
+
+  public getPrimaryAgentForWorkspace(workspaceId: string): AgentSummary | null {
+    if (workspaceId.length === 0) {
+      return null;
+    }
+    const ags: Array<AgentSummary> = [];
+    this.agentsMap.forEach((ag: AgentSummary) => {
+      if (ag.workspaceId === workspaceId && ag.archivedAt.length === 0 && !ag.background) {
+        ags.push(ag);
+      }
+    });
+    if (ags.length === 0) {
+      return null;
+    }
+    ags.sort((a: AgentSummary, b: AgentSummary) => {
+      if (a.providerUnavailable !== b.providerUnavailable) {
+        return a.providerUnavailable ? 1 : -1;
+      }
+      const pa = getStateBucketPriority(a.deriveStateBucket());
+      const pb = getStateBucketPriority(b.deriveStateBucket());
+      if (pa !== pb) {
+        return pa - pb;
+      }
+      const closedA = a.status === 'closed' ? 1 : 0;
+      const closedB = b.status === 'closed' ? 1 : 0;
+      if (closedA !== closedB) {
+        return closedA - closedB;
+      }
+      return (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
+    });
+    return ags[0];
+  }
+
   public getAgentSessionDisplayName(agent: AgentSummary | null): string {
     if (!agent) {
       return 'Paseo 会话';
@@ -632,6 +668,12 @@ export class PaseoNativeClient {
       this.archivedWorkspacesSupported = true;
       this.archivedWorkspacesQuery = '';
       this.emitArchivedWorkspacesChanged();
+      this.workspacesMap.clear();
+      this.agentsMap.clear();
+      this.emptyProjectsMap.clear();
+      this.archivedWorkspaceSnapshots.clear();
+      this.pendingUndoWorkspaceIds.clear();
+      this.emitAllDirectoryChanged();
     }
     this.botChangeSubId = '';
     this.observatoryRpcAvailable = true;
@@ -1462,8 +1504,8 @@ export class PaseoNativeClient {
 
   public async refreshWorkspacesAndAgents(subscribe: boolean = true): Promise<void> {
     await Promise.all([
-      this.fetchWorkspaces(subscribe),
-      this.fetchAgents(subscribe),
+      this.fetchWorkspaces(subscribe, false),
+      this.fetchAgents(subscribe, false),
       this.fetchBots(),
       this.fetchArchivedWorkspaces(this.archivedWorkspacesQuery, false).catch(() => [])
     ]);
@@ -2129,7 +2171,7 @@ export class PaseoNativeClient {
     }
   }
 
-  public async fetchWorkspaces(subscribe: boolean = true): Promise<Array<WorkspaceSummary>> {
+  public async fetchWorkspaces(subscribe: boolean = true, emit: boolean = true): Promise<Array<WorkspaceSummary>> {
     const reqId = this.nextRequestId('ws');
     const sortRule: Record<string, Object> = {
       'key': 'activity_at',
@@ -2186,11 +2228,13 @@ export class PaseoNativeClient {
       }
     }
     const sorted = this.buildSortedWorkspaces();
-    this.emitWorkspacesChanged(sorted);
+    if (emit) {
+      this.emitWorkspacesChanged(sorted);
+    }
     return sorted;
   }
 
-  public async fetchAgents(subscribe: boolean = true): Promise<Array<AgentSummary>> {
+  public async fetchAgents(subscribe: boolean = true, emit: boolean = true): Promise<Array<AgentSummary>> {
     const reqId = this.nextRequestId('ag');
     const sortRule: Record<string, Object> = {
       'key': 'updated_at',
@@ -2225,7 +2269,9 @@ export class PaseoNativeClient {
       }
     }
     const sorted = this.buildSortedAgents();
-    this.emitAgentsChanged(sorted);
+    if (emit) {
+      this.emitAgentsChanged(sorted);
+    }
     return sorted;
   }
 
@@ -2417,9 +2463,10 @@ export class PaseoNativeClient {
       // 服务端确认后再后台对账；对账请求失败不影响已恢复的行展示
       try {
         await Promise.all([
-          this.fetchWorkspaces(false),
-          this.fetchAgents(false)
+          this.fetchWorkspaces(false, false),
+          this.fetchAgents(false, false)
         ]);
+        this.emitAllDirectoryChanged();
       } catch (_syncErr) {
       }
     } catch (err) {
@@ -4816,6 +4863,11 @@ export class PaseoNativeClient {
         return;
       }
       const ags = wsAgentsMap.get(ws.id) ?? [];
+      // 乐观撤销进行中且服务端尚未恢复该工作区的标签前，保留快照中的标签摘要与状态，避免被清零
+      if (ags.length === 0 && this.pendingUndoWorkspaceIds.has(ws.id)) {
+        list.push(ws);
+        return;
+      }
       ags.sort((a: AgentSummary, b: AgentSummary) => {
         if (a.providerUnavailable !== b.providerUnavailable) {
           return a.providerUnavailable ? 1 : -1;
