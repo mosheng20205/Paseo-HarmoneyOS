@@ -41,7 +41,8 @@ import {
   NativeConnectionState,
   PaseoClientListener,
   PaseoNativeClient,
-  WorkspaceArchiveResult
+  WorkspaceArchiveResult,
+  ProjectRemoveResult
 } from '../service/PaseoNativeClient';
 import {
   APP_STORAGE_KEEP_ALIVE_ENABLED,
@@ -128,6 +129,7 @@ struct Index {
 
   // 左滑归档状态与底部「撤销」提示条
   @State archivingWorkspaceIds: Array<string> = [];
+  @State removingProjectIds: Array<string> = [];
   @State archiveUndoWorkspaceId: string = '';
   @State archiveUndoTitle: string = '';
   private isUndoingArchive: boolean = false;
@@ -627,6 +629,209 @@ struct Index {
     }
   }
 
+  // ===== 移除项目（project.remove.request） =====
+
+  private isProjectRemovable(grp: ProjectWorkspaceGroup): boolean {
+    const pid = grp.projectId;
+    // 本地聚合出的虚拟分组（按名称 / 未分组）在服务端没有对应项目，不可移除
+    return pid.length > 0 && pid !== 'ungrouped' && !pid.startsWith('name:');
+  }
+
+  private isProjectRemoving(projectId: string): boolean {
+    return this.removingProjectIds.indexOf(projectId) >= 0;
+  }
+
+  private markProjectRemoving(projectId: string, removing: boolean): void {
+    const next: Array<string> = [];
+    for (let i = 0; i < this.removingProjectIds.length; i++) {
+      if (this.removingProjectIds[i] !== projectId) {
+        next.push(this.removingProjectIds[i]);
+      }
+    }
+    if (removing) {
+      next.push(projectId);
+    }
+    this.removingProjectIds = next;
+  }
+
+  private findProjectGroupById(projectId: string): ProjectWorkspaceGroup | null {
+    for (let i = 0; i < this.projectGroups.length; i++) {
+      if (this.projectGroups[i].projectId === projectId) {
+        return this.projectGroups[i];
+      }
+    }
+    return null;
+  }
+
+  private confirmRemoveProject(projectId: string): void {
+    const grp = this.findProjectGroupById(projectId);
+    if (!grp) {
+      return;
+    }
+    if (!this.isProjectRemovable(grp)) {
+      this.showToast('该分组不是主机上的项目，无法移除');
+      return;
+    }
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    if (this.isProjectRemoving(projectId)) {
+      return;
+    }
+    const projectName = grp.projectName;
+    const wsCount = grp.workspaces.length;
+    let detail = '该项目将从 Paseo 中移除，磁盘上的项目目录不会被删除。';
+    if (wsCount > 0) {
+      detail = `将归档该项目下的 ${wsCount} 个会话并从 Paseo 中移除该项目，磁盘上的项目目录不会被删除。`;
+      if (grp.runningCount > 0) {
+        detail += `\n\n其中 ${grp.runningCount} 个会话仍在运行，移除后将被停止。`;
+      }
+    }
+    try {
+      this.getUIContext().showAlertDialog({
+        title: `移除项目「${projectName}」？`,
+        message: detail,
+        autoCancel: true,
+        primaryButton: {
+          value: '取消',
+          fontColor: PaseoColors.TEXT_SECONDARY,
+          action: () => {}
+        },
+        secondaryButton: {
+          value: '移除',
+          fontColor: PaseoColors.DANGER,
+          action: () => {
+            this.performRemoveProject(projectId, projectName, false);
+          }
+        }
+      });
+    } catch (_e) {
+      this.showToast('无法打开确认对话框，请重试');
+    }
+  }
+
+  private performRemoveProject(projectId: string, projectName: string, force: boolean): void {
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    if (this.isProjectRemoving(projectId)) {
+      return;
+    }
+    this.markProjectRemoving(projectId, true);
+    this.client.removeProject(projectId, force)
+      .then((result: ProjectRemoveResult) => {
+        this.markProjectRemoving(projectId, false);
+        if (result.accepted) {
+          if (this.actionWorkspace && this.actionWorkspace.projectId === projectId) {
+            this.closeHomeSheet();
+          }
+          this.expandedProjectIds = this.expandedProjectIds.filter((id: string) => id !== projectId);
+          this.showToast(`已移除项目「${projectName}」`);
+          return;
+        }
+        if (result.blocked.length > 0) {
+          this.showProjectRemoveBlockedConfirm(projectId, projectName, result);
+          return;
+        }
+        this.showProjectRemoveErrorAlert(result.error.length > 0 ? result.error : '移除项目失败');
+      })
+      .catch((err: Error) => {
+        this.markProjectRemoving(projectId, false);
+        this.showProjectRemoveErrorAlert(err.message);
+      });
+  }
+
+  private showProjectRemoveBlockedConfirm(projectId: string, projectName: string, result: ProjectRemoveResult): void {
+    const lines: Array<string> = [];
+    for (let i = 0; i < result.blocked.length; i++) {
+      const b = result.blocked[i];
+      const ws = this.findWorkspaceById(b.workspaceId);
+      const label = ws ? ws.getDisplayName() : b.workspaceId;
+      const reason = b.warnings.length > 0 ? b.warnings.join('；') : '存在未完成的工作';
+      lines.push(`• ${label}：${reason}`);
+    }
+    try {
+      this.getUIContext().showAlertDialog({
+        title: `移除「${projectName}」前请确认`,
+        message: `以下会话存在风险：\n${lines.join('\n')}\n\n继续强制移除将忽略以上风险。`,
+        autoCancel: true,
+        primaryButton: {
+          value: '取消',
+          fontColor: PaseoColors.TEXT_SECONDARY,
+          action: () => {}
+        },
+        secondaryButton: {
+          value: '强制移除',
+          fontColor: PaseoColors.DANGER,
+          action: () => {
+            this.performRemoveProject(projectId, projectName, true);
+          }
+        }
+      });
+    } catch (_e) {
+      this.showToast(`无法移除项目：${lines.join('；')}`);
+    }
+  }
+
+  private showProjectRemoveErrorAlert(message: string): void {
+    try {
+      this.getUIContext().showAlertDialog({
+        title: '移除项目失败',
+        message: message,
+        autoCancel: true,
+        confirm: {
+          value: '知道了',
+          fontColor: PaseoColors.TEXT_PRIMARY,
+          action: () => {}
+        }
+      });
+    } catch (_e) {
+      this.showToast(`移除项目失败：${message}`);
+    }
+  }
+
+  @Builder
+  private projectHeaderMenuBuilder(projectId: string) {
+    Column({ space: 2 }) {
+      Row({ space: 10 }) {
+        SymbolGlyph($r('sys.symbol.plus'))
+          .fontSize(16)
+          .fontColor([PaseoColors.TEXT_PRIMARY])
+        Text('新建会话')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PaseoColors.TEXT_PRIMARY)
+      }
+      .width(176)
+      .height(44)
+      .padding({ left: 14, right: 14 })
+      .borderRadius(PaseoRadius.SM)
+      .onClick(() => {
+        this.openNewSessionModal(this.findProjectGroupById(projectId));
+      })
+
+      Row({ space: 10 }) {
+        SymbolGlyph($r('sys.symbol.trash'))
+          .fontSize(16)
+          .fontColor([PaseoColors.DANGER])
+        Text('移除项目')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PaseoColors.DANGER)
+      }
+      .width(176)
+      .height(44)
+      .padding({ left: 14, right: 14 })
+      .borderRadius(PaseoRadius.SM)
+      .onClick(() => {
+        this.confirmRemoveProject(projectId);
+      })
+    }
+    .padding(4)
+  }
+
   private undoLastArchive(): void {
     const wsId = this.archiveUndoWorkspaceId;
     if (wsId.length === 0 || this.isUndoingArchive) {
@@ -750,6 +955,7 @@ struct Index {
     this.exitArchivedMultiSelect();
     this.dismissArchiveUndo();
     this.archivingWorkspaceIds = [];
+    this.removingProjectIds = [];
     this.isUndoingArchive = false;
     this.hasAutoExpandedFirst = false;
     this.expandedProjectIds = [];
@@ -2852,22 +3058,29 @@ struct Index {
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
         }
 
-        // 在该项目下直接新建独立会话（紧凑图标按钮，释放项目标题空间）
-        Row() {
-          SymbolGlyph($r('sys.symbol.plus'))
-            .fontSize(15)
-            .fontColor([PaseoColors.ACCENT_TEXT])
+        // 在该项目下直接新建独立会话（紧凑图标按钮，释放项目标题空间）；移除中显示进度
+        if (this.isProjectRemoving(grp.projectId)) {
+          LoadingProgress()
+            .width(24)
+            .height(24)
+            .color(PaseoColors.DANGER)
+            .margin({ left: 4, right: 4 })
+        } else {
+          Row() {
+            SymbolGlyph($r('sys.symbol.plus'))
+              .fontSize(15)
+              .fontColor([PaseoColors.ACCENT_TEXT])
+          }
+          .width(32)
+          .height(32)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.ACCENT_SOFT)
+          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+          .onClick(() => {
+            this.openNewSessionModal(this.liveFilteredGroup(grp.projectId, grp));
+          })
         }
-        .width(32)
-        .height(32)
-        .justifyContent(FlexAlign.Center)
-        .borderRadius(PaseoRadius.SM)
-        .backgroundColor(PaseoColors.ACCENT_SOFT)
-        .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-        .onClick(() => {
-          this.openNewSessionModal(this.liveFilteredGroup(grp.projectId, grp));
-        })
-
         Row() {
           SymbolGlyph(this.isProjectExpanded(grp.projectId) ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
             .fontSize(15)
@@ -2881,6 +3094,11 @@ struct Index {
       .padding({ left: 14, right: 12, top: 12, bottom: 12 })
       .onClick(() => {
         this.toggleProjectExpanded(grp.projectId);
+      })
+      // 长按项目头部弹出操作菜单（新建会话 / 移除项目）
+      .bindContextMenu(this.projectHeaderMenuBuilder(grp.projectId), ResponseType.LongPress, {
+        backgroundColor: PaseoColors.BG_CARD,
+        backgroundBlurStyle: BlurStyle.NONE
       })
 
       // 展开后展示该项目内的全部独立会话（Workspaces），每条会话支持进入 & 新建标签
@@ -2948,6 +3166,36 @@ struct Index {
           .onClick(() => {
             this.openNewSessionModal(this.liveFilteredGroup(grp.projectId, grp));
           })
+
+          // 移除项目入口（仅主机上真实存在的项目）
+          if (this.isProjectRemovable(grp)) {
+            Row({ space: 6 }) {
+              if (this.isProjectRemoving(grp.projectId)) {
+                LoadingProgress()
+                  .width(16)
+                  .height(16)
+                  .color(PaseoColors.DANGER_TEXT)
+                Text('正在移除项目…')
+                  .fontSize(PaseoType.CAPTION)
+                  .fontColor(PaseoColors.DANGER_TEXT)
+              } else {
+                SymbolGlyph($r('sys.symbol.trash'))
+                  .fontSize(14)
+                  .fontColor([PaseoColors.DANGER_TEXT])
+                Text('移除项目')
+                  .fontSize(PaseoType.CAPTION)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.DANGER_TEXT)
+              }
+            }
+            .width('100%')
+            .height(38)
+            .padding({ left: 14, right: 14 })
+            .borderRadius(PaseoRadius.MD)
+            .onClick(() => {
+              this.confirmRemoveProject(grp.projectId);
+            })
+          }
         }
         .width('100%')
         .padding({ left: 8, right: 8, top: 6, bottom: 8 })

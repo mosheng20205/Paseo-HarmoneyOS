@@ -92,6 +92,19 @@ export interface WorkspaceArchiveResult {
   directoryLeftBehindReason: string;
 }
 
+export interface ProjectRemoveBlockedWorkspace {
+  workspaceId: string;
+  warnings: Array<string>;
+}
+
+export interface ProjectRemoveResult {
+  projectId: string;
+  accepted: boolean;
+  error: string;
+  removedWorkspaceIds: Array<string>;
+  blocked: Array<ProjectRemoveBlockedWorkspace>;
+}
+
 export interface BatchRestoreFailure {
   workspaceId: string;
   error: string;
@@ -2431,6 +2444,85 @@ export class PaseoNativeClient {
       this.workspacesMap.delete(workspaceId);
       this.emitAllDirectoryChanged();
       this.fetchArchivedWorkspaces(this.archivedWorkspacesQuery, false).catch(() => {});
+    }
+    return result;
+  }
+
+  /**
+   * 移除项目：走 Paseo 官方 project.remove.request 协议（Daemon v0.1.97+）。
+   * Daemon 会归档该项目下全部活跃会话并从项目列表中移除该项目，不会删除磁盘上的项目目录。
+   * 非强制模式下若存在风险会话（未提交改动 / 插件拦截等）会返回 blocked，由调用方确认后 force=true 重试。
+   */
+  public async removeProject(projectId: string, force: boolean = false): Promise<ProjectRemoveResult> {
+    if (projectId.trim().length === 0) {
+      throw new Error('无效的项目 ID');
+    }
+    const reqId = this.nextRequestId('prjrm');
+    const reqObj: Record<string, Object> = {
+      'type': 'project.remove.request',
+      'projectId': projectId,
+      'requestId': reqId
+    };
+    if (force) {
+      reqObj['force'] = true;
+    }
+    // 移除项目会逐个归档会话并可能执行 teardown，给足超时时间
+    const payload = await this.sendRpc(reqId, 'project.remove.response', reqObj, 300000);
+    const removedIds: Array<string> = [];
+    const rawRemoved = JsonHelper.asArray(payload['removedWorkspaceIds']);
+    for (let i = 0; i < rawRemoved.length; i++) {
+      const id = typeof rawRemoved[i] === 'string' ? rawRemoved[i] as string : '';
+      if (id.length > 0) {
+        removedIds.push(id);
+      }
+    }
+    const blocked: Array<ProjectRemoveBlockedWorkspace> = [];
+    const rawBlocked = JsonHelper.asArray(payload['blocked']);
+    for (let i = 0; i < rawBlocked.length; i++) {
+      const bRec = JsonHelper.asRecord(rawBlocked[i]);
+      if (!bRec) {
+        continue;
+      }
+      const warnings: Array<string> = [];
+      const rawWarnings = JsonHelper.asArray(bRec['warnings']);
+      for (let j = 0; j < rawWarnings.length; j++) {
+        const wRec = JsonHelper.asRecord(rawWarnings[j]);
+        const msg = wRec ? JsonHelper.str(wRec, 'message') : '';
+        if (msg.length > 0) {
+          warnings.push(msg);
+        }
+      }
+      blocked.push({ workspaceId: JsonHelper.str(bRec, 'workspaceId'), warnings: warnings });
+    }
+    const result: ProjectRemoveResult = {
+      projectId: projectId,
+      accepted: JsonHelper.bool(payload, 'accepted', false),
+      error: JsonHelper.str(payload, 'error'),
+      removedWorkspaceIds: removedIds,
+      blocked: blocked
+    };
+
+    // 部分会话可能在被拦截前已归档，无论成败都先把已移除的会话从本地缓存剔除
+    for (let i = 0; i < removedIds.length; i++) {
+      this.workspacesMap.delete(removedIds[i]);
+    }
+    if (result.accepted) {
+      const staleIds: Array<string> = [];
+      this.workspacesMap.forEach((ws: WorkspaceSummary, wsId: string) => {
+        if (ws.projectId === projectId) {
+          staleIds.push(wsId);
+        }
+      });
+      for (let i = 0; i < staleIds.length; i++) {
+        this.workspacesMap.delete(staleIds[i]);
+      }
+      this.emptyProjectsMap.delete(projectId);
+    }
+    if (result.accepted || removedIds.length > 0) {
+      this.emitAllDirectoryChanged();
+      this.fetchArchivedWorkspaces(this.archivedWorkspacesQuery, false).catch(() => {});
+      // 后台与服务端对账，确保项目列表与 PC 端一致
+      this.fetchWorkspaces(false, true).catch(() => {});
     }
     return result;
   }
