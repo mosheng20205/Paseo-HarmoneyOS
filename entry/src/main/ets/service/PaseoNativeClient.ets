@@ -12,6 +12,20 @@ import {
   AgentSlashCommandItem,
   AgentSummary,
   AgentUsageSnapshot,
+  AGY_ACCOUNTS_PLUGIN_ID,
+  AGY_DEFAULT_REFRESH_INTERVAL_MINUTES,
+  AgyAccountItem,
+  AgyAccountMutationResult,
+  AgyAccountsDisplaySettings,
+  AgyAccountsPayload,
+  AgyLoginCommandResult,
+  AgyQuotaDisplayMode,
+  AgyQuotaPoolItem,
+  AgyQuotaWindowItem,
+  AgyRunningInstanceItem,
+  AgySwitchJobStatus,
+  AgySwitchStartResult,
+  AgySwitchStatus,
   ArchivedWorkspaceAgentItem,
   ArchivedWorkspaceSummary,
   BOT_DELEGATION_ATTACHMENT_TYPE,
@@ -181,6 +195,7 @@ export interface PaseoClientListener {
   ) => void;
   onAgentsChanged?: (agents: Array<AgentSummary>) => void;
   onBotsChanged?: (bots: Array<BotSummary>, pluginAvailable: boolean) => void;
+  onAgyAccountsChanged?: (payload: AgyAccountsPayload | null, pluginAvailable: boolean) => void;
   onProvidersChanged?: (providers: Array<ProviderSnapshotItem>) => void;
   onTimelineStream?: (update: TimelineStreamUpdate) => void;
   onPermissionRequested?: (agentId: string, req: PermissionRequestItem) => void;
@@ -377,6 +392,8 @@ export class PaseoNativeClient {
   private agentsMap: Map<string, AgentSummary> = new Map<string, AgentSummary>();
   private botsCache: Array<BotSummary> = [];
   private botsPluginAvailable: boolean = true;
+  private agyAccountsCache: AgyAccountsPayload | null = null;
+  private agyAccountsPluginAvailable: boolean = true;
   private observatoryRpcAvailable: boolean = true;
   private observatoryRetryAfterMs: number = 0;
   private serverSupportsProviderOptionControls: boolean = false;
@@ -690,6 +707,9 @@ export class PaseoNativeClient {
       this.botsCache = [];
       this.botsPluginAvailable = true;
       this.emitBotsChanged();
+      this.agyAccountsCache = null;
+      this.agyAccountsPluginAvailable = true;
+      this.emitAgyAccountsChanged();
       this.archivedWorkspacesCache = [];
       this.archivedWorkspacesHasMore = false;
       this.archivedWorkspacesSupported = true;
@@ -1539,6 +1559,7 @@ export class PaseoNativeClient {
       this.fetchWorkspaces(subscribe, false),
       this.fetchAgents(subscribe, false),
       this.fetchBots(),
+      this.fetchAgyAccounts(false).catch(() => null),
       this.fetchArchivedWorkspaces(this.archivedWorkspacesQuery, false).catch(() => [])
     ]);
     this.emitAllDirectoryChanged();
@@ -1802,6 +1823,440 @@ export class PaseoNativeClient {
 
   public isBotsPluginAvailable(): boolean {
     return this.botsPluginAvailable;
+  }
+
+  public getCachedAgyAccounts(): AgyAccountsPayload | null {
+    return this.agyAccountsCache ? this.agyAccountsCache.clone() : null;
+  }
+
+  public isAgyAccountsPluginAvailable(): boolean {
+    return this.agyAccountsPluginAvailable;
+  }
+
+  private async invokePluginRpcRaw(
+    pluginId: string,
+    method: string,
+    inputObj: Record<string, Object>,
+    timeoutMs: number = 15000
+  ): Promise<Record<string, Object>> {
+    const reqId = this.nextRequestId('plg');
+    const reqObj: Record<string, Object> = {
+      'type': 'plugin.rpc.invoke.request',
+      'requestId': reqId,
+      'pluginId': pluginId,
+      'method': method,
+      'input': inputObj
+    };
+    const payload = await this.sendRpc(reqId, 'plugin.rpc.invoke.response', reqObj, timeoutMs);
+    const rpcErr = JsonHelper.str(payload, 'error');
+    if (rpcErr.length > 0) {
+      throw new Error(rpcErr);
+    }
+    const outputRec = JsonHelper.asRecord(payload['output']);
+    return outputRec ? outputRec : {};
+  }
+
+  private isPluginUnavailableError(msg: string): boolean {
+    return msg.indexOf('not installed') >= 0 ||
+      msg.indexOf('not found') >= 0 ||
+      msg.indexOf('UNKNOWN_PLUGIN') >= 0 ||
+      msg.indexOf('PLUGIN_NOT_FOUND') >= 0 ||
+      msg.indexOf('disabled') >= 0;
+  }
+
+  private parseAgyAccountsPayload(rec: Record<string, Object>): AgyAccountsPayload {
+    const out = new AgyAccountsPayload();
+    out.available = JsonHelper.bool(rec, 'available', true);
+    out.installHint = JsonHelper.str(rec, 'installHint');
+    out.error = JsonHelper.str(rec, 'error');
+    out.backend = JsonHelper.str(rec, 'backend');
+    const activeNumRaw = rec['activeNumber'];
+    if (typeof activeNumRaw === 'number' && Number.isFinite(activeNumRaw)) {
+      out.hasActiveNumber = true;
+      out.activeNumber = Math.floor(activeNumRaw);
+    }
+    out.fetchedAt = JsonHelper.str(rec, 'fetchedAt');
+    out.refreshedAt = JsonHelper.str(rec, 'refreshedAt');
+
+    const rawAccounts = JsonHelper.asArray(rec['accounts']);
+    for (let i = 0; i < rawAccounts.length; i++) {
+      const aRec = JsonHelper.asRecord(rawAccounts[i]);
+      if (!aRec) {
+        continue;
+      }
+      const acc = new AgyAccountItem();
+      acc.accountNumber = Math.floor(JsonHelper.num(aRec, 'number', 0));
+      acc.email = JsonHelper.str(aRec, 'email');
+      acc.alias = JsonHelper.str(aRec, 'alias');
+      acc.active = JsonHelper.bool(aRec, 'active', false);
+      acc.disabled = JsonHelper.bool(aRec, 'disabled', false);
+      acc.quarantined = JsonHelper.bool(aRec, 'quarantined', false);
+      acc.quarantineReason = JsonHelper.str(aRec, 'quarantineReason');
+      acc.usageStatus = JsonHelper.str(aRec, 'usageStatus', 'unknown');
+      acc.usageError = JsonHelper.str(aRec, 'usageError');
+      acc.planLabel = JsonHelper.str(aRec, 'planLabel');
+      acc.checkedAt = JsonHelper.str(aRec, 'checkedAt');
+
+      const rawPools = JsonHelper.asArray(aRec['pools']);
+      for (let p = 0; p < rawPools.length; p++) {
+        const pRec = JsonHelper.asRecord(rawPools[p]);
+        if (!pRec) {
+          continue;
+        }
+        const pool = new AgyQuotaPoolItem();
+        pool.id = JsonHelper.str(pRec, 'id');
+        pool.label = JsonHelper.str(pRec, 'label', pool.id);
+        const rawWindows = JsonHelper.asArray(pRec['windows']);
+        for (let w = 0; w < rawWindows.length; w++) {
+          const wRec = JsonHelper.asRecord(rawWindows[w]);
+          if (!wRec) {
+            continue;
+          }
+          const win = new AgyQuotaWindowItem();
+          win.id = JsonHelper.str(wRec, 'id');
+          win.label = JsonHelper.str(wRec, 'label', win.id);
+          const usedRaw = wRec['usedPct'];
+          if (typeof usedRaw === 'number' && Number.isFinite(usedRaw)) {
+            win.hasUsedPct = true;
+            win.usedPct = usedRaw;
+          }
+          const remRaw = wRec['remainingPct'];
+          if (typeof remRaw === 'number' && Number.isFinite(remRaw)) {
+            win.hasRemainingPct = true;
+            win.remainingPct = remRaw;
+          }
+          win.resetsAt = JsonHelper.str(wRec, 'resetsAt');
+          win.disabled = JsonHelper.bool(wRec, 'disabled', false);
+          pool.windows.push(win);
+        }
+        acc.pools.push(pool);
+      }
+      out.accounts.push(acc);
+    }
+
+    const rawInstances = JsonHelper.asArray(rec['runningInstances']);
+    for (let i = 0; i < rawInstances.length; i++) {
+      const iRec = JsonHelper.asRecord(rawInstances[i]);
+      if (!iRec) {
+        continue;
+      }
+      const inst = new AgyRunningInstanceItem();
+      inst.pid = Math.floor(JsonHelper.num(iRec, 'pid', 0));
+      inst.mode = JsonHelper.str(iRec, 'mode');
+      inst.cwd = JsonHelper.str(iRec, 'cwd');
+      const instNumRaw = iRec['accountNumber'];
+      if (typeof instNumRaw === 'number' && Number.isFinite(instNumRaw)) {
+        inst.hasAccountNumber = true;
+        inst.accountNumber = Math.floor(instNumRaw);
+      }
+      out.runningInstances.push(inst);
+    }
+
+    return out;
+  }
+
+  /**
+   * 通过电脑主机 Paseo Daemon 的 agy-accounts 插件读取账号及额度。
+   * 所有网络与 Clash 节点选择均在电脑主机端完成，鸿蒙端不直接访问外网。
+   */
+  public async fetchAgyAccounts(refresh: boolean = false): Promise<AgyAccountsPayload | null> {
+    if (this.connState.status !== 'connected') {
+      return this.getCachedAgyAccounts();
+    }
+    try {
+      const inputObj: Record<string, Object> = refresh ? { 'refresh': true } : {};
+      const outRec = await this.invokePluginRpcRaw(
+        AGY_ACCOUNTS_PLUGIN_ID,
+        'agy.accounts.list',
+        inputObj,
+        refresh ? 65000 : 18000
+      );
+      const parsed = this.parseAgyAccountsPayload(outRec);
+      this.agyAccountsCache = parsed;
+      this.agyAccountsPluginAvailable = true;
+      this.emitAgyAccountsChanged();
+      return parsed.clone();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      hilog.warn(DOMAIN, TAG, 'fetchAgyAccounts error: %{public}s', msg);
+      if (this.isPluginUnavailableError(msg)) {
+        this.agyAccountsPluginAvailable = false;
+        this.agyAccountsCache = null;
+        this.emitAgyAccountsChanged();
+        return null;
+      }
+      if (refresh) {
+        throw new Error(msg);
+      }
+      return this.getCachedAgyAccounts();
+    }
+  }
+
+  public async startAgyAccountSwitch(accountNumber: number): Promise<AgySwitchStartResult> {
+    const inputObj: Record<string, Object> = { 'number': accountNumber };
+    const outRec = await this.invokePluginRpcRaw(
+      AGY_ACCOUNTS_PLUGIN_ID,
+      'agy.accounts.switch',
+      inputObj,
+      20000
+    );
+    const res = new AgySwitchStartResult();
+    res.ok = JsonHelper.bool(outRec, 'ok', false);
+    res.started = JsonHelper.bool(outRec, 'started', false);
+    res.message = JsonHelper.str(outRec, 'message');
+    return res;
+  }
+
+  public async getAgySwitchStatus(): Promise<AgySwitchStatus> {
+    const emptyInput: Record<string, Object> = {};
+    const outRec = await this.invokePluginRpcRaw(
+      AGY_ACCOUNTS_PLUGIN_ID,
+      'agy.accounts.switch-status',
+      emptyInput,
+      8000
+    );
+    const st = new AgySwitchStatus();
+    const rawStatus = JsonHelper.str(outRec, 'status', 'idle');
+    if (rawStatus === 'running' || rawStatus === 'success' || rawStatus === 'error') {
+      st.status = rawStatus as AgySwitchJobStatus;
+    } else {
+      st.status = 'idle';
+    }
+    const numRaw = outRec['number'];
+    if (typeof numRaw === 'number' && Number.isFinite(numRaw)) {
+      st.hasNumber = true;
+      st.accountNumber = Math.floor(numRaw);
+    }
+    st.stage = JsonHelper.str(outRec, 'stage');
+    st.message = JsonHelper.str(outRec, 'message');
+    st.updatedAt = JsonHelper.str(outRec, 'updatedAt');
+    return st;
+  }
+
+  public async getAgyLoginCommand(): Promise<AgyLoginCommandResult> {
+    const emptyInput: Record<string, Object> = {};
+    const outRec = await this.invokePluginRpcRaw(
+      AGY_ACCOUNTS_PLUGIN_ID,
+      'agy.accounts.login-command',
+      emptyInput,
+      25000
+    );
+    const res = new AgyLoginCommandResult();
+    res.ok = JsonHelper.bool(outRec, 'ok', false);
+    res.command = JsonHelper.str(outRec, 'command');
+    const rawArgs = JsonHelper.asArray(outRec['args']);
+    for (let i = 0; i < rawArgs.length; i++) {
+      if (typeof rawArgs[i] === 'string') {
+        res.args.push(rawArgs[i] as string);
+      }
+    }
+    res.message = JsonHelper.str(outRec, 'message');
+    res.node = JsonHelper.str(outRec, 'node');
+    return res;
+  }
+
+  public async addAgyAccount(
+    slot: number = 0,
+    expectedEmail: string = '',
+    hasRestoreActive: boolean = false,
+    restoreActive: number = 0
+  ): Promise<AgyAccountMutationResult> {
+    const inputObj: Record<string, Object> = {};
+    if (slot > 0) {
+      inputObj['slot'] = slot;
+    }
+    if (expectedEmail.trim().length > 0) {
+      inputObj['expectedEmail'] = expectedEmail.trim();
+    }
+    if (hasRestoreActive && restoreActive > 0) {
+      inputObj['restoreActive'] = restoreActive;
+    }
+    const outRec = await this.invokePluginRpcRaw(
+      AGY_ACCOUNTS_PLUGIN_ID,
+      'agy.accounts.add',
+      inputObj,
+      130000
+    );
+    const res = new AgyAccountMutationResult();
+    res.ok = JsonHelper.bool(outRec, 'ok', false);
+    res.message = JsonHelper.str(outRec, 'message');
+    const payloadRec = JsonHelper.asRecord(outRec['payload']);
+    if (payloadRec) {
+      const parsed = this.parseAgyAccountsPayload(payloadRec);
+      res.payload = parsed;
+      this.agyAccountsCache = parsed;
+      this.agyAccountsPluginAvailable = true;
+      this.emitAgyAccountsChanged();
+    }
+    return res;
+  }
+
+  public async removeAgyAccount(accountNumber: number): Promise<AgyAccountMutationResult> {
+    const inputObj: Record<string, Object> = { 'number': accountNumber };
+    const outRec = await this.invokePluginRpcRaw(
+      AGY_ACCOUNTS_PLUGIN_ID,
+      'agy.accounts.remove',
+      inputObj,
+      25000
+    );
+    const res = new AgyAccountMutationResult();
+    res.ok = JsonHelper.bool(outRec, 'ok', false);
+    res.message = JsonHelper.str(outRec, 'message');
+    const payloadRec = JsonHelper.asRecord(outRec['payload']);
+    if (payloadRec) {
+      const parsed = this.parseAgyAccountsPayload(payloadRec);
+      res.payload = parsed;
+      this.agyAccountsCache = parsed;
+      this.agyAccountsPluginAvailable = true;
+      this.emitAgyAccountsChanged();
+    }
+    return res;
+  }
+
+  public async readAgyDisplaySettings(): Promise<AgyAccountsDisplaySettings> {
+    const out = new AgyAccountsDisplaySettings();
+    if (this.connState.status !== 'connected') {
+      return out;
+    }
+    try {
+      const emptyInput: Record<string, Object> = {};
+      const outRec = await this.invokePluginRpcRaw(
+        AGY_ACCOUNTS_PLUGIN_ID,
+        'settings.display.read',
+        emptyInput,
+        10000
+      );
+      const status = JsonHelper.str(outRec, 'status');
+      out.revision = JsonHelper.str(outRec, 'revision');
+      if (status === 'ready') {
+        const vals = JsonHelper.asRecord(outRec['values']);
+        const modeRaw = JsonHelper.str(vals, 'displayMode', 'used');
+        out.displayMode = modeRaw === 'remaining' ? 'remaining' : 'used';
+        const intervalRaw = vals ? vals['refreshIntervalMinutes'] : undefined;
+        if (typeof intervalRaw === 'number' && Number.isFinite(intervalRaw)) {
+          out.refreshIntervalMinutes = Math.max(0, Math.floor(intervalRaw));
+        } else {
+          out.refreshIntervalMinutes = AGY_DEFAULT_REFRESH_INTERVAL_MINUTES;
+        }
+        out.ready = true;
+      }
+    } catch (_e) {
+      // 插件未启用或旧版本宿主时保留默认设置
+    }
+    return out;
+  }
+
+  public async writeAgyDisplaySettings(
+    revision: string,
+    displayMode: AgyQuotaDisplayMode,
+    refreshIntervalMinutes: number
+  ): Promise<AgyAccountsDisplaySettings> {
+    let activeRevision = revision;
+    if (activeRevision.length === 0) {
+      const current = await this.readAgyDisplaySettings();
+      activeRevision = current.revision;
+    }
+    const attemptWrite = async (rev: string): Promise<Record<string, Object>> => {
+      const valuesObj: Record<string, Object> = {
+        'displayMode': displayMode,
+        'refreshIntervalMinutes': Math.max(0, Math.floor(refreshIntervalMinutes))
+      };
+      const inputObj: Record<string, Object> = {
+        'revision': rev,
+        'values': valuesObj
+      };
+      return await this.invokePluginRpcRaw(
+        AGY_ACCOUNTS_PLUGIN_ID,
+        'settings.display.write',
+        inputObj,
+        10000
+      );
+    };
+
+    let outRec = await attemptWrite(activeRevision);
+    if (JsonHelper.str(outRec, 'status') === 'conflict') {
+      const fresh = await this.readAgyDisplaySettings();
+      if (fresh.revision.length > 0) {
+        outRec = await attemptWrite(fresh.revision);
+      }
+    }
+
+    const res = new AgyAccountsDisplaySettings();
+    res.displayMode = displayMode;
+    res.refreshIntervalMinutes = Math.max(0, Math.floor(refreshIntervalMinutes));
+    const status = JsonHelper.str(outRec, 'status');
+    if (status === 'saved') {
+      res.revision = JsonHelper.str(outRec, 'revision');
+      const vals = JsonHelper.asRecord(outRec['values']);
+      if (vals) {
+        const modeRaw = JsonHelper.str(vals, 'displayMode', displayMode);
+        res.displayMode = modeRaw === 'remaining' ? 'remaining' : 'used';
+        const intervalRaw = vals['refreshIntervalMinutes'];
+        if (typeof intervalRaw === 'number' && Number.isFinite(intervalRaw)) {
+          res.refreshIntervalMinutes = Math.max(0, Math.floor(intervalRaw));
+        }
+      }
+      res.ready = true;
+      return res;
+    }
+    throw new Error(JsonHelper.str(outRec, 'error', '保存插件设置失败'));
+  }
+
+  /**
+   * 在电脑主机创建终端（用于 agy login 经主机 Clash 节点完成 OAuth 授权）
+   */
+  public async createHostTerminal(
+    cwd: string,
+    name: string,
+    command: string,
+    args: Array<string>,
+    workspaceId: string = ''
+  ): Promise<string> {
+    const reqId = this.nextRequestId('term');
+    const reqObj: Record<string, Object> = {
+      'type': 'create_terminal_request',
+      'requestId': reqId,
+      'cwd': cwd,
+      'name': name,
+      'command': command,
+      'args': args
+    };
+    if (workspaceId.trim().length > 0) {
+      reqObj['workspaceId'] = workspaceId.trim();
+    }
+    const payload = await this.sendRpc(reqId, 'create_terminal_response', reqObj, 20000);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const termRec = JsonHelper.asRecord(payload['terminal']);
+    const termId = JsonHelper.str(termRec, 'id');
+    if (termId.length === 0) {
+      throw new Error('主机未能创建登录终端');
+    }
+    return termId;
+  }
+
+  /**
+   * 抓取电脑主机终端输出行（用于轮询 agy login 授权状态）
+   */
+  public async captureHostTerminal(terminalId: string, stripAnsi: boolean = true): Promise<Array<string>> {
+    const reqId = this.nextRequestId('tcap');
+    const reqObj: Record<string, Object> = {
+      'type': 'capture_terminal_request',
+      'requestId': reqId,
+      'terminalId': terminalId,
+      'stripAnsi': stripAnsi
+    };
+    const payload = await this.sendRpc(reqId, 'capture_terminal_response', reqObj, 10000);
+    const rawLines = JsonHelper.asArray(payload['lines']);
+    const lines: Array<string> = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      if (typeof rawLines[i] === 'string') {
+        lines.push(rawLines[i] as string);
+      }
+    }
+    return lines;
   }
 
   private async invokePluginRpc(
@@ -6088,6 +6543,16 @@ export class PaseoNativeClient {
     this.listeners.forEach((l: PaseoClientListener) => {
       if (l.onBotsChanged) {
         l.onBotsChanged(data, available);
+      }
+    });
+  }
+
+  private emitAgyAccountsChanged(): void {
+    const data = this.getCachedAgyAccounts();
+    const available = this.agyAccountsPluginAvailable;
+    this.listeners.forEach((l: PaseoClientListener) => {
+      if (l.onAgyAccountsChanged) {
+        l.onAgyAccountsChanged(data, available);
       }
     });
   }

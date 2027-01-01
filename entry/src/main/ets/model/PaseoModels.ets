@@ -31,6 +31,8 @@ export const APP_STORAGE_OPEN_ISLAND_SEQ = 'paseo_open_island_seq';
 export const APP_STORAGE_CURRENT_VIEWING_AGENT_ID = 'paseo_current_viewing_agent_id';
 
 export const PERSONAL_ASSISTANTS_PLUGIN_ID = 'personal-assistants';
+export const AGY_ACCOUNTS_PLUGIN_ID = 'agy-accounts';
+export const AGY_DEFAULT_REFRESH_INTERVAL_MINUTES = 30;
 export const BOT_METADATA_KEY = 'personal-assistants.bot-id';
 export const DELEGATION_BOT_KEY = 'personal-assistants.delegated-bot-id';
 export const DELEGATION_SELECTION_KEY = 'personal-assistants.delegation-selection';
@@ -2329,4 +2331,357 @@ export function guessMimeType(fileName: string, isImageHint: boolean): string {
     return 'application/zip';
   }
   return isImageHint ? 'image/jpeg' : 'application/octet-stream';
+}
+
+export type AgyQuotaDisplayMode = 'used' | 'remaining';
+export type AgySwitchJobStatus = 'idle' | 'running' | 'success' | 'error';
+
+export class AgyQuotaWindowItem {
+  id: string = '';
+  label: string = '';
+  hasUsedPct: boolean = false;
+  usedPct: number = 0;
+  hasRemainingPct: boolean = false;
+  remainingPct: number = 0;
+  resetsAt: string = '';
+  disabled: boolean = false;
+
+  public clone(): AgyQuotaWindowItem {
+    const c = new AgyQuotaWindowItem();
+    c.id = this.id;
+    c.label = this.label;
+    c.hasUsedPct = this.hasUsedPct;
+    c.usedPct = this.usedPct;
+    c.hasRemainingPct = this.hasRemainingPct;
+    c.remainingPct = this.remainingPct;
+    c.resetsAt = this.resetsAt;
+    c.disabled = this.disabled;
+    return c;
+  }
+
+  public getDisplayPct(mode: AgyQuotaDisplayMode): number | null {
+    if (mode === 'used') {
+      return this.hasUsedPct ? this.usedPct : null;
+    }
+    return this.hasRemainingPct ? this.remainingPct : null;
+  }
+}
+
+export class AgyQuotaPoolItem {
+  id: string = '';
+  label: string = '';
+  windows: Array<AgyQuotaWindowItem> = [];
+
+  public clone(): AgyQuotaPoolItem {
+    const c = new AgyQuotaPoolItem();
+    c.id = this.id;
+    c.label = this.label;
+    for (let i = 0; i < this.windows.length; i++) {
+      c.windows.push(this.windows[i].clone());
+    }
+    return c;
+  }
+}
+
+export class AgyQuotaBarRow {
+  poolId: string = '';
+  poolLabel: string = '';
+  window: AgyQuotaWindowItem = new AgyQuotaWindowItem();
+
+  constructor(poolId: string, poolLabel: string, window: AgyQuotaWindowItem) {
+    this.poolId = poolId;
+    this.poolLabel = poolLabel;
+    this.window = window;
+  }
+
+  public getKey(): string {
+    return `${this.poolId}_${this.window.id}`;
+  }
+}
+
+export class AgyAccountItem {
+  accountNumber: number = 0;
+  email: string = '';
+  alias: string = '';
+  active: boolean = false;
+  disabled: boolean = false;
+  quarantined: boolean = false;
+  quarantineReason: string = '';
+  usageStatus: string = 'unknown'; // 'ok' | 'expired' | 'no-token' | 'error' | 'unknown'
+  usageError: string = '';
+  planLabel: string = '';
+  pools: Array<AgyQuotaPoolItem> = [];
+  checkedAt: string = '';
+
+  public getDisplayName(): string {
+    return this.alias.trim().length > 0 ? this.alias.trim() : this.email;
+  }
+
+  public getFooterLabel(): string {
+    return this.alias.trim().length > 0 ? this.email : `账号 #${this.accountNumber}`;
+  }
+
+  public getVisibleQuotaRows(): Array<AgyQuotaBarRow> {
+    const rows: Array<AgyQuotaBarRow> = [];
+    for (let i = 0; i < this.pools.length; i++) {
+      const pool = this.pools[i];
+      for (let j = 0; j < pool.windows.length; j++) {
+        const win = pool.windows[j];
+        if (win.disabled) {
+          continue;
+        }
+        if (!win.hasUsedPct && !win.hasRemainingPct) {
+          continue;
+        }
+        rows.push(new AgyQuotaBarRow(pool.id, pool.label, win));
+      }
+    }
+    return rows;
+  }
+
+  public getUsageErrorMessage(): string {
+    if (this.usageStatus === 'ok') {
+      return '';
+    }
+    if (this.usageError.trim().length > 0) {
+      return this.usageError.trim();
+    }
+    return this.usageStatus === 'expired' ? '登录已过期' : '额度不可用';
+  }
+
+  public getRenderKey(
+    mode: AgyQuotaDisplayMode,
+    switching: boolean,
+    deleting: boolean,
+    confirmDelete: boolean,
+    reloginPhase: string,
+    reloginMessage: string,
+    tickBucket: number
+  ): string {
+    let pctSig = '';
+    for (let i = 0; i < this.pools.length; i++) {
+      const p = this.pools[i];
+      for (let j = 0; j < p.windows.length; j++) {
+        const w = p.windows[j];
+        pctSig += `${p.id}:${w.id}:${w.hasUsedPct ? Math.round(w.usedPct) : -1}:${w.hasRemainingPct ? Math.round(w.remainingPct) : -1}:${w.resetsAt}|`;
+      }
+    }
+    return `agy_${this.accountNumber}_${this.active}_${this.disabled}_${this.quarantined}_${this.usageStatus}_${this.usageError}_${this.checkedAt}_${this.planLabel}_${mode}_${switching}_${deleting}_${confirmDelete}_${reloginPhase}_${reloginMessage}_${tickBucket}_${pctSig}`;
+  }
+
+  public clone(): AgyAccountItem {
+    const c = new AgyAccountItem();
+    c.accountNumber = this.accountNumber;
+    c.email = this.email;
+    c.alias = this.alias;
+    c.active = this.active;
+    c.disabled = this.disabled;
+    c.quarantined = this.quarantined;
+    c.quarantineReason = this.quarantineReason;
+    c.usageStatus = this.usageStatus;
+    c.usageError = this.usageError;
+    c.planLabel = this.planLabel;
+    c.checkedAt = this.checkedAt;
+    for (let i = 0; i < this.pools.length; i++) {
+      c.pools.push(this.pools[i].clone());
+    }
+    return c;
+  }
+}
+
+export class AgyRunningInstanceItem {
+  pid: number = 0;
+  mode: string = '';
+  cwd: string = '';
+  hasAccountNumber: boolean = false;
+  accountNumber: number = 0;
+
+  public clone(): AgyRunningInstanceItem {
+    const c = new AgyRunningInstanceItem();
+    c.pid = this.pid;
+    c.mode = this.mode;
+    c.cwd = this.cwd;
+    c.hasAccountNumber = this.hasAccountNumber;
+    c.accountNumber = this.accountNumber;
+    return c;
+  }
+}
+
+export class AgyAccountsPayload {
+  available: boolean = true;
+  installHint: string = '';
+  error: string = '';
+  backend: string = '';
+  hasActiveNumber: boolean = false;
+  activeNumber: number = 0;
+  accounts: Array<AgyAccountItem> = [];
+  runningInstances: Array<AgyRunningInstanceItem> = [];
+  fetchedAt: string = '';
+  refreshedAt: string = '';
+
+  public getActiveAccount(): AgyAccountItem | null {
+    for (let i = 0; i < this.accounts.length; i++) {
+      if (this.accounts[i].active) {
+        return this.accounts[i];
+      }
+    }
+    return null;
+  }
+
+  public clone(): AgyAccountsPayload {
+    const c = new AgyAccountsPayload();
+    c.available = this.available;
+    c.installHint = this.installHint;
+    c.error = this.error;
+    c.backend = this.backend;
+    c.hasActiveNumber = this.hasActiveNumber;
+    c.activeNumber = this.activeNumber;
+    c.fetchedAt = this.fetchedAt;
+    c.refreshedAt = this.refreshedAt;
+    for (let i = 0; i < this.accounts.length; i++) {
+      c.accounts.push(this.accounts[i].clone());
+    }
+    for (let i = 0; i < this.runningInstances.length; i++) {
+      c.runningInstances.push(this.runningInstances[i].clone());
+    }
+    return c;
+  }
+}
+
+export class AgySwitchStatus {
+  status: AgySwitchJobStatus = 'idle';
+  hasNumber: boolean = false;
+  accountNumber: number = 0;
+  stage: string = '';
+  message: string = '';
+  updatedAt: string = '';
+}
+
+export class AgySwitchStartResult {
+  ok: boolean = false;
+  started: boolean = false;
+  message: string = '';
+}
+
+export class AgyLoginCommandResult {
+  ok: boolean = false;
+  command: string = '';
+  args: Array<string> = [];
+  message: string = '';
+  node: string = '';
+}
+
+export class AgyAccountMutationResult {
+  ok: boolean = false;
+  message: string = '';
+  payload: AgyAccountsPayload | null = null;
+}
+
+export class AgyAccountsDisplaySettings {
+  displayMode: AgyQuotaDisplayMode = 'used';
+  refreshIntervalMinutes: number = AGY_DEFAULT_REFRESH_INTERVAL_MINUTES;
+  revision: string = '';
+  ready: boolean = false;
+}
+
+export function formatAgyRefreshInterval(minutes: number): string {
+  if (minutes <= 0) {
+    return '已关闭';
+  }
+  if (minutes < 60) {
+    return `每 ${minutes} 分钟`;
+  }
+  if (minutes % 60 === 0) {
+    const hours = Math.floor(minutes / 60);
+    return `每 ${hours} 小时`;
+  }
+  return `每 ${minutes} 分钟`;
+}
+
+export function formatAgyPctLabel(pct: number, mode: AgyQuotaDisplayMode): string {
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  return mode === 'used' ? `已使用 ${clamped}%` : `剩余 ${clamped}%`;
+}
+
+export function formatAgyResetLabel(iso: string, nowMs: number): string {
+  if (iso.trim().length === 0) {
+    return '';
+  }
+  const targetMs = Date.parse(iso);
+  if (Number.isNaN(targetMs)) {
+    return '';
+  }
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) {
+    return '正在重置';
+  }
+  const minuteMs = 60000;
+  const hourMs = 60 * minuteMs;
+  const dayMs = 24 * hourMs;
+  const days = Math.floor(diffMs / dayMs);
+  const hours = Math.floor((diffMs % dayMs) / hourMs);
+  const minutes = Math.floor((diffMs % hourMs) / minuteMs);
+  if (days === 1 && hours === 0) {
+    return '将在 24小时后重置';
+  }
+  if (days > 0) {
+    return hours > 0 ? `将在 ${days}天${hours}小时后重置` : `将在 ${days}天后重置`;
+  }
+  if (hours > 0) {
+    return minutes > 0 ? `将在 ${hours}小时${minutes}分钟后重置` : `将在 ${hours}小时后重置`;
+  }
+  return `将在 ${minutes}分钟后重置`;
+}
+
+export function formatAgyResetTime(iso: string, nowMs: number): string {
+  if (iso.trim().length === 0) {
+    return '';
+  }
+  const targetMs = Date.parse(iso);
+  if (Number.isNaN(targetMs)) {
+    return '';
+  }
+  if (targetMs - nowMs <= 0) {
+    return '';
+  }
+  const at = new Date(targetMs);
+  const nowDate = new Date(nowMs);
+  const pad2 = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+  const timeText = `${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
+  const atDayStart = new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
+  const nowDayStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const dayDiff = Math.round((atDayStart - nowDayStart) / 86400000);
+  if (dayDiff === 0) {
+    return timeText;
+  }
+  const weekdays: Array<string> = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const wd = weekdays[at.getDay()];
+  if (dayDiff <= 6) {
+    return `${wd} ${timeText}`;
+  }
+  return `${at.getMonth() + 1}月${at.getDate()}日 ${wd} ${timeText}`;
+}
+
+export function formatAgyFreshness(iso: string, nowMs: number): string {
+  if (iso.trim().length === 0) {
+    return '';
+  }
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) {
+    return '';
+  }
+  const diffMs = nowMs - ts;
+  if (diffMs < 60000) {
+    return '更新于 刚刚';
+  }
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 60) {
+    return `更新于 ${diffMin}分钟前`;
+  }
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) {
+    return `更新于 ${diffHours}小时前`;
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  return `更新于 ${diffDays}天前`;
 }

@@ -16,6 +16,7 @@ import {
   APP_STORAGE_ISLAND_INSET_TOP,
   APP_STORAGE_OPEN_ISLAND_SEQ,
   APP_STORAGE_QUICK_BOOKMARKS_JSON,
+  AgyAccountsPayload,
   ArchivedWorkspaceSummary,
   BotSummary,
   DefaultAgentPrefs,
@@ -36,6 +37,7 @@ import {
   TransportChannel,
   WorkspaceSummary
 } from '../model/PaseoModels';
+import { AgyAccountsTabPanel } from '../components/AgyAccountsTabPanel';
 import { DynamicIslandOverlay } from '../components/DynamicIslandOverlay';
 import { SessionStatusIndicator } from '../components/SessionStatusIndicator';
 import { WorkspaceSwipeArchiveRow } from '../components/WorkspaceSwipeArchiveRow';
@@ -62,7 +64,7 @@ const DOMAIN = 0x0000;
 const TAG = 'PaseoNativeHome';
 const CHANNEL_LATENCY_REFRESH_MS = 10000;
 
-type HomeTab = 'workspaces' | 'pinned' | 'attention' | 'running' | 'recent' | 'bots' | 'archived';
+type HomeTab = 'workspaces' | 'pinned' | 'attention' | 'running' | 'recent' | 'bots' | 'archived' | 'agy_accounts';
 
 @Entry
 @Component
@@ -126,6 +128,14 @@ struct Index {
   @State selectedArchivedIds: Array<string> = [];
   @State restoringArchivedIds: Array<string> = [];
   @State isBatchRestoringArchived: boolean = false;
+
+  // Antigravity 账号插件（agy-accounts，经电脑主机 Clash 代理执行）
+  @State agyAccountsPayloadVersion: number = 0;
+  @State agyAccountsCount: number = 0;
+  @State agyActiveAccountNumber: number = 0;
+  @State agyAccountsPluginAvailable: boolean = true;
+  @State isLoadingAgyAccounts: boolean = false;
+  @State agyExternalRefreshSeq: number = 0;
 
   @State activeTab: HomeTab = 'workspaces';
   @State searchQuery: string = '';
@@ -208,6 +218,10 @@ struct Index {
     this.archivedWorkspaces = this.client.getCachedArchivedWorkspaces();
     this.archivedWorkspacesHasMore = this.client.hasMoreArchivedWorkspaces();
     this.archivedWorkspacesSupported = this.client.isArchivedWorkspacesSupported();
+    this.applyAgyAccountsSnapshot(
+      this.client.getCachedAgyAccounts(),
+      this.client.isAgyAccountsPluginAvailable()
+    );
     NativeProfileStore.loadAlwaysExpandReasoning(ctx);
     NativeProfileStore.loadDynamicIslandEnabled(ctx);
     this.quickBookmarks = NativeProfileStore.loadQuickBookmarks(ctx);
@@ -270,6 +284,10 @@ struct Index {
         this.bots = list;
         this.botsPluginAvailable = pluginAvailable;
         this.isLoadingBots = false;
+      },
+      onAgyAccountsChanged: (payload: AgyAccountsPayload | null, pluginAvailable: boolean) => {
+        this.applyAgyAccountsSnapshot(payload, pluginAvailable);
+        this.isLoadingAgyAccounts = false;
       },
       onArchivedWorkspacesChanged: (
         list: Array<ArchivedWorkspaceSummary>,
@@ -1178,6 +1196,10 @@ struct Index {
       } else {
         this.isRefreshing = false;
       }
+      return;
+    }
+    if (this.activeTab === 'agy_accounts') {
+      this.agyExternalRefreshSeq += 1;
       return;
     }
     this.client.refreshWorkspacesAndAgents(true)
@@ -2267,6 +2289,52 @@ struct Index {
       .catch(() => {
         this.isLoadingBots = false;
       });
+  }
+
+  private applyAgyAccountsSnapshot(payload: AgyAccountsPayload | null, pluginAvailable: boolean): void {
+    this.agyAccountsPluginAvailable = pluginAvailable;
+    this.agyAccountsCount = payload ? payload.accounts.length : 0;
+    this.agyActiveAccountNumber = payload && payload.hasActiveNumber ? payload.activeNumber : 0;
+    this.agyAccountsPayloadVersion += 1;
+  }
+
+  private refreshAgyAccountsNow(liveRefresh: boolean = false): void {
+    if (this.connStatus !== 'connected') {
+      return;
+    }
+    this.isLoadingAgyAccounts = true;
+    this.client.fetchAgyAccounts(liveRefresh)
+      .then(() => {
+        this.isLoadingAgyAccounts = false;
+      })
+      .catch(() => {
+        this.isLoadingAgyAccounts = false;
+      });
+  }
+
+  private getDefaultWorkspaceCwdForHostTerminal(): string {
+    for (let i = 0; i < this.workspaces.length; i++) {
+      const ws = this.workspaces[i];
+      if (ws.workspaceDirectory.trim().length > 0) {
+        return ws.workspaceDirectory.trim();
+      }
+      if (ws.projectRootPath.trim().length > 0) {
+        return ws.projectRootPath.trim();
+      }
+    }
+    for (let i = 0; i < this.projectGroups.length; i++) {
+      if (this.projectGroups[i].rootPath.trim().length > 0) {
+        return this.projectGroups[i].rootPath.trim();
+      }
+    }
+    return '';
+  }
+
+  private getDefaultWorkspaceIdForHostTerminal(): string {
+    if (this.workspaces.length > 0) {
+      return this.workspaces[0].id;
+    }
+    return '';
   }
 
   private openBotItem(bot: BotSummary): void {
@@ -6237,6 +6305,33 @@ struct Index {
                 this.refreshArchivedWorkspaces(false);
               }
             })
+
+            Row({ space: 5 }) {
+              Text('AGY账号')
+                .fontSize(13)
+                .fontWeight(this.activeTab === 'agy_accounts' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeTab === 'agy_accounts' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              if (this.agyActiveAccountNumber > 0 || this.agyAccountsCount > 0) {
+                Text(this.agyActiveAccountNumber > 0 ? `#${this.agyActiveAccountNumber}` : `${this.agyAccountsCount}`)
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.activeTab === 'agy_accounts' ? '#FFFFFF' : PaseoColors.TEAL_TEXT)
+                  .backgroundColor(this.activeTab === 'agy_accounts' ? '#1D4ED8' : PaseoColors.TEAL_BG)
+                  .borderRadius(8)
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              }
+            }
+            .height(36)
+            .padding({ left: 13, right: 13 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(this.activeTab === 'agy_accounts' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+            .border({ width: 1, color: this.activeTab === 'agy_accounts' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .onClick(() => {
+              this.activeTab = 'agy_accounts';
+              if (this.connStatus === 'connected' && this.agyAccountsPluginAvailable && this.agyAccountsCount === 0) {
+                this.refreshAgyAccountsNow(false);
+              }
+            })
           }
           .padding({ left: this.getHorizontalPadding(), right: this.getHorizontalPadding() })
         }
@@ -6612,6 +6707,27 @@ struct Index {
               .contentEndOffset(this.safeBottom + (this.isArchivedMultiSelect ? 88 : 20))
               .edgeEffect(EdgeEffect.Spring)
             }
+          } else if (this.activeTab === 'agy_accounts') {
+            AgyAccountsTabPanel({
+              payloadVersion: this.agyAccountsPayloadVersion,
+              pluginAvailable: this.agyAccountsPluginAvailable,
+              isInitialLoading: this.isLoadingAgyAccounts,
+              connStatus: this.connStatus,
+              connStatusText: this.getConnectionStatusText(),
+              searchQuery: this.searchQuery,
+              horizontalPadding: this.getHorizontalPadding(),
+              safeBottom: this.safeBottom,
+              gridColumns: this.getGridColumns(),
+              defaultWorkspaceCwd: this.getDefaultWorkspaceCwdForHostTerminal(),
+              defaultWorkspaceId: this.getDefaultWorkspaceIdForHostTerminal(),
+              externalRefreshSeq: this.agyExternalRefreshSeq,
+              onToast: (msg: string) => {
+                this.showToast(msg);
+              },
+              onRefreshFinished: () => {
+                this.isRefreshing = false;
+              }
+            })
           } else {
             if ((this.activeTab === 'attention'
               ? this.getAttentionAgents()
