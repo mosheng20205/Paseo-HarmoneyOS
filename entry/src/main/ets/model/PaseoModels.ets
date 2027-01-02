@@ -1521,7 +1521,7 @@ export class ProjectWorkspaceGroup {
   rootPath: string = '';
   projectKind: string = '';
   badgeLetter: string = 'P';
-  badgeColor: string = '#3B82F6';
+  badgeColor: string = '#0A84FF';
   workspaces: Array<WorkspaceSummary> = [];
   runningCount: number = 0;
   pendingPermissionCount: number = 0;
@@ -1574,14 +1574,15 @@ export class ProjectWorkspaceGroup {
 
   private static computeBadgeColor(name: string): string {
     const palette: Array<string> = [
-      '#9E4747',
-      '#9A5B30',
-      '#84762F',
-      '#3F7A52',
-      '#2E6F8E',
-      '#4E5FA6',
-      '#7B4E9A',
-      '#8E4A6D'
+      '#0A84FF',
+      '#30D158',
+      '#FF9F0A',
+      '#FF453A',
+      '#BF5AF2',
+      '#5E5CE6',
+      '#32ADE6',
+      '#FF375F',
+      '#64D2FF'
     ];
     let hash = 0;
     for (let i = 0; i < name.length; i++) {

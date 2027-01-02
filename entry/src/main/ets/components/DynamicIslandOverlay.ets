@@ -363,7 +363,7 @@ export struct DynamicIslandOverlay {
         Column()
           .width('100%')
           .height('100%')
-          .backgroundColor('rgba(3, 6, 12, 0.72)')
+          .backgroundColor('rgba(0, 0, 0, 0.68)')
           .onClick(() => {
             this.toggleExpanded(false);
           })
@@ -445,15 +445,14 @@ export struct DynamicIslandOverlay {
                 .fontSize(10)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.filterTab === 'all' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
-                .backgroundColor(this.filterTab === 'all' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
-                .borderRadius(8)
+                .backgroundColor(this.filterTab === 'all' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.BG_CARD_ELEVATED)
+                .borderRadius(PaseoRadius.PILL)
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
             }
             .height(30)
             .padding({ left: 11, right: 11 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.filterTab === 'all' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.filterTab === 'all' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
             .onClick(() => {
               this.filterTab = 'all';
             })
@@ -467,15 +466,14 @@ export struct DynamicIslandOverlay {
                 .fontSize(10)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.filterTab === 'active' ? '#FFFFFF' : PaseoColors.ACCENT_TEXT)
-                .backgroundColor(this.filterTab === 'active' ? '#1D4ED8' : PaseoColors.ACCENT_SOFT)
-                .borderRadius(8)
+                .backgroundColor(this.filterTab === 'active' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.ACCENT_SOFT)
+                .borderRadius(PaseoRadius.PILL)
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
             }
             .height(30)
             .padding({ left: 11, right: 11 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.filterTab === 'active' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.filterTab === 'active' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
             .onClick(() => {
               this.filterTab = 'active';
             })
@@ -489,15 +487,14 @@ export struct DynamicIslandOverlay {
                 .fontSize(10)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.filterTab === 'completed' ? '#FFFFFF' : PaseoColors.SUCCESS_TEXT)
-                .backgroundColor(this.filterTab === 'completed' ? '#1D4ED8' : PaseoColors.SUCCESS_BG)
-                .borderRadius(8)
+                .backgroundColor(this.filterTab === 'completed' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.SUCCESS_BG)
+                .borderRadius(PaseoRadius.PILL)
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
             }
             .height(30)
             .padding({ left: 11, right: 11 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.filterTab === 'completed' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.filterTab === 'completed' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
             .onClick(() => {
               this.filterTab = 'completed';
             })
@@ -608,9 +605,10 @@ export struct DynamicIslandOverlay {
           maxHeight: Math.max(240, Math.floor((this.windowHeight > 0 ? this.windowHeight : 780) - this.safeTop - this.safeBottom - 24))
         })
         .margin({ top: this.safeTop + 6 })
-        .borderRadius(24)
-        .backgroundColor('#0A101D')
-        .border({ width: 1, color: '#2B3E5E' })
+        .borderRadius(28)
+        .backgroundColor('#E6141416')
+        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+        .border({ width: 0.5, color: PaseoColors.BORDER_DEFAULT })
         .shadow({ radius: 28, color: 'rgba(0, 0, 0, 0.72)', offsetY: 10 })
         .clip(true)
         .transition(
@@ -635,7 +633,7 @@ export struct DynamicIslandOverlay {
           Text(this.getCapsulePrimaryLabel(this.getActiveAgents()))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#F8FAFC')
+            .fontColor('#FFFFFF')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .constraintSize({ maxWidth: this.breakpoint === 'sm' ? 190 : 280 })
@@ -668,14 +666,14 @@ export struct DynamicIslandOverlay {
         .height(34)
         .padding({ left: 12, right: 11 })
         .borderRadius(PaseoRadius.PILL)
-        .backgroundColor('#04070E')
+        .backgroundColor('#000000')
         .border({
-          width: 1,
+          width: 0.6,
           color: this.countNeedsInput(this.getActiveAgents()) > 0
             ? PaseoColors.WARNING_BORDER
-            : '#2A3B58'
+            : PaseoColors.BORDER_DEFAULT
         })
-        .shadow({ radius: 16, color: 'rgba(0, 0, 0, 0.55)', offsetY: 4 })
+        .shadow({ radius: 18, color: 'rgba(0, 0, 0, 0.62)', offsetY: 4 })
         .onClick(() => {
           this.toggleExpanded(true);
         })

@@ -13,6 +13,7 @@ import {
   BackgroundKeepAliveService
 } from '../service/BackgroundKeepAliveService';
 import { SystemBarService } from '../service/SystemBarService';
+import { PaseoColors, PaseoRadius } from '../theme/DesignTokens';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoWebPage';
@@ -257,7 +258,8 @@ struct DraggableQuickTools {
           .width(QUICK_MENU_BUTTON_WIDTH)
           .fontSize(13)
           .height(34)
-          .backgroundColor('#2563EB')
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.ACCENT_BG)
           .onClick(() => {
             if (this.shouldIgnoreClick()) {
               return;
@@ -269,7 +271,9 @@ struct DraggableQuickTools {
           .width(QUICK_MENU_BUTTON_WIDTH)
           .fontSize(13)
           .height(34)
-          .backgroundColor('#1D4ED8')
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.ACCENT_SOFT)
+          .fontColor(PaseoColors.ACCENT_TEXT)
           .onClick(() => {
             if (this.shouldIgnoreClick()) {
               return;
@@ -281,7 +285,8 @@ struct DraggableQuickTools {
           .width(QUICK_MENU_BUTTON_WIDTH)
           .fontSize(12)
           .height(32)
-          .backgroundColor(this.transportMode === 'direct' ? '#0F766E' : '#1E293B')
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(this.transportMode === 'direct' ? PaseoColors.TEAL_BORDER : PaseoColors.BG_CARD_ELEVATED)
           .onClick(() => {
             if (this.shouldIgnoreClick()) {
               return;
@@ -293,7 +298,8 @@ struct DraggableQuickTools {
           .width(QUICK_MENU_BUTTON_WIDTH)
           .fontSize(12)
           .height(32)
-          .backgroundColor(this.transportMode === 'relay' ? '#0F766E' : '#1E293B')
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(this.transportMode === 'relay' ? PaseoColors.TEAL_BORDER : PaseoColors.BG_CARD_ELEVATED)
           .onClick(() => {
             if (this.shouldIgnoreClick()) {
               return;
@@ -305,7 +311,8 @@ struct DraggableQuickTools {
           .width(QUICK_MENU_BUTTON_WIDTH)
           .fontSize(12)
           .height(32)
-          .backgroundColor(this.keepAliveEnabled ? '#059669' : '#475569')
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(this.keepAliveEnabled ? PaseoColors.SUCCESS_BORDER : PaseoColors.BG_CARD_ELEVATED)
           .onClick(() => {
             if (this.shouldIgnoreClick()) {
               return;
@@ -317,7 +324,8 @@ struct DraggableQuickTools {
           .width(QUICK_MENU_BUTTON_WIDTH)
           .fontSize(13)
           .height(34)
-          .backgroundColor('#334155')
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
           .onClick(() => {
             if (this.shouldIgnoreClick()) {
               return;
@@ -329,7 +337,8 @@ struct DraggableQuickTools {
           .width(QUICK_MENU_BUTTON_WIDTH)
           .fontSize(13)
           .height(34)
-          .backgroundColor('#334155')
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
           .onClick(() => {
             if (this.shouldIgnoreClick()) {
               return;
@@ -344,27 +353,33 @@ struct DraggableQuickTools {
     .scrollBar(BarState.Off)
     .align(Alignment.Top)
     .constraintSize({ maxHeight: '55%' })
-    .borderRadius(14)
-    .backgroundColor('#CC1E293B')
-    .border({ width: 1, color: '#475569' })
+    .borderRadius(PaseoRadius.LG)
+    .backgroundColor(PaseoColors.BG_GLASS)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+    .border({ width: 0.5, color: PaseoColors.BORDER_STRONG })
   }
 
   @Builder
   private fabButton() {
-    Button(this.showQuickTools ? '×' : '⚡')
-      .width(this.getFabSize())
-      .height(this.getFabSize())
-      .fontSize(18)
-      .fontColor('#FFFFFF')
-      .backgroundColor(this.isDragging ? '#E61E293B' : '#B31E293B')
-      .borderRadius(this.getFabSize() / 2)
-      .border({ width: 1, color: this.isDragging ? '#60A5FA' : '#475569' })
-      .onClick(() => {
-        if (this.shouldIgnoreClick()) {
-          return;
-        }
-        this.showQuickTools = !this.showQuickTools;
-      })
+    Row() {
+      SymbolGlyph(this.showQuickTools ? $r('sys.symbol.xmark') : $r('sys.symbol.bolt_fill'))
+        .fontSize(17)
+        .fontColor(['#FFFFFF'])
+    }
+    .width(this.getFabSize())
+    .height(this.getFabSize())
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(this.isDragging ? '#E62C2C2E' : '#CC1C1C1E')
+    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+    .borderRadius(this.getFabSize() / 2)
+    .border({ width: 0.6, color: this.isDragging ? PaseoColors.ACCENT : 'rgba(255, 255, 255, 0.18)' })
+    .shadow({ radius: 14, color: 'rgba(0, 0, 0, 0.55)', offsetY: 4 })
+    .onClick(() => {
+      if (this.shouldIgnoreClick()) {
+        return;
+      }
+      this.showQuickTools = !this.showQuickTools;
+    })
   }
 
   build() {
@@ -633,24 +648,25 @@ export struct PaseoWebPage {
   private pairSheetBuilder() {
     Column() {
       Text('粘贴配对链接')
-        .fontSize(18)
+        .fontSize(20)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#F8FAFC')
+        .fontColor(PaseoColors.TEXT_PRIMARY)
         .width('100%')
         .padding({ left: 20, right: 20, top: 20, bottom: 12 })
 
       Scroll() {
         Column({ space: 14 }) {
           Text('支持自建中继配对链接（#offer=...）或 relay://relay.lingbuilder.com:443/... 连接串，导入后将自动合并到同一主机。')
-            .fontSize(12)
-            .fontColor('#94A3B8')
+            .fontSize(13)
+            .fontColor(PaseoColors.TEXT_MUTED)
             .width('100%')
 
           TextArea({ placeholder: '长按此处粘贴配对链接或 relay:// URI', text: this.pairInputText })
-            .placeholderColor('#64748B')
-            .fontColor('#F8FAFC')
-            .backgroundColor('#1E293B')
-            .borderRadius(10)
+            .placeholderColor(PaseoColors.TEXT_SUBTLE)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+            .caretColor(PaseoColors.ACCENT)
+            .backgroundColor(PaseoColors.BG_INPUT)
+            .borderRadius(PaseoRadius.MD)
             .height(108)
             .width('100%')
             .onChange((val: string) => {
@@ -660,20 +676,22 @@ export struct PaseoWebPage {
           Row({ space: 10 }) {
             Button('取消')
               .layoutWeight(1)
-              .height(42)
+              .height(44)
               .fontSize(15)
-              .backgroundColor('#334155')
-              .fontColor('#E2E8F0')
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+              .fontColor(PaseoColors.TEXT_SECONDARY)
               .onClick(() => {
                 this.showPairSheet = false;
               })
 
             Button('立即配对')
               .layoutWeight(1)
-              .height(42)
+              .height(44)
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
-              .backgroundColor('#2563EB')
+              .borderRadius(PaseoRadius.MD)
+              .backgroundColor(PaseoColors.ACCENT_BG)
               .fontColor('#FFFFFF')
               .onClick(() => {
                 if (this.importPairingPayload(this.pairInputText)) {
@@ -696,7 +714,7 @@ export struct PaseoWebPage {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#0F172A')
+    .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
   private showToast(message: string): void {
@@ -726,8 +744,8 @@ export struct PaseoWebPage {
             Progress({ value: this.loadProgress, total: 100, type: ProgressType.Linear })
               .width('100%')
               .height(2)
-              .color('#3B82F6')
-              .backgroundColor('#1E2430')
+              .color(PaseoColors.ACCENT)
+              .backgroundColor(PaseoColors.BG_CARD)
           }
 
           if (this.loadErrorText.length > 0) {
@@ -735,21 +753,23 @@ export struct PaseoWebPage {
               Text('无法连接到 Paseo 服务')
                 .fontSize(18)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
+                .fontColor(PaseoColors.TEXT_PRIMARY)
               Text(this.loadErrorText)
                 .fontSize(13)
-                .fontColor('#94A3B8')
+                .fontColor(PaseoColors.TEXT_MUTED)
                 .textAlign(TextAlign.Center)
                 .padding({ left: 24, right: 24 })
               Row({ space: 12 }) {
                 Button('重试')
-                  .backgroundColor('#3B82F6')
+                  .borderRadius(PaseoRadius.PILL)
+                  .backgroundColor(PaseoColors.ACCENT_BG)
                   .onClick(() => {
                     this.loadErrorText = '';
                     this.webController.refresh();
                   })
                 Button('切换主机')
-                  .backgroundColor('#334155')
+                  .borderRadius(PaseoRadius.PILL)
+                  .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
                   .onClick(() => {
                     this.pathStack.pop();
                   })
@@ -758,7 +778,7 @@ export struct PaseoWebPage {
             .width('100%')
             .layoutWeight(1)
             .justifyContent(FlexAlign.Center)
-            .backgroundColor('#0F1117')
+            .backgroundColor(PaseoColors.BG_CANVAS)
           } else {
             Web({ src: this.getInitialWebUrl(), controller: this.webController })
               .width('100%')
@@ -917,7 +937,7 @@ export struct PaseoWebPage {
         detents: [SheetSize.MEDIUM],
         preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
         scrollSizeMode: ScrollSizeMode.CONTINUOUS,
-        backgroundColor: '#0F172A',
+        backgroundColor: PaseoColors.BG_SURFACE,
         dragBar: true
       })
     }

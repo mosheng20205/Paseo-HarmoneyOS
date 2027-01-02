@@ -2701,8 +2701,8 @@ struct Index {
             .padding({ left: 7, right: 7, top: 2, bottom: 2 })
         } else {
           SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(14)
-            .fontColor([PaseoColors.TEXT_SUBTLE])
+            .fontSize(13)
+            .fontColor([PaseoColors.CHEVRON])
         }
       }
       .width('100%')
@@ -2716,11 +2716,23 @@ struct Index {
         ? PaseoColors.WARNING_BG
         : PaseoColors.BG_CARD
     )
+    .stateStyles({
+      normal: {
+        .backgroundColor(
+          bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'needs_input'
+            ? PaseoColors.WARNING_BG
+            : PaseoColors.BG_CARD
+        )
+      },
+      pressed: {
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+      }
+    })
     .border({
-      width: 1,
+      width: (bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'needs_input' || bot.hasUnread()) ? 0.8 : 0,
       color: bot.deriveStateBucket(this.getLinkedAgentForBot(bot)) === 'needs_input'
         ? PaseoColors.WARNING_BORDER
-        : (bot.hasUnread() ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_SUBTLE)
+        : (bot.hasUnread() ? PaseoColors.SUCCESS_BORDER : Color.Transparent)
     })
     .onClick(() => {
       this.openBotItem(bot);
@@ -3078,14 +3090,13 @@ struct Index {
             .justifyContent(FlexAlign.Center)
           } else {
             Button('恢复')
-              .height(32)
+              .height(30)
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.ACCENT_TEXT)
               .backgroundColor(PaseoColors.ACCENT_SOFT)
-              .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-              .borderRadius(PaseoRadius.SM)
-              .padding({ left: 11, right: 11 })
+              .borderRadius(PaseoRadius.PILL)
+              .padding({ left: 13, right: 13 })
               .onClick(() => {
                 this.restoreSingleArchivedWorkspace(item);
               })
@@ -3102,11 +3113,23 @@ struct Index {
         ? PaseoColors.ACCENT_SOFT
         : PaseoColors.BG_CARD
     )
+    .stateStyles({
+      normal: {
+        .backgroundColor(
+          this.isArchivedMultiSelect && this.isArchivedSelected(item.workspaceId)
+            ? PaseoColors.ACCENT_SOFT
+            : PaseoColors.BG_CARD
+        )
+      },
+      pressed: {
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+      }
+    })
     .border({
-      width: 1,
-      color: this.isArchivedMultiSelect && this.isArchivedSelected(item.workspaceId)
+      width: (this.isArchivedMultiSelect && this.isArchivedSelected(item.workspaceId)) ? 1 : 0,
+      color: (this.isArchivedMultiSelect && this.isArchivedSelected(item.workspaceId))
         ? PaseoColors.ACCENT
-        : PaseoColors.BORDER_SUBTLE
+        : Color.Transparent
     })
     .onClick(() => {
       if (this.isArchivedMultiSelect) {
@@ -3520,14 +3543,15 @@ struct Index {
 
         Row() {
           SymbolGlyph($r('sys.symbol.more'))
-            .fontSize(16)
-            .fontColor([PaseoColors.TEXT_MUTED])
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
-        .borderRadius(PaseoRadius.SM)
+        .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.openAgentActions(item);
         })
@@ -3597,11 +3621,19 @@ struct Index {
     .padding(14)
     .borderRadius(PaseoRadius.LG)
     .backgroundColor(item.pendingPermissions.length > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+    .stateStyles({
+      normal: {
+        .backgroundColor(item.pendingPermissions.length > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+      },
+      pressed: {
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+      }
+    })
     .border({
-      width: 1,
+      width: (item.pendingPermissions.length > 0 || this.isAgentPinned(item.id)) ? 0.8 : 0,
       color: item.pendingPermissions.length > 0
         ? PaseoColors.WARNING_BORDER
-        : (this.isAgentPinned(item.id) ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE)
+        : (this.isAgentPinned(item.id) ? PaseoColors.ACCENT : Color.Transparent)
     })
     .onClick(() => {
       this.openChatById(item.id, this.getAgentCardPrimaryTitle(item));
@@ -3640,21 +3672,21 @@ struct Index {
   @Builder
   private projectGroupSection(grp: ProjectWorkspaceGroup, index: number = 0, total: number = 1) {
     Column({ space: 0 }) {
-      // 项目折叠头部：彩色字母徽章 + 项目名 + 状态胶囊 + 新建独立会话按钮 + 展开箭头
-      Row({ space: 10 }) {
+      // Apple iOS Inset Grouped 项目头部：系统圆角图标 + 清晰排版 + 圆形新建按钮 + iOS 指示箭头
+      Row({ space: 12 }) {
         Row() {
           Text(this.liveFilteredGroup(grp.projectId, grp).badgeLetter)
-            .fontSize(13)
+            .fontSize(15)
             .fontWeight(FontWeight.Bold)
             .fontColor('#FFFFFF')
         }
-        .width(30)
-        .height(30)
+        .width(34)
+        .height(34)
         .justifyContent(FlexAlign.Center)
-        .borderRadius(8)
+        .borderRadius(9)
         .backgroundColor(this.liveFilteredGroup(grp.projectId, grp).badgeColor)
 
-        Column({ space: 1 }) {
+        Column({ space: 2 }) {
           Text(this.liveFilteredGroup(grp.projectId, grp).projectName)
             .fontSize(PaseoType.BODY)
             .fontWeight(FontWeight.Medium)
@@ -3662,7 +3694,7 @@ struct Index {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(`${this.liveFilteredGroup(grp.projectId, grp).workspaces.length} 个会话`)
-            .fontSize(PaseoType.MICRO)
+            .fontSize(12)
             .fontColor(PaseoColors.TEXT_SUBTLE)
         }
         .alignItems(HorizontalAlign.Start)
@@ -3670,76 +3702,88 @@ struct Index {
 
         if (this.liveFilteredGroup(grp.projectId, grp).pendingPermissionCount > 0) {
           Text(`待审批 ${this.liveFilteredGroup(grp.projectId, grp).pendingPermissionCount}`)
-            .fontSize(10)
+            .fontSize(11)
             .fontWeight(FontWeight.Bold)
             .fontColor(PaseoColors.WARNING_CHIP_TEXT)
             .backgroundColor(PaseoColors.WARNING_CHIP_BG)
-            .borderRadius(6)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(PaseoRadius.PILL)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
         } else if (this.liveFilteredGroup(grp.projectId, grp).runningCount > 0) {
           Row({ space: 4 }) {
             SessionStatusIndicator({ bucket: 'running', indicatorSize: 11 })
             Text(`${this.liveFilteredGroup(grp.projectId, grp).runningCount} 运行`)
-              .fontSize(10)
+              .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.ACCENT_TEXT)
           }
           .backgroundColor(PaseoColors.ACCENT_SOFT)
-          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-          .borderRadius(6)
-          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(PaseoRadius.PILL)
+          .padding({ left: 7, right: 7, top: 3, bottom: 3 })
         }
 
-        // 在该项目下直接新建独立会话（轻量图标按钮，降低列表视觉噪音）；移除中显示进度
+        // Apple iOS 圆形轻量新建会话按钮（44vp 扩展触控热区）
         if (this.isProjectRemoving(grp.projectId)) {
           LoadingProgress()
-            .width(24)
-            .height(24)
+            .width(22)
+            .height(22)
             .color(PaseoColors.DANGER)
             .margin({ left: 4, right: 4 })
         } else {
           Row() {
             SymbolGlyph($r('sys.symbol.plus'))
-              .fontSize(16)
-              .fontColor([PaseoColors.ACCENT_TEXT])
+              .fontSize(15)
+              .fontColor([PaseoColors.ACCENT])
           }
-          .width(32)
-          .height(32)
+          .width(30)
+          .height(30)
           .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.SM)
+          .borderRadius(PaseoRadius.PILL)
           .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+          .accessibilityText('在此项目下新建独立会话')
           .onClick(() => {
             this.openNewSessionModal(this.liveFilteredGroup(grp.projectId, grp));
           })
         }
+
         Row() {
           SymbolGlyph(this.isProjectExpanded(grp.projectId) ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
-            .fontSize(14)
-            .fontColor([PaseoColors.TEXT_MUTED])
+            .fontSize(12)
+            .fontColor([PaseoColors.CHEVRON])
         }
-        .width(20)
-        .height(32)
+        .width(16)
+        .height(30)
         .justifyContent(FlexAlign.Center)
       }
       .width('100%')
-      .padding({ left: 14, right: 12, top: 8, bottom: 8 })
+      .constraintSize({ minHeight: 58 })
+      .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+      .stateStyles({
+        normal: {
+          .backgroundColor(Color.Transparent)
+        },
+        pressed: {
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        }
+      })
       .onClick(() => {
         this.toggleProjectExpanded(grp.projectId);
       })
-      // 长按项目头部弹出操作菜单（新建会话 / 移除项目）
+      // 长按项目头部弹出 iOS 上下文菜单（新建会话 / 移除项目）
       .bindContextMenu(this.projectHeaderMenuBuilder(grp.projectId), ResponseType.LongPress, {
         backgroundColor: PaseoColors.BG_CARD,
-        backgroundBlurStyle: BlurStyle.NONE
+        backgroundBlurStyle: BlurStyle.COMPONENT_THICK
       })
 
       // 展开后展示该项目内的全部独立会话（Workspaces），每条会话支持进入 & 新建标签
       if (this.isProjectExpanded(grp.projectId)) {
         Divider()
-          .color(PaseoColors.BORDER_SUBTLE)
-          .strokeWidth(1)
+          .color(PaseoColors.SEPARATOR)
+          .opacity(0.55)
+          .strokeWidth(0.5)
           .margin({ left: 14, right: 14 })
 
-        Column({ space: 4 }) {
+        Column({ space: 6 }) {
           if (this.liveFilteredGroup(grp.projectId, grp).workspaces.length === 0) {
             Row({ space: 8 }) {
               Text('该项目暂无会话，点击右上角 + 创建首个会话')
@@ -3785,60 +3829,53 @@ struct Index {
             Row({ space: 6 }) {
               if (this.isProjectRemoving(grp.projectId)) {
                 LoadingProgress()
-                  .width(16)
-                  .height(16)
-                  .color(PaseoColors.DANGER_TEXT)
+                  .width(15)
+                  .height(15)
+                  .color(PaseoColors.DANGER)
                 Text('正在移除项目…')
                   .fontSize(PaseoType.CAPTION)
-                  .fontColor(PaseoColors.DANGER_TEXT)
+                  .fontColor(PaseoColors.DANGER)
               } else {
                 SymbolGlyph($r('sys.symbol.trash'))
-                  .fontSize(14)
-                  .fontColor([PaseoColors.DANGER_TEXT])
+                  .fontSize(13)
+                  .fontColor([PaseoColors.DANGER])
                 Text('移除项目')
                   .fontSize(PaseoType.CAPTION)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(PaseoColors.DANGER_TEXT)
+                  .fontColor(PaseoColors.DANGER)
               }
             }
             .width('100%')
             .height(38)
-            .padding({ left: 14, right: 14 })
-            .borderRadius(PaseoRadius.MD)
+            .padding({ left: 12, right: 12 })
+            .borderRadius(PaseoRadius.SM)
             .onClick(() => {
               this.confirmRemoveProject(grp.projectId);
             })
           }
         }
         .width('100%')
-        .padding({ left: 8, right: 8, top: 6, bottom: 8 })
+        .padding({ left: 10, right: 10, top: 8, bottom: 10 })
       }
 
-      // 分组内细分隔线：折叠时与标题左对齐内缩，展开时通栏分隔，消除项目间的黑色间隙
+      // Apple iOS Inset Hairline Separator（与文本列左对齐，无外框重线）
       if (index < total - 1) {
         Divider()
-          .color(PaseoColors.BORDER_SUBTLE)
+          .color(PaseoColors.SEPARATOR)
+          .opacity(0.55)
           .strokeWidth(0.5)
-          .margin({ left: this.isProjectExpanded(grp.projectId) ? 0 : 54 })
+          .margin({ left: this.isProjectExpanded(grp.projectId) ? 0 : 60 })
       }
     }
     .width('100%')
+    .clip(true)
     .borderRadius({
-      topLeft: index === 0 ? PaseoRadius.MD : 0,
-      topRight: index === 0 ? PaseoRadius.MD : 0,
-      bottomLeft: index === total - 1 ? PaseoRadius.MD : 0,
-      bottomRight: index === total - 1 ? PaseoRadius.MD : 0
+      topLeft: index === 0 ? PaseoRadius.LG : 0,
+      topRight: index === 0 ? PaseoRadius.LG : 0,
+      bottomLeft: index === total - 1 ? PaseoRadius.LG : 0,
+      bottomRight: index === total - 1 ? PaseoRadius.LG : 0
     })
-    .backgroundColor(this.isProjectExpanded(grp.projectId) ? PaseoColors.BG_CARD : PaseoColors.BG_SURFACE)
-    .border({
-      width: {
-        left: 1,
-        right: 1,
-        top: index === 0 ? 1 : 0,
-        bottom: index === total - 1 ? 1 : 0
-      },
-      color: PaseoColors.BORDER_SUBTLE
-    })
+    .backgroundColor(PaseoColors.BG_CARD)
   }
 
   @Builder
@@ -3964,32 +4001,32 @@ struct Index {
         Row({ space: 8 }) {
           Row() {
             SymbolGlyph($r('sys.symbol.plus_square_on_square'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
+              .fontSize(14)
+              .fontColor([PaseoColors.ACCENT])
           }
-          .width(32)
-          .height(32)
+          .width(30)
+          .height(30)
           .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.SM)
+          .borderRadius(PaseoRadius.PILL)
           .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
           .accessibilityText('在当前会话中新建标签')
-          .responseRegion({ x: -3, y: -6, width: 38, height: 44 })
+          .responseRegion({ x: -4, y: -7, width: 38, height: 44 })
           .onClick(() => {
             this.openNewTabModal(ws);
           })
 
           Row() {
             SymbolGlyph($r('sys.symbol.more'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_MUTED])
+              .fontSize(14)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
           }
-          .width(32)
-          .height(32)
+          .width(30)
+          .height(30)
           .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.SM)
+          .borderRadius(PaseoRadius.PILL)
           .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
           .accessibilityText('更多会话操作')
-          .responseRegion({ x: -3, y: -6, width: 38, height: 44 })
+          .responseRegion({ x: -4, y: -7, width: 38, height: 44 })
           .onClick(() => {
             this.openWorkspaceActions(ws);
           })
@@ -3997,24 +4034,26 @@ struct Index {
         .flexShrink(0)
       }
       .width('100%')
-      .constraintSize({ minHeight: 54 })
-      .padding({ left: 12, right: 8, top: 8, bottom: 8 })
+      .constraintSize({ minHeight: 58 })
+      .padding({ left: 14, right: 12, top: 9, bottom: 9 })
       .alignItems(VerticalAlign.Center)
 
       if (isGrouped && !isLast) {
         Divider()
-          .color(PaseoColors.BORDER_SUBTLE)
+          .color(PaseoColors.SEPARATOR)
+          .opacity(0.55)
           .strokeWidth(0.5)
-          .margin({ left: 35 })
+          .margin({ left: 37 })
       }
     }
     .width('100%')
+    .clip(true)
     .borderRadius(isGrouped ? {
-      topLeft: isFirst ? PaseoRadius.MD : 0,
-      topRight: isFirst ? PaseoRadius.MD : 0,
-      bottomLeft: isLast ? PaseoRadius.MD : 0,
-      bottomRight: isLast ? PaseoRadius.MD : 0
-    } : PaseoRadius.MD)
+      topLeft: isFirst ? PaseoRadius.LG : 0,
+      topRight: isFirst ? PaseoRadius.LG : 0,
+      bottomLeft: isLast ? PaseoRadius.LG : 0,
+      bottomRight: isLast ? PaseoRadius.LG : 0
+    } : PaseoRadius.LG)
     .backgroundColor(ws.pendingPermissionCount > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
     .stateStyles({
       normal: {
@@ -4024,17 +4063,12 @@ struct Index {
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
       }
     })
-    .border(isGrouped ? {
-      width: {
-        left: 1,
-        right: 1,
-        top: isFirst ? 1 : 0,
-        bottom: isLast ? 1 : 0
-      },
-      color: PaseoColors.BORDER_SUBTLE
+    .border(ws.pendingPermissionCount > 0 ? {
+      width: 0.8,
+      color: PaseoColors.WARNING_BORDER
     } : {
-      width: 1,
-      color: ws.pendingPermissionCount > 0 ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_SUBTLE
+      width: 0,
+      color: Color.Transparent
     })
     .onClick(() => {
       this.openWorkspacePrimary(ws);
@@ -4175,40 +4209,42 @@ struct Index {
 
         Row() {
           SymbolGlyph($r('sys.symbol.more'))
-            .fontSize(15)
-            .fontColor([PaseoColors.TEXT_MUTED])
+            .fontSize(14)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(32)
-        .height(32)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
-        .borderRadius(PaseoRadius.SM)
+        .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
         .accessibilityText('更多标签操作')
-        .responseRegion({ x: -4, y: -6, width: 40, height: 44 })
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .flexShrink(0)
         .onClick(() => {
           this.openAgentActions(item);
         })
       }
       .width('100%')
-      .constraintSize({ minHeight: 54 })
-      .padding({ left: 12, right: 8, top: 8, bottom: 8 })
+      .constraintSize({ minHeight: 58 })
+      .padding({ left: 14, right: 12, top: 9, bottom: 9 })
       .alignItems(VerticalAlign.Center)
 
       if (isGrouped && !isLast) {
         Divider()
-          .color(PaseoColors.BORDER_SUBTLE)
+          .color(PaseoColors.SEPARATOR)
+          .opacity(0.55)
           .strokeWidth(0.5)
-          .margin({ left: 35 })
+          .margin({ left: 37 })
       }
     }
     .width('100%')
+    .clip(true)
     .borderRadius(isGrouped ? {
-      topLeft: isFirst ? PaseoRadius.MD : 0,
-      topRight: isFirst ? PaseoRadius.MD : 0,
-      bottomLeft: isLast ? PaseoRadius.MD : 0,
-      bottomRight: isLast ? PaseoRadius.MD : 0
-    } : PaseoRadius.MD)
+      topLeft: isFirst ? PaseoRadius.LG : 0,
+      topRight: isFirst ? PaseoRadius.LG : 0,
+      bottomLeft: isLast ? PaseoRadius.LG : 0,
+      bottomRight: isLast ? PaseoRadius.LG : 0
+    } : PaseoRadius.LG)
     .backgroundColor(item.pendingPermissions.length > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
     .stateStyles({
       normal: {
@@ -4218,17 +4254,12 @@ struct Index {
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
       }
     })
-    .border(isGrouped ? {
-      width: {
-        left: 1,
-        right: 1,
-        top: isFirst ? 1 : 0,
-        bottom: isLast ? 1 : 0
-      },
-      color: PaseoColors.BORDER_SUBTLE
+    .border(item.pendingPermissions.length > 0 ? {
+      width: 0.8,
+      color: PaseoColors.WARNING_BORDER
     } : {
-      width: 1,
-      color: item.pendingPermissions.length > 0 ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_SUBTLE
+      width: 0,
+      color: Color.Transparent
     })
     .onClick(() => {
       this.openChatById(item.id, this.getAgentCardPrimaryTitle(item));
@@ -4254,14 +4285,15 @@ struct Index {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeHomeSheet();
         })
@@ -4272,23 +4304,22 @@ struct Index {
       Scroll() {
         Column({ space: 14 }) {
 
-        // 快捷操作行：扫码配对 & Web 完整版（折叠收纳不常用入口，解放首页顶栏空间）
+        // 快捷操作行：扫码配对 & Web 完整版（Apple iOS 无框大圆角胶囊卡片）
         Row({ space: 10 }) {
           Row({ space: 6 }) {
             SymbolGlyph($r('sys.symbol.qrcode'))
               .fontSize(16)
               .fontColor([PaseoColors.TEAL_TEXT])
             Text('扫码配对主机')
-              .fontSize(13)
+              .fontSize(14)
               .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.TEXT_PRIMARY)
           }
           .layoutWeight(1)
-          .height(42)
+          .height(44)
           .justifyContent(FlexAlign.Center)
           .borderRadius(PaseoRadius.MD)
           .backgroundColor(PaseoColors.BG_CARD)
-          .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
           .onClick(() => {
             this.closeHomeSheet();
             this.scanPairingQR();
@@ -4299,16 +4330,15 @@ struct Index {
               .fontSize(16)
               .fontColor([PaseoColors.ACCENT_TEXT])
             Text('打开 Web 版')
-              .fontSize(13)
+              .fontSize(14)
               .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.ACCENT_TEXT)
           }
           .layoutWeight(1)
-          .height(42)
+          .height(44)
           .justifyContent(FlexAlign.Center)
           .borderRadius(PaseoRadius.MD)
           .backgroundColor(PaseoColors.ACCENT_SOFT)
-          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
           .onClick(() => {
             this.closeHomeSheet();
             this.openWebFallback();
@@ -4316,12 +4346,13 @@ struct Index {
         }
         .width('100%')
 
-        // 详细程度：始终展开推理过程开关（与 Paseo 桌面端设置保持一致）
-        Column({ space: 8 }) {
+        // Apple iOS Settings 分组：详细程度
+        Column({ space: 6 }) {
           Text('详细程度')
             .fontSize(PaseoType.CAPTION)
             .fontWeight(FontWeight.Medium)
-            .fontColor(PaseoColors.TEXT_MUTED)
+            .fontColor(PaseoColors.TEXT_SUBTLE)
+            .padding({ left: 4 })
             .width('100%')
 
           Row({ space: 12 }) {
@@ -4332,7 +4363,7 @@ struct Index {
                 .fontColor(PaseoColors.TEXT_PRIMARY)
               Text('默认情况下完全展开 AI 的思考和推理过程')
                 .fontSize(PaseoType.MICRO)
-                .fontColor(PaseoColors.TEXT_MUTED)
+                .fontColor(PaseoColors.TEXT_SUBTLE)
             }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
@@ -4348,10 +4379,9 @@ struct Index {
               })
           }
           .width('100%')
-          .padding(14)
-          .borderRadius(PaseoRadius.MD)
+          .padding({ left: 16, right: 14, top: 13, bottom: 13 })
+          .borderRadius(PaseoRadius.LG)
           .backgroundColor(PaseoColors.BG_CARD)
-          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
         }
         .width('100%')
 
@@ -4592,138 +4622,151 @@ struct Index {
         }
         .width('100%')
 
-        Row({ space: 10 }) {
-          Column({ space: 3 }) {
-            Text('系统通知权限')
-              .fontSize(PaseoType.BODY_SM)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('任务完成与审批授权提醒，点击通知直达对应会话')
-              .fontSize(PaseoType.MICRO)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
+      // Apple iOS Settings 分组：通知、保活与悬浮球（统一收拢进单个 Inset Grouped 容器 + 细分隔线）
+        Column({ space: 6 }) {
+          Text('提醒与后台')
+            .fontSize(PaseoType.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PaseoColors.TEXT_SUBTLE)
+            .padding({ left: 4 })
+            .width('100%')
 
-          if (this.notificationEnabled) {
-            Row({ space: 6 }) {
-              Text('已开启')
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(PaseoColors.SUCCESS_TEXT)
-                .backgroundColor(PaseoColors.SUCCESS_BG)
-                .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
-                .borderRadius(6)
-                .padding({ left: 7, right: 7, top: 4, bottom: 4 })
+          Column({ space: 0 }) {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text('系统通知权限')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                Text('任务完成与审批授权提醒，点击通知直达对应会话')
+                  .fontSize(PaseoType.MICRO)
+                  .fontColor(PaseoColors.TEXT_SUBTLE)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
 
-              Button('测直达')
-                .height(30)
-                .fontSize(11)
-                .fontColor(PaseoColors.ACCENT_TEXT)
-                .backgroundColor(PaseoColors.ACCENT_SOFT)
-                .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-                .borderRadius(PaseoRadius.SM)
-                .padding({ left: 8, right: 8 })
-                .onClick(() => {
-                  this.sendTestDeepLinkNotification();
+              if (this.notificationEnabled) {
+                Row({ space: 6 }) {
+                  Text('已开启')
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(PaseoColors.SUCCESS_TEXT)
+                    .backgroundColor(PaseoColors.SUCCESS_BG)
+                    .borderRadius(PaseoRadius.PILL)
+                    .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+
+                  Button('测直达')
+                    .height(28)
+                    .fontSize(11)
+                    .fontColor(PaseoColors.ACCENT_TEXT)
+                    .backgroundColor(PaseoColors.ACCENT_SOFT)
+                    .borderRadius(PaseoRadius.PILL)
+                    .padding({ left: 10, right: 10 })
+                    .onClick(() => {
+                      this.sendTestDeepLinkNotification();
+                    })
+                }
+              } else {
+                Button('去授权')
+                  .height(30)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+                  .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+                  .borderRadius(PaseoRadius.PILL)
+                  .onClick(() => {
+                    this.requestNotificationAuth();
+                  })
+              }
+            }
+            .width('100%')
+            .padding({ left: 16, right: 14, top: 13, bottom: 13 })
+
+            Divider()
+              .color(PaseoColors.SEPARATOR)
+              .opacity(0.55)
+              .strokeWidth(0.5)
+              .margin({ left: 16 })
+
+            Row() {
+              Column({ space: 3 }) {
+                Text('后台长连接保活')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                Text('切后台持续接收审批提醒和任务完成通知')
+                  .fontSize(PaseoType.MICRO)
+                  .fontColor(PaseoColors.TEXT_SUBTLE)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.keepAliveEnabled })
+                .selectedColor(PaseoColors.SUCCESS)
+                .onChange((isOn: boolean) => {
+                  if (this.abilityContext) {
+                    BackgroundKeepAliveService.setEnabled(this.abilityContext, isOn);
+                  }
                 })
             }
-          } else {
-            Button('去授权')
-              .height(32)
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.WARNING_CHIP_TEXT)
-              .backgroundColor(PaseoColors.WARNING_CHIP_BG)
-              .borderRadius(PaseoRadius.SM)
-              .onClick(() => {
-                this.requestNotificationAuth();
-              })
+            .width('100%')
+            .padding({ left: 16, right: 14, top: 13, bottom: 13 })
+
+            Divider()
+              .color(PaseoColors.SEPARATOR)
+              .opacity(0.55)
+              .strokeWidth(0.5)
+              .margin({ left: 16 })
+
+            // 会话悬浮球设置（支持开关与位置复位）
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text('会话悬浮球')
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                Text('全应用拖动贴边常驻，点击查看运行中与已完成未读会话')
+                  .fontSize(PaseoType.MICRO)
+                  .fontColor(PaseoColors.TEXT_SUBTLE)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Button('复位')
+                .height(28)
+                .fontSize(11)
+                .fontColor(this.floatingOrbEnabled ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SUBTLE)
+                .backgroundColor(this.floatingOrbEnabled ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD_ELEVATED)
+                .borderRadius(PaseoRadius.PILL)
+                .padding({ left: 10, right: 10 })
+                .enabled(this.floatingOrbEnabled)
+                .onClick(() => {
+                  if (this.abilityContext) {
+                    NativeProfileStore.resetFloatingOrbPosition(this.abilityContext);
+                  }
+                  this.showToast('悬浮球位置已复位');
+                })
+
+              Toggle({ type: ToggleType.Switch, isOn: this.floatingOrbEnabled })
+                .selectedColor(PaseoColors.SUCCESS)
+                .onChange((isOn: boolean) => {
+                  if (!isOn && this.isFloatingOrbExpanded) {
+                    this.isFloatingOrbExpanded = false;
+                  }
+                  if (this.abilityContext) {
+                    NativeProfileStore.saveFloatingOrbEnabled(this.abilityContext, isOn);
+                  } else {
+                    AppStorage.setOrCreate<boolean>(APP_STORAGE_FLOATING_ORB_ENABLED, isOn);
+                  }
+                })
+            }
+            .width('100%')
+            .padding({ left: 16, right: 14, top: 13, bottom: 13 })
           }
+          .width('100%')
+          .borderRadius(PaseoRadius.LG)
+          .backgroundColor(PaseoColors.BG_CARD)
         }
         .width('100%')
-        .padding(14)
-        .borderRadius(PaseoRadius.MD)
-        .backgroundColor(PaseoColors.BG_CARD)
-        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
-
-        Row() {
-          Column({ space: 3 }) {
-            Text('后台长连接保活')
-              .fontSize(PaseoType.BODY_SM)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('切后台持续接收审批提醒和任务完成通知')
-              .fontSize(PaseoType.MICRO)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.keepAliveEnabled })
-            .selectedColor(PaseoColors.SUCCESS)
-            .onChange((isOn: boolean) => {
-              if (this.abilityContext) {
-                BackgroundKeepAliveService.setEnabled(this.abilityContext, isOn);
-              }
-            })
-        }
-        .width('100%')
-        .padding(14)
-        .borderRadius(PaseoRadius.MD)
-        .backgroundColor(PaseoColors.BG_CARD)
-        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
-
-        // 会话悬浮球设置（替代原顶部应用内灵动岛，支持开关与位置复位）
-        Row({ space: 10 }) {
-          Column({ space: 3 }) {
-            Text('会话悬浮球')
-              .fontSize(PaseoType.BODY_SM)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('全应用拖动贴边常驻，点击查看运行中与已完成未读会话')
-              .fontSize(PaseoType.MICRO)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Button('复位位置')
-            .height(30)
-            .fontSize(11)
-            .fontColor(this.floatingOrbEnabled ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SUBTLE)
-            .backgroundColor(this.floatingOrbEnabled ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD_ELEVATED)
-            .border({
-              width: 1,
-              color: this.floatingOrbEnabled ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE
-            })
-            .borderRadius(PaseoRadius.SM)
-            .padding({ left: 9, right: 9 })
-            .enabled(this.floatingOrbEnabled)
-            .onClick(() => {
-              if (this.abilityContext) {
-                NativeProfileStore.resetFloatingOrbPosition(this.abilityContext);
-              }
-              this.showToast('悬浮球位置已复位');
-            })
-
-          Toggle({ type: ToggleType.Switch, isOn: this.floatingOrbEnabled })
-            .selectedColor(PaseoColors.SUCCESS)
-            .onChange((isOn: boolean) => {
-              if (!isOn && this.isFloatingOrbExpanded) {
-                this.isFloatingOrbExpanded = false;
-              }
-              if (this.abilityContext) {
-                NativeProfileStore.saveFloatingOrbEnabled(this.abilityContext, isOn);
-              } else {
-                AppStorage.setOrCreate<boolean>(APP_STORAGE_FLOATING_ORB_ENABLED, isOn);
-              }
-            })
-        }
-        .width('100%')
-        .padding(14)
-        .borderRadius(PaseoRadius.MD)
-        .backgroundColor(PaseoColors.BG_CARD)
-        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
 
         Column({ space: 8 }) {
           Text('已配置主机')
@@ -4957,14 +5000,15 @@ struct Index {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeHomeSheet();
         })
@@ -5236,14 +5280,15 @@ struct Index {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeHomeSheet();
         })
@@ -5427,14 +5472,15 @@ struct Index {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeHomeSheet();
         })
@@ -6090,14 +6136,15 @@ struct Index {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeHomeSheet();
         })
@@ -6473,25 +6520,25 @@ struct Index {
     Navigation(this.pathStack) {
       Stack({ alignContent: Alignment.Bottom }) {
       Column() {
-        // 顶部安全区 + 主应用栏
+        // 顶部安全区 + Apple iOS 主导航栏
         Row({ space: 8 }) {
           Row({ space: 10 }) {
             Row() {
               Text('P')
-                .fontSize(16)
+                .fontSize(17)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#FFFFFF')
             }
             .width(34)
             .height(34)
             .justifyContent(FlexAlign.Center)
-            .borderRadius(10)
+            .borderRadius(9)
             .backgroundColor(PaseoColors.ACCENT_BG)
 
             Column({ space: 2 }) {
               Row({ space: 6 }) {
                 Text('Paseo')
-                  .fontSize(20)
+                  .fontSize(22)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(PaseoColors.TEXT_PRIMARY)
                 Row()
@@ -6502,14 +6549,14 @@ struct Index {
               }
               Row({ space: 4 }) {
                 Text(this.getConnectionStatusText())
-                  .fontSize(11)
-                  .fontColor(PaseoColors.TEXT_MUTED)
+                  .fontSize(12)
+                  .fontColor(PaseoColors.TEXT_SUBTLE)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .flexShrink(1)
                 SymbolGlyph(this.showChannelBar ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
                   .fontSize(10)
-                  .fontColor([PaseoColors.TEXT_SUBTLE])
+                  .fontColor([PaseoColors.CHEVRON])
                   .flexShrink(0)
               }
               .width('100%')
@@ -6527,59 +6574,59 @@ struct Index {
             }
           })
 
-          // 主操作 CTA：新建独立会话
+          // Apple iOS 主操作胶囊 CTA：新建独立会话
           Row({ space: 4 }) {
             SymbolGlyph($r('sys.symbol.plus'))
               .fontSize(14)
               .fontColor(['#FFFFFF'])
             Text('新会话')
-              .fontSize(12)
+              .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
           }
-          .height(36)
-          .padding({ left: 11, right: 12 })
-          .borderRadius(PaseoRadius.MD)
+          .height(34)
+          .padding({ left: 12, right: 13 })
+          .borderRadius(PaseoRadius.PILL)
           .backgroundColor(PaseoColors.ACCENT_BG)
+          .responseRegion({ x: 0, y: -5, width: '100%', height: 44 })
           .onClick(() => {
             this.openNewSessionModal(null);
           })
 
-          // 折叠展开搜索框按钮（释放手机端固定头部高度）
+          // Apple iOS 圆形搜索按钮
           Row() {
             SymbolGlyph($r('sys.symbol.magnifyingglass'))
-              .fontSize(17)
+              .fontSize(16)
               .fontColor([
                 (this.showSearchBar || this.searchQuery.length > 0)
-                  ? PaseoColors.ACCENT_TEXT
-                  : PaseoColors.TEXT_SECONDARY
+                  ? '#FFFFFF'
+                  : PaseoColors.TEXT_PRIMARY
               ])
           }
-          .width(36)
-          .height(36)
+          .width(34)
+          .height(34)
           .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor((this.showSearchBar || this.searchQuery.length > 0) ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD)
-          .border({
-            width: 1,
-            color: (this.showSearchBar || this.searchQuery.length > 0) ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE
-          })
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor((this.showSearchBar || this.searchQuery.length > 0) ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+          .responseRegion({ x: -5, y: -5, width: 44, height: 44 })
+          .accessibilityText('搜索工作区与会话')
           .onClick(() => {
             this.showSearchBar = !this.showSearchBar;
           })
 
-          // 设置、扫码配对与主机管理
+          // Apple iOS 圆形设置与主机管理按钮
           Row() {
             SymbolGlyph($r('sys.symbol.gearshape'))
-              .fontSize(17)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
+              .fontSize(16)
+              .fontColor([PaseoColors.TEXT_PRIMARY])
           }
-          .width(36)
-          .height(36)
+          .width(34)
+          .height(34)
           .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
+          .borderRadius(PaseoRadius.PILL)
           .backgroundColor(PaseoColors.BG_CARD)
-          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .responseRegion({ x: -5, y: -5, width: 44, height: 44 })
+          .accessibilityText('打开设置与主机管理')
           .onClick(() => {
             this.openHomeSheet('host');
           })
@@ -6589,10 +6636,10 @@ struct Index {
           left: this.getHorizontalPadding(),
           right: this.getHorizontalPadding(),
           top: this.safeTop + this.islandInsetTop + 8,
-          bottom: 8
+          bottom: 10
         })
 
-        // 折叠式通道分段控制器（点击顶栏连接状态展开/收起，单行三段式含实时 ms 延迟）
+        // Apple iOS UISegmentedControl 通道分段控制器（纯中性灰轨道 + 悬浮滑块，单行三段含实时 ms）
         if (this.showChannelBar || this.connStatus === 'error') {
           Row() {
             Row({ space: 2 }) {
@@ -6606,9 +6653,9 @@ struct Index {
                     .flexShrink(0)
                 }
                 Text('自动优先')
-                  .fontSize(11.5)
+                  .fontSize(12)
                   .minFontSize(9.5)
-                  .maxFontSize(11.5)
+                  .maxFontSize(12)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .fontWeight(this.preferChannel === 'auto' ? FontWeight.Medium : FontWeight.Normal)
@@ -6624,16 +6671,13 @@ struct Index {
                   .flexShrink(0)
               }
               .layoutWeight(11)
-              .height(36)
+              .height(34)
               .padding({ left: 4, right: 4 })
               .justifyContent(FlexAlign.Center)
               .alignItems(VerticalAlign.Center)
-              .borderRadius(PaseoRadius.SM)
-              .backgroundColor(this.preferChannel === 'auto' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
-              .border({
-                width: 1,
-                color: this.preferChannel === 'auto' ? PaseoColors.BORDER_STRONG : 'transparent'
-              })
+              .borderRadius(8)
+              .backgroundColor(this.preferChannel === 'auto' ? PaseoColors.BG_SEGMENT_ACTIVE : Color.Transparent)
+              .shadow(this.preferChannel === 'auto' ? { radius: 6, color: 'rgba(0,0,0,0.35)', offsetY: 1 } : { radius: 0, color: Color.Transparent })
               .animation({ duration: 180, curve: Curve.EaseOut })
               .accessibilityText(this.getChannelAccessibilityText('自动优先', this.preferChannel === 'auto', this.getAutoLatencyMs()))
               .onClick(() => {
@@ -6646,9 +6690,9 @@ struct Index {
                   .fontColor([this.preferChannel === 'direct' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE])
                   .flexShrink(0)
                 Text('局域网')
-                  .fontSize(11.5)
+                  .fontSize(12)
                   .minFontSize(9.5)
-                  .maxFontSize(11.5)
+                  .maxFontSize(12)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .fontWeight(this.preferChannel === 'direct' ? FontWeight.Medium : FontWeight.Normal)
@@ -6664,16 +6708,13 @@ struct Index {
                   .flexShrink(0)
               }
               .layoutWeight(10)
-              .height(36)
+              .height(34)
               .padding({ left: 4, right: 4 })
               .justifyContent(FlexAlign.Center)
               .alignItems(VerticalAlign.Center)
-              .borderRadius(PaseoRadius.SM)
-              .backgroundColor(this.preferChannel === 'direct' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
-              .border({
-                width: 1,
-                color: this.preferChannel === 'direct' ? PaseoColors.TEAL_BORDER : 'transparent'
-              })
+              .borderRadius(8)
+              .backgroundColor(this.preferChannel === 'direct' ? PaseoColors.BG_SEGMENT_ACTIVE : Color.Transparent)
+              .shadow(this.preferChannel === 'direct' ? { radius: 6, color: 'rgba(0,0,0,0.35)', offsetY: 1 } : { radius: 0, color: Color.Transparent })
               .animation({ duration: 180, curve: Curve.EaseOut })
               .accessibilityText(this.getChannelAccessibilityText('局域网', this.preferChannel === 'direct', this.getDirectLatencyMs()))
               .onClick(() => {
@@ -6686,9 +6727,9 @@ struct Index {
                   .fontColor([this.preferChannel === 'relay' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE])
                   .flexShrink(0)
                 Text('自建中继')
-                  .fontSize(11.5)
+                  .fontSize(12)
                   .minFontSize(9.5)
-                  .maxFontSize(11.5)
+                  .maxFontSize(12)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .fontWeight(this.preferChannel === 'relay' ? FontWeight.Medium : FontWeight.Normal)
@@ -6704,16 +6745,13 @@ struct Index {
                   .flexShrink(0)
               }
               .layoutWeight(12)
-              .height(36)
+              .height(34)
               .padding({ left: 4, right: 4 })
               .justifyContent(FlexAlign.Center)
               .alignItems(VerticalAlign.Center)
-              .borderRadius(PaseoRadius.SM)
-              .backgroundColor(this.preferChannel === 'relay' ? PaseoColors.BG_CARD_ELEVATED : 'transparent')
-              .border({
-                width: 1,
-                color: this.preferChannel === 'relay' ? PaseoColors.TEAL_BORDER : 'transparent'
-              })
+              .borderRadius(8)
+              .backgroundColor(this.preferChannel === 'relay' ? PaseoColors.BG_SEGMENT_ACTIVE : Color.Transparent)
+              .shadow(this.preferChannel === 'relay' ? { radius: 6, color: 'rgba(0,0,0,0.35)', offsetY: 1 } : { radius: 0, color: Color.Transparent })
               .animation({ duration: 180, curve: Curve.EaseOut })
               .accessibilityText(this.getChannelAccessibilityText('自建中继', this.preferChannel === 'relay', this.getRelayLatencyMs()))
               .onClick(() => {
@@ -6721,16 +6759,15 @@ struct Index {
               })
             }
             .width('100%')
-            .padding(3)
-            .borderRadius(PaseoRadius.MD)
-            .backgroundColor(PaseoColors.BG_SURFACE)
-            .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+            .padding(2)
+            .borderRadius(10)
+            .backgroundColor(PaseoColors.BG_SEGMENT_TRACK)
           }
           .width('100%')
           .padding({
             left: this.getHorizontalPadding(),
             right: this.getHorizontalPadding(),
-            bottom: 8
+            bottom: 10
           })
         }
 
@@ -6744,38 +6781,38 @@ struct Index {
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             Button('重试')
-              .height(32)
+              .height(30)
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
               .backgroundColor(PaseoColors.DANGER_SOLID)
-              .borderRadius(PaseoRadius.SM)
+              .borderRadius(PaseoRadius.PILL)
               .onClick(() => {
                 this.triggerRefresh();
               })
           }
           .width('100%')
-          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .padding({ left: 16, right: 16, top: 8, bottom: 8 })
           .backgroundColor(PaseoColors.DANGER_BG)
-          .border({ width: { top: 1, bottom: 1 }, color: PaseoColors.DANGER_BORDER })
           .margin({ bottom: 8 })
         }
 
-        // 折叠式搜索栏（点击顶栏放大镜展开/收起，有搜索词时保持展示）
+        // Apple iOS UISearchBar 搜索栏（无边框系统灰圆角输入条）
         if (this.showSearchBar || this.searchQuery.length > 0) {
           Row({ space: 8 }) {
             Row({ space: 8 }) {
               SymbolGlyph($r('sys.symbol.magnifyingglass'))
-                .fontSize(16)
+                .fontSize(15)
                 .fontColor([PaseoColors.TEXT_SUBTLE])
 
-              TextInput({ placeholder: '搜索项目、会话、分支或标签...', text: this.searchQuery })
+              TextInput({ placeholder: '搜索项目、会话、分支或标签', text: this.searchQuery })
                 .layoutWeight(1)
-                .height(40)
-                .fontSize(14)
+                .height(38)
+                .fontSize(15)
                 .fontColor(PaseoColors.TEXT_PRIMARY)
                 .placeholderColor(PaseoColors.TEXT_SUBTLE)
-                .backgroundColor('transparent')
+                .caretColor(PaseoColors.ACCENT)
+                .backgroundColor(Color.Transparent)
                 .padding({ left: 0, right: 0 })
                 .onChange((val: string) => {
                   this.searchQuery = val;
@@ -6796,162 +6833,161 @@ struct Index {
               }
             }
             .layoutWeight(1)
-            .height(40)
+            .height(38)
             .padding({ left: 12, right: 8 })
-            .borderRadius(PaseoRadius.MD)
+            .borderRadius(12)
             .backgroundColor(PaseoColors.BG_CARD)
-            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
           }
           .width('100%')
           .padding({
             left: this.getHorizontalPadding(),
             right: this.getHorizontalPadding(),
-            bottom: 8
+            bottom: 10
           })
         }
 
-        // 分类标签胶囊栏（直接读取响应式状态以确保角标实时更新）
+        // Apple iOS 无边框分类胶囊栏（选中态系统蓝 + 半透明计数徽章，未选中态系统灰无框）
         Scroll() {
           Row({ space: 8 }) {
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               Text('工作区')
-                .fontSize(13)
+                .fontSize(14)
                 .fontWeight(this.activeTab === 'workspaces' ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.activeTab === 'workspaces' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                .fontColor(this.activeTab === 'workspaces' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
               if (this.projectGroups.length > 0) {
                 Text(`${this.projectGroups.length}`)
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(this.activeTab === 'workspaces' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
-                  .backgroundColor(this.activeTab === 'workspaces' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
-                  .borderRadius(8)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.activeTab === 'workspaces' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                  .backgroundColor(this.activeTab === 'workspaces' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.BG_CARD_ELEVATED)
+                  .borderRadius(PaseoRadius.PILL)
                   .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               }
             }
-            .height(36)
-            .padding({ left: 13, right: 13 })
+            .height(34)
+            .padding({ left: 14, right: 12 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.activeTab === 'workspaces' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.activeTab === 'workspaces' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .animation({ duration: 160, curve: Curve.EaseOut })
             .onClick(() => {
               this.activeTab = 'workspaces';
             })
 
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               Text('置顶')
-                .fontSize(13)
+                .fontSize(14)
                 .fontWeight(this.activeTab === 'pinned' ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.activeTab === 'pinned' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                .fontColor(this.activeTab === 'pinned' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
               if (this.getPinnedTotalCount() > 0) {
                 Text(`${this.getPinnedTotalCount()}`)
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(this.activeTab === 'pinned' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
-                  .backgroundColor(this.activeTab === 'pinned' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
-                  .borderRadius(8)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.activeTab === 'pinned' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                  .backgroundColor(this.activeTab === 'pinned' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.BG_CARD_ELEVATED)
+                  .borderRadius(PaseoRadius.PILL)
                   .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               }
             }
-            .height(36)
-            .padding({ left: 13, right: 13 })
+            .height(34)
+            .padding({ left: 14, right: 12 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.activeTab === 'pinned' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.activeTab === 'pinned' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .animation({ duration: 160, curve: Curve.EaseOut })
             .onClick(() => {
               this.activeTab = 'pinned';
             })
 
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               Text('待处理')
-                .fontSize(13)
+                .fontSize(14)
                 .fontWeight(this.activeTab === 'attention' ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.activeTab === 'attention' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                .fontColor(this.activeTab === 'attention' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
               if (this.getAttentionAgents().length > 0) {
                 Text(`${this.getAttentionAgents().length}`)
-                  .fontSize(10)
+                  .fontSize(11)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(PaseoColors.WARNING_CHIP_TEXT)
                   .backgroundColor(PaseoColors.WARNING_CHIP_BG)
-                  .borderRadius(8)
+                  .borderRadius(PaseoRadius.PILL)
                   .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               }
             }
-            .height(36)
-            .padding({ left: 13, right: 13 })
+            .height(34)
+            .padding({ left: 14, right: 12 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.activeTab === 'attention' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.activeTab === 'attention' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .animation({ duration: 160, curve: Curve.EaseOut })
             .onClick(() => {
               this.activeTab = 'attention';
             })
 
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               Text('运行中')
-                .fontSize(13)
+                .fontSize(14)
                 .fontWeight(this.activeTab === 'running' ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.activeTab === 'running' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                .fontColor(this.activeTab === 'running' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
               if (this.getRunningAgents().length > 0) {
                 Text(`${this.getRunningAgents().length}`)
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
                   .fontColor(this.activeTab === 'running' ? '#FFFFFF' : PaseoColors.ACCENT_TEXT)
-                  .backgroundColor(this.activeTab === 'running' ? '#1D4ED8' : PaseoColors.ACCENT_SOFT)
-                  .borderRadius(8)
+                  .backgroundColor(this.activeTab === 'running' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.ACCENT_SOFT)
+                  .borderRadius(PaseoRadius.PILL)
                   .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               }
             }
-            .height(36)
-            .padding({ left: 13, right: 13 })
+            .height(34)
+            .padding({ left: 14, right: 12 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.activeTab === 'running' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.activeTab === 'running' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .animation({ duration: 160, curve: Curve.EaseOut })
             .onClick(() => {
               this.activeTab = 'running';
             })
 
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               Text('最近标签')
-                .fontSize(13)
+                .fontSize(14)
                 .fontWeight(this.activeTab === 'recent' ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.activeTab === 'recent' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                .fontColor(this.activeTab === 'recent' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
             }
-            .height(36)
-            .padding({ left: 13, right: 13 })
+            .height(34)
+            .padding({ left: 14, right: 14 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.activeTab === 'recent' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.activeTab === 'recent' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .animation({ duration: 160, curve: Curve.EaseOut })
             .onClick(() => {
               this.activeTab = 'recent';
             })
 
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               Text('Bot')
-                .fontSize(13)
+                .fontSize(14)
                 .fontWeight(this.activeTab === 'bots' ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.activeTab === 'bots' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                .fontColor(this.activeTab === 'bots' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
               if (this.bots.length > 0) {
                 Text(`${this.bots.length}`)
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
                   .fontColor(
                     this.getBotAttentionCount() > 0 && this.activeTab !== 'bots'
                       ? PaseoColors.WARNING_CHIP_TEXT
-                      : (this.activeTab === 'bots' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                      : (this.activeTab === 'bots' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
                   )
                   .backgroundColor(
                     this.getBotAttentionCount() > 0 && this.activeTab !== 'bots'
                       ? PaseoColors.WARNING_CHIP_BG
-                      : (this.activeTab === 'bots' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
+                      : (this.activeTab === 'bots' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.BG_CARD_ELEVATED)
                   )
-                  .borderRadius(8)
+                  .borderRadius(PaseoRadius.PILL)
                   .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               }
             }
-            .height(36)
-            .padding({ left: 13, right: 13 })
+            .height(34)
+            .padding({ left: 14, right: 12 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.activeTab === 'bots' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.activeTab === 'bots' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .animation({ duration: 160, curve: Curve.EaseOut })
             .onClick(() => {
               this.activeTab = 'bots';
               if (this.bots.length === 0 && this.connStatus === 'connected' && this.botsPluginAvailable) {
@@ -6959,26 +6995,26 @@ struct Index {
               }
             })
 
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               Text('已归档')
-                .fontSize(13)
+                .fontSize(14)
                 .fontWeight(this.activeTab === 'archived' ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.activeTab === 'archived' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                .fontColor(this.activeTab === 'archived' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
               if (this.archivedWorkspaces.length > 0) {
                 Text(`${this.archivedWorkspaces.length}`)
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(this.activeTab === 'archived' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
-                  .backgroundColor(this.activeTab === 'archived' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
-                  .borderRadius(8)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.activeTab === 'archived' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                  .backgroundColor(this.activeTab === 'archived' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.BG_CARD_ELEVATED)
+                  .borderRadius(PaseoRadius.PILL)
                   .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               }
             }
-            .height(36)
-            .padding({ left: 13, right: 13 })
+            .height(34)
+            .padding({ left: 14, right: 12 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.activeTab === 'archived' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.activeTab === 'archived' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .animation({ duration: 160, curve: Curve.EaseOut })
             .onClick(() => {
               this.activeTab = 'archived';
               if (this.archivedWorkspaces.length === 0 && this.connStatus === 'connected' && this.archivedWorkspacesSupported) {
@@ -6986,26 +7022,26 @@ struct Index {
               }
             })
 
-            Row({ space: 5 }) {
+            Row({ space: 6 }) {
               Text('AGY账号')
-                .fontSize(13)
+                .fontSize(14)
                 .fontWeight(this.activeTab === 'agy_accounts' ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.activeTab === 'agy_accounts' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+                .fontColor(this.activeTab === 'agy_accounts' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
               if (this.agyActiveAccountNumber > 0 || this.agyAccountsCount > 0) {
                 Text(this.agyActiveAccountNumber > 0 ? `#${this.agyActiveAccountNumber}` : `${this.agyAccountsCount}`)
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
                   .fontColor(this.activeTab === 'agy_accounts' ? '#FFFFFF' : PaseoColors.TEAL_TEXT)
-                  .backgroundColor(this.activeTab === 'agy_accounts' ? '#1D4ED8' : PaseoColors.TEAL_BG)
-                  .borderRadius(8)
+                  .backgroundColor(this.activeTab === 'agy_accounts' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.TEAL_BG)
+                  .borderRadius(PaseoRadius.PILL)
                   .padding({ left: 6, right: 6, top: 1, bottom: 1 })
               }
             }
-            .height(36)
-            .padding({ left: 13, right: 13 })
+            .height(34)
+            .padding({ left: 14, right: 12 })
             .borderRadius(PaseoRadius.PILL)
             .backgroundColor(this.activeTab === 'agy_accounts' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-            .border({ width: 1, color: this.activeTab === 'agy_accounts' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
+            .animation({ duration: 160, curve: Curve.EaseOut })
             .onClick(() => {
               this.activeTab = 'agy_accounts';
               if (this.connStatus === 'connected' && this.agyAccountsPluginAvailable && this.agyAccountsCount === 0) {
@@ -7018,7 +7054,7 @@ struct Index {
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .width('100%')
-        .padding({ bottom: 10 })
+        .padding({ bottom: 12 })
 
         // 已归档分类管理工具栏（支持多选、全选、批量恢复）
         if (this.activeTab === 'archived' && this.archivedWorkspacesSupported && this.archivedWorkspaces.length > 0) {
@@ -7507,7 +7543,7 @@ struct Index {
         Row({ space: 10 }) {
           SymbolGlyph(this.archiveUndoWorkspaceId.length > 0 ? $r('sys.symbol.archivebox_fill') : $r('sys.symbol.xmark_circle_fill'))
             .fontSize(18)
-            .fontColor([PaseoColors.ACCENT_TEXT])
+            .fontColor([PaseoColors.ACCENT])
 
           Text(this.archiveUndoWorkspaceId.length > 0
             ? `已归档「${this.archiveUndoTitle}」`
@@ -7521,7 +7557,7 @@ struct Index {
           Text('撤销')
             .fontSize(PaseoType.BODY_SM)
             .fontWeight(FontWeight.Bold)
-            .fontColor(PaseoColors.ACCENT_TEXT)
+            .fontColor(PaseoColors.ACCENT)
             .padding({ left: 10, right: 4, top: 6, bottom: 6 })
             .onClick(() => {
               this.undoLastArchive();
@@ -7530,11 +7566,12 @@ struct Index {
         .width('92%')
         .constraintSize({ maxWidth: 480 })
         .margin({ bottom: this.safeBottom + 12 })
-        .padding({ left: 14, right: 12, top: 10, bottom: 10 })
-        .borderRadius(PaseoRadius.MD)
-        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-        .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-        .shadow({ radius: 14, color: 'rgba(0,0,0,0.35)', offsetY: 4 })
+        .padding({ left: 16, right: 14, top: 12, bottom: 12 })
+        .borderRadius(PaseoRadius.LG)
+        .backgroundColor(PaseoColors.BG_GLASS)
+        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+        .border({ width: 0.5, color: PaseoColors.BORDER_STRONG })
+        .shadow({ radius: 22, color: 'rgba(0,0,0,0.48)', offsetY: 6 })
       }
       }
       .width('100%')
@@ -7596,11 +7633,12 @@ struct Index {
       .width('94%')
       .constraintSize({ maxWidth: 520 })
       .margin({ bottom: this.safeBottom + 12 })
-      .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+      .padding({ left: 16, right: 14, top: 12, bottom: 12 })
       .borderRadius(PaseoRadius.LG)
-      .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-      .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-      .shadow({ radius: 18, color: 'rgba(0,0,0,0.45)', offsetY: 6 })
+      .backgroundColor(PaseoColors.BG_GLASS)
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+      .border({ width: 0.5, color: PaseoColors.BORDER_STRONG })
+      .shadow({ radius: 22, color: 'rgba(0,0,0,0.52)', offsetY: 6 })
     }
 
     // 全应用可拖动贴边会话悬浮球（替代原顶部应用内灵动岛）

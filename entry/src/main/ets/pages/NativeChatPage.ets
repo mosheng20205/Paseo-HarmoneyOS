@@ -4111,14 +4111,15 @@ export struct NativeChatPage {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeBottomSheet();
         })
@@ -4273,14 +4274,15 @@ export struct NativeChatPage {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeBottomSheet();
         })
@@ -4383,14 +4385,15 @@ export struct NativeChatPage {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeBottomSheet();
         })
@@ -4482,14 +4485,15 @@ export struct NativeChatPage {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeBottomSheet();
         })
@@ -4618,14 +4622,15 @@ export struct NativeChatPage {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeBottomSheet();
         })
@@ -4799,14 +4804,15 @@ export struct NativeChatPage {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeBottomSheet();
         })
@@ -5186,14 +5192,15 @@ export struct NativeChatPage {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeBottomSheet();
         })
@@ -5274,14 +5281,15 @@ export struct NativeChatPage {
 
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
+            .fontSize(14)
             .fontColor([PaseoColors.TEXT_SECONDARY])
         }
-        .width(34)
-        .height(34)
+        .width(30)
+        .height(30)
         .justifyContent(FlexAlign.Center)
         .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
         .onClick(() => {
           this.closeBottomSheet();
         })
@@ -5793,10 +5801,11 @@ export struct NativeChatPage {
         if (!this.showActiveSheet || this.activeSheetType !== 'permissions') {
           Text('全屏查看')
             .fontSize(11)
+            .fontWeight(FontWeight.Medium)
             .fontColor(PaseoColors.WARNING_TEXT)
-            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-            .borderRadius(6)
-            .backgroundColor('#3A280E')
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor('#3D2A0D')
             .onClick(() => {
               this.openBottomSheet('permissions');
             })
@@ -5834,15 +5843,15 @@ export struct NativeChatPage {
           ForEach(req.actions, (act: PermissionActionOption) => {
             Button(act.label)
               .layoutWeight(1)
-              .height(40)
-              .fontSize(13)
+              .height(42)
+              .fontSize(14)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
-              .borderRadius(PaseoRadius.SM)
+              .borderRadius(PaseoRadius.MD)
               .backgroundColor(
                 act.behavior === 'deny' || act.variant === 'danger'
                   ? PaseoColors.DANGER_SOLID
-                  : (act.variant === 'secondary' ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.SUCCESS_BORDER)
+                  : (act.variant === 'secondary' ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.SUCCESS)
               )
               .onClick(() => {
                 const bh: 'allow' | 'deny' = act.behavior === 'deny' ? 'deny' : 'allow';
@@ -5855,24 +5864,23 @@ export struct NativeChatPage {
         Row({ space: 10 }) {
           Button('拒绝')
             .layoutWeight(1)
-            .height(40)
-            .fontSize(13)
+            .height(42)
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .fontColor(PaseoColors.DANGER_TEXT)
             .backgroundColor(PaseoColors.DANGER_BG)
-            .border({ width: 1, color: PaseoColors.DANGER_BORDER })
-            .borderRadius(PaseoRadius.SM)
+            .borderRadius(PaseoRadius.MD)
             .onClick(() => {
               this.submitPermission(req, 'deny');
             })
           Button('允许执行')
             .layoutWeight(1)
-            .height(40)
-            .fontSize(13)
+            .height(42)
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .fontColor('#FFFFFF')
-            .backgroundColor(PaseoColors.SUCCESS_BORDER)
-            .borderRadius(PaseoRadius.SM)
+            .backgroundColor(PaseoColors.SUCCESS)
+            .borderRadius(PaseoRadius.MD)
             .onClick(() => {
               this.submitPermission(req, 'allow');
             })
@@ -5881,10 +5889,10 @@ export struct NativeChatPage {
       }
     }
     .width('100%')
-    .padding(14)
-    .borderRadius(PaseoRadius.MD)
+    .padding(15)
+    .borderRadius(PaseoRadius.LG)
     .backgroundColor(PaseoColors.WARNING_BG)
-    .border({ width: 1, color: PaseoColors.WARNING_BORDER })
+    .border({ width: 0.8, color: PaseoColors.WARNING_BORDER })
   }
 
   @Builder
@@ -6084,11 +6092,10 @@ export struct NativeChatPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(PaseoColors.ACCENT_TEXT)
         }
-        .height(34)
-        .padding({ left: 12, right: 12 })
-        .borderRadius(PaseoRadius.SM)
+        .height(32)
+        .padding({ left: 13, right: 13 })
+        .borderRadius(PaseoRadius.PILL)
         .backgroundColor(PaseoColors.ACCENT_SOFT)
-        .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
         .onClick(() => {
           this.fillPromptSuggestion();
         })
@@ -6102,14 +6109,10 @@ export struct NativeChatPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(this.promptSuggestionCopied ? PaseoColors.SUCCESS_TEXT : PaseoColors.TEXT_PRIMARY)
         }
-        .height(34)
-        .padding({ left: 12, right: 12 })
-        .borderRadius(PaseoRadius.SM)
+        .height(32)
+        .padding({ left: 13, right: 13 })
+        .borderRadius(PaseoRadius.PILL)
         .backgroundColor(this.promptSuggestionCopied ? PaseoColors.SUCCESS_BG : PaseoColors.BG_CARD_ELEVATED)
-        .border({
-          width: 1,
-          color: this.promptSuggestionCopied ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_DEFAULT
-        })
         .onClick(() => {
           this.copyPromptSuggestion();
         })
@@ -6124,9 +6127,9 @@ export struct NativeChatPage {
             .fontWeight(FontWeight.Medium)
             .fontColor('#FFFFFF')
         }
-        .height(34)
+        .height(32)
         .padding({ left: 14, right: 14 })
-        .borderRadius(PaseoRadius.SM)
+        .borderRadius(PaseoRadius.PILL)
         .backgroundColor(this.isSending ? PaseoColors.BG_COMPOSER_DISABLED : PaseoColors.ACCENT_BG)
         .enabled(!this.isSending)
         .onClick(() => {
@@ -6139,10 +6142,9 @@ export struct NativeChatPage {
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')
-    .padding(12)
-    .borderRadius(PaseoRadius.MD)
+    .padding(14)
+    .borderRadius(PaseoRadius.LG)
     .backgroundColor(PaseoColors.BG_CARD)
-    .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
   }
 
   @Builder
@@ -6183,9 +6185,9 @@ export struct NativeChatPage {
           }
         }
         .alignItems(HorizontalAlign.Start)
-        .constraintSize({ maxWidth: '85%' })
-        .padding({ left: 14, right: 14, top: 11, bottom: 11 })
-        .borderRadius({ topLeft: 16, topRight: 5, bottomLeft: 16, bottomRight: 16 })
+        .constraintSize({ maxWidth: '84%' })
+        .padding({ left: 15, right: 15, top: 11, bottom: 11 })
+        .borderRadius({ topLeft: 20, topRight: 20, bottomLeft: 20, bottomRight: 6 })
         .backgroundColor(PaseoColors.ACCENT_BG)
         .onClick(() => {
           this.copyContent(item.text);
@@ -6226,21 +6228,20 @@ export struct NativeChatPage {
           }
         })
 
-        // 底部左侧快捷操作栏（复制 + 分叉到新标签页/新工作区，对齐 Paseo 官方交互）
-        Row({ space: 6 }) {
+        // 底部左侧快捷操作栏（Apple iOS 无框胶囊操作）
+        Row({ space: 8 }) {
           Row({ space: 4 }) {
             SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
-              .fontSize(13)
-              .fontColor([PaseoColors.TEXT_MUTED])
+              .fontSize(12)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
             Text('复制')
-              .fontSize(11)
-              .fontColor(PaseoColors.TEXT_MUTED)
+              .fontSize(12)
+              .fontColor(PaseoColors.TEXT_SECONDARY)
           }
           .height(28)
-          .padding({ left: 8, right: 9 })
-          .borderRadius(PaseoRadius.SM)
-          .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
-          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .padding({ left: 10, right: 10 })
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
           .accessibilityText('复制此回复')
           .onClick(() => {
             this.copyContent(item.text);
@@ -6249,35 +6250,34 @@ export struct NativeChatPage {
           Row({ space: 4 }) {
             if (this.forkingItemKey === item.key) {
               LoadingProgress()
-                .width(13)
-                .height(13)
+                .width(12)
+                .height(12)
                 .color(PaseoColors.TEAL_TEXT)
             } else {
               SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
-                .fontSize(13)
+                .fontSize(12)
                 .fontColor([PaseoColors.TEAL_TEXT])
             }
             Text(this.forkingItemKey === item.key ? '分叉中…' : '分叉')
-              .fontSize(11)
+              .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.TEAL_TEXT)
           }
           .height(28)
-          .padding({ left: 8, right: 9 })
-          .borderRadius(PaseoRadius.SM)
-          .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
-          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .padding({ left: 10, right: 10 })
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
           .accessibilityText('分叉此回复到新标签页或新工作区')
           .bindMenu(this.forkTurnMenuBuilder(item), {
             placement: Placement.BottomLeft,
             backgroundColor: PaseoColors.BG_CARD,
-            backgroundBlurStyle: BlurStyle.NONE
+            backgroundBlurStyle: BlurStyle.COMPONENT_THICK
           })
 
           if (this.getTurnFooterLabel(item.key).length > 0) {
             Text(this.getTurnFooterLabel(item.key))
               .fontSize(11)
-              .fontColor(PaseoColors.TEXT_MUTED)
+              .fontColor(PaseoColors.TEXT_SUBTLE)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .padding({ left: 4, right: 4, top: 6, bottom: 6 })
@@ -6292,10 +6292,9 @@ export struct NativeChatPage {
         .padding({ top: 2 })
       }
       .width('100%')
-      .padding({ left: 14, right: 14, top: 12, bottom: 11 })
+      .padding({ left: 16, right: 16, top: 14, bottom: 13 })
       .borderRadius(PaseoRadius.LG)
       .backgroundColor(PaseoColors.BG_CARD)
-      .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
     } else if (item.kind === 'reasoning') {
       Column({ space: 6 }) {
         Row({ space: 6 }) {
@@ -7362,9 +7361,11 @@ export struct NativeChatPage {
       }
     }
     .width('100%')
-    .borderRadius(PaseoRadius.MD)
-    .backgroundColor(PaseoColors.BG_CARD)
-    .border({ width: 1, color: PaseoColors.BORDER_STRONG })
+    .borderRadius(PaseoRadius.LG)
+    .backgroundColor(PaseoColors.BG_GLASS)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+    .border({ width: 0.5, color: PaseoColors.BORDER_DEFAULT })
+    .shadow({ radius: 22, color: 'rgba(0,0,0,0.48)', offsetY: -4 })
   }
 
   @Builder
@@ -7493,20 +7494,21 @@ export struct NativeChatPage {
         }
 
         Button('关闭')
-          .height(34)
+          .height(32)
           .fontSize(13)
+          .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
-          .backgroundColor(PaseoColors.BG_CARD)
-          .border({ width: 1, color: PaseoColors.BORDER_STRONG })
-          .borderRadius(PaseoRadius.SM)
-          .padding({ left: 12, right: 12 })
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .borderRadius(PaseoRadius.PILL)
+          .padding({ left: 14, right: 14 })
           .onClick(() => {
             this.closeImagePreview();
           })
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: this.safeTop + 10, bottom: 12 })
-      .backgroundColor('#9904070D')
+      .backgroundColor('#B3000000')
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
 
       if (!this.previewLoading && this.previewErrorText.length === 0 && this.previewImageUri.length > 0) {
         Column({ space: 10 }) {
@@ -7532,8 +7534,8 @@ export struct NativeChatPage {
               .fontColor(PaseoColors.TEXT_SECONDARY)
               .padding({ left: 12, right: 12, top: 8, bottom: 8 })
               .borderRadius(PaseoRadius.PILL)
-              .backgroundColor('#CC0B1220')
-              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+              .backgroundColor(PaseoColors.BG_GLASS)
+              .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
           }
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
@@ -7552,21 +7554,22 @@ export struct NativeChatPage {
     NavDestination() {
       Stack({ alignContent: Alignment.Bottom }) {
         Column() {
-          // 紧凑顶部导航区：默认单行主栏（最大化聊天阅读区），点击展开按钮按需显示标签栏与控制条
-          Column({ space: 7 }) {
-            // 第一行：返回 + 会话标题与紧凑状态 + 展开控制条按钮 + 更多操作按钮
-            Row({ space: 8 }) {
+          // Apple iOS 顶部导航栏（毛玻璃质感 + 圆形按钮 + 0.5vp 发丝分隔线）
+          Column({ space: 8 }) {
+            // 第一行：iOS 圆形返回 + 会话标题与状态 + 圆形控制栏/更多按钮
+            Row({ space: 10 }) {
               Row() {
                 SymbolGlyph($r('sys.symbol.chevron_left'))
-                  .fontSize(18)
-                  .fontColor([PaseoColors.TEXT_PRIMARY])
+                  .fontSize(17)
+                  .fontColor([PaseoColors.ACCENT])
               }
-              .width(36)
-              .height(36)
+              .width(34)
+              .height(34)
               .justifyContent(FlexAlign.Center)
-              .borderRadius(PaseoRadius.MD)
+              .borderRadius(PaseoRadius.PILL)
               .backgroundColor(PaseoColors.BG_CARD)
-              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+              .responseRegion({ x: -5, y: -5, width: 44, height: 44 })
+              .accessibilityText('返回工作区列表')
               .onClick(() => {
                 this.pathStack.pop();
               })
@@ -7594,8 +7597,8 @@ export struct NativeChatPage {
                       ? `${this.getSessionSubtitle()} · ${this.agent ? this.agent.getCurrentModeLabel() : ''}`
                       : (this.agent ? `${this.agent.getCurrentModeLabel()} · ${this.getProviderChipLabel()}` : this.getStatusLabel())
                   )
-                    .fontSize(11)
-                    .fontColor(PaseoColors.TEXT_MUTED)
+                    .fontSize(11.5)
+                    .fontColor(PaseoColors.TEXT_SUBTLE)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
@@ -7608,44 +7611,43 @@ export struct NativeChatPage {
                 this.showChatControls = !this.showChatControls;
               })
 
-              // 折叠/展开控制栏按钮（模型、权限、新建标签/会话）
+              // Apple iOS 圆形折叠/展开控制栏按钮
               Row() {
                 SymbolGlyph($r('sys.symbol.slider_horizontal_2'))
-                  .fontSize(16)
-                  .fontColor([this.showChatControls ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY])
+                  .fontSize(15)
+                  .fontColor([this.showChatControls ? '#FFFFFF' : PaseoColors.TEXT_PRIMARY])
               }
-              .width(36)
-              .height(36)
+              .width(34)
+              .height(34)
               .justifyContent(FlexAlign.Center)
-              .borderRadius(PaseoRadius.MD)
+              .borderRadius(PaseoRadius.PILL)
               .backgroundColor(this.showChatControls ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-              .border({
-                width: 1,
-                color: this.showChatControls ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE
-              })
+              .responseRegion({ x: -5, y: -5, width: 44, height: 44 })
+              .accessibilityText('展开或收起会话控制条')
               .onClick(() => {
                 this.showChatControls = !this.showChatControls;
               })
 
-              // 更多操作（重命名会话/标签、始终展开推理、置顶、Web 版）
+              // Apple iOS 圆形更多操作按钮
               Row() {
                 SymbolGlyph($r('sys.symbol.more'))
-                  .fontSize(17)
-                  .fontColor([PaseoColors.TEXT_SECONDARY])
+                  .fontSize(16)
+                  .fontColor([PaseoColors.TEXT_PRIMARY])
               }
-              .width(36)
-              .height(36)
+              .width(34)
+              .height(34)
               .justifyContent(FlexAlign.Center)
-              .borderRadius(PaseoRadius.MD)
+              .borderRadius(PaseoRadius.PILL)
               .backgroundColor(PaseoColors.BG_CARD)
-              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+              .responseRegion({ x: -5, y: -5, width: 44, height: 44 })
+              .accessibilityText('更多会话操作与显示设置')
               .onClick(() => {
                 this.openChatMoreSheet();
               })
             }
             .width('100%')
 
-            // 多标签栏：仅当存在多个标签或手动展开控制栏时展示，单标签阅读时零占用
+            // 多标签栏：Apple iOS 无框胶囊标签页
             if (this.siblingAgents.length > 1 || this.showChatControls) {
               Row({ space: 6 }) {
                 Scroll() {
@@ -7667,7 +7669,7 @@ export struct NativeChatPage {
                         }
                         .height('100%')
                         .alignItems(VerticalAlign.Center)
-                        .padding({ left: 10, right: 2 })
+                        .padding({ left: 11, right: 2 })
                         .onClick(() => {
                           this.switchToAgentId(ag.id);
                         })
@@ -7697,11 +7699,11 @@ export struct NativeChatPage {
                       }
                       .height(30)
                       .alignItems(VerticalAlign.Center)
-                      .borderRadius(PaseoRadius.SM)
-                      .backgroundColor(ag.id === this.currentAgentId ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.BG_CARD_SUBTLE)
+                      .borderRadius(PaseoRadius.PILL)
+                      .backgroundColor(ag.id === this.currentAgentId ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.BG_CARD)
                       .border({
-                        width: 1,
-                        color: ag.id === this.currentAgentId ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE
+                        width: ag.id === this.currentAgentId ? 0.8 : 0,
+                        color: ag.id === this.currentAgentId ? PaseoColors.ACCENT : Color.Transparent
                       })
                     }, (ag: AgentSummary, idx: number) => `${ag.id}_${idx}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.title}_${this.closingAgentId === ag.id}`)
                   }
@@ -7716,15 +7718,14 @@ export struct NativeChatPage {
                     .fontSize(12)
                     .fontColor([PaseoColors.TEAL_TEXT])
                   Text('新标签')
-                    .fontSize(11)
+                    .fontSize(12)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(PaseoColors.TEAL_TEXT)
                 }
                 .height(30)
-                .padding({ left: 8, right: 9 })
-                .borderRadius(PaseoRadius.SM)
+                .padding({ left: 10, right: 11 })
+                .borderRadius(PaseoRadius.PILL)
                 .backgroundColor(PaseoColors.TEAL_BG)
-                .border({ width: 1, color: PaseoColors.TEAL_BORDER })
                 .onClick(() => {
                   this.openNewTabSheet();
                 })
@@ -7884,9 +7885,9 @@ export struct NativeChatPage {
             }
           }
           .width('100%')
-          .padding({ left: 12, right: 12, top: this.safeTop + this.islandInsetTop + 6, bottom: 8 })
-          .backgroundColor(PaseoColors.BG_SURFACE)
-          .border({ width: { bottom: 1 }, color: PaseoColors.BORDER_SUBTLE })
+          .padding({ left: 14, right: 14, top: this.safeTop + this.islandInsetTop + 6, bottom: 9 })
+          .backgroundColor('#0D0D0F')
+          .border({ width: { bottom: 0.5 }, color: PaseoColors.SEPARATOR })
 
           // 粘性权限审批区（多条并发审批时限高滚动，避免挤出时间线与输入框）
           if (this.pendingPermissions.length > 0) {
@@ -8694,14 +8695,14 @@ export struct NativeChatPage {
             .borderRadius(PaseoRadius.COMPOSER)
             .backgroundColor(PaseoColors.BG_COMPOSER)
             .border({
-              width: 1,
+              width: this.isComposerFocused ? 1 : 0.5,
               color: this.isComposerFocused ? PaseoColors.BORDER_COMPOSER_FOCUS : PaseoColors.BORDER_DEFAULT
             })
             .shadow({
-              radius: 16,
-              color: '#4D000000',
+              radius: 20,
+              color: '#59000000',
               offsetX: 0,
-              offsetY: -2
+              offsetY: -3
             })
           }
           .width('100%')
@@ -8753,11 +8754,12 @@ export struct NativeChatPage {
           .width('92%')
           .constraintSize({ maxWidth: 480 })
           .margin({ bottom: this.keyboardHeight > 0 ? 124 : (this.safeBottom + 148) })
-          .padding({ left: 14, right: 12, top: 10, bottom: 10 })
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-          .shadow({ radius: 14, color: 'rgba(0,0,0,0.35)', offsetY: 4 })
+          .padding({ left: 16, right: 14, top: 12, bottom: 12 })
+          .borderRadius(PaseoRadius.LG)
+          .backgroundColor(PaseoColors.BG_GLASS)
+          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+          .border({ width: 0.5, color: PaseoColors.BORDER_STRONG })
+          .shadow({ radius: 22, color: 'rgba(0,0,0,0.48)', offsetY: 6 })
         }
 
         if (this.previewImageUri.length > 0 || this.previewImageSource.length > 0) {

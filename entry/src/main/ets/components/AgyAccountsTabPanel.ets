@@ -1222,12 +1222,12 @@ export struct AgyAccountsTabPanel {
       .width('100%')
     }
     .width('100%')
-    .padding(14)
+    .padding(16)
     .borderRadius(PaseoRadius.LG)
     .backgroundColor(PaseoColors.BG_CARD)
     .border({
-      width: 1,
-      color: account.active ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_SUBTLE
+      width: account.active ? 0.8 : 0,
+      color: account.active ? PaseoColors.SUCCESS_BORDER : Color.Transparent
     })
   }
 
@@ -1530,55 +1530,51 @@ export struct AgyAccountsTabPanel {
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
 
-              // 已使用 / 剩余 分段切换
+              // Apple iOS UISegmentedControl 已使用 / 剩余 分段切换
               Row({ space: 2 }) {
                 Text('已使用')
-                  .fontSize(11)
+                  .fontSize(12)
                   .fontWeight(this.displayMode === 'used' ? FontWeight.Medium : FontWeight.Normal)
                   .fontColor(this.displayMode === 'used' ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
-                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                  .borderRadius(6)
-                  .backgroundColor(this.displayMode === 'used' ? PaseoColors.BG_CARD : Color.Transparent)
+                  .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+                  .borderRadius(7)
+                  .backgroundColor(this.displayMode === 'used' ? PaseoColors.BG_SEGMENT_ACTIVE : Color.Transparent)
                   .onClick(() => {
                     this.changeDisplayMode('used');
                   })
 
                 Text('剩余')
-                  .fontSize(11)
+                  .fontSize(12)
                   .fontWeight(this.displayMode === 'remaining' ? FontWeight.Medium : FontWeight.Normal)
                   .fontColor(this.displayMode === 'remaining' ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
-                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                  .borderRadius(6)
-                  .backgroundColor(this.displayMode === 'remaining' ? PaseoColors.BG_CARD : Color.Transparent)
+                  .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+                  .borderRadius(7)
+                  .backgroundColor(this.displayMode === 'remaining' ? PaseoColors.BG_SEGMENT_ACTIVE : Color.Transparent)
                   .onClick(() => {
                     this.changeDisplayMode('remaining');
                   })
               }
               .padding(2)
-              .borderRadius(8)
-              .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+              .borderRadius(9)
+              .backgroundColor(PaseoColors.BG_SEGMENT_TRACK)
 
-              // 设置按钮
+              // Apple iOS 圆形设置按钮
               Row() {
                 SymbolGlyph($r('sys.symbol.gearshape'))
                   .fontSize(15)
-                  .fontColor([this.showSettingsPanel ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_MUTED])
+                  .fontColor([this.showSettingsPanel ? '#FFFFFF' : PaseoColors.TEXT_PRIMARY])
               }
               .width(32)
               .height(32)
               .justifyContent(FlexAlign.Center)
-              .borderRadius(PaseoRadius.SM)
-              .backgroundColor(this.showSettingsPanel ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD)
-              .border({
-                width: 1,
-                color: this.showSettingsPanel ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE
-              })
+              .borderRadius(PaseoRadius.PILL)
+              .backgroundColor(this.showSettingsPanel ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
+              .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
               .onClick(() => {
                 this.showSettingsPanel = !this.showSettingsPanel;
               })
 
-              // 刷新按钮（通过电脑主机 Clash 代理刷新实时额度）
+              // Apple iOS 胶囊刷新按钮（通过电脑主机 Clash 代理刷新实时额度）
               Row({ space: 4 }) {
                 if (this.isRefreshingQuota) {
                   LoadingProgress()
@@ -1595,15 +1591,14 @@ export struct AgyAccountsTabPanel {
                     .fontColor([PaseoColors.DANGER])
                 }
                 Text(this.isRefreshingQuota ? '刷新中' : '刷新')
-                  .fontSize(11)
+                  .fontSize(12)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.isRefreshingQuota ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_PRIMARY)
               }
               .height(32)
-              .padding({ left: 9, right: 9 })
-              .borderRadius(PaseoRadius.SM)
+              .padding({ left: 11, right: 11 })
+              .borderRadius(PaseoRadius.PILL)
               .backgroundColor(PaseoColors.BG_CARD)
-              .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
               .opacity(this.isRefreshingQuota ? 0.7 : 1)
               .onClick(() => {
                 this.triggerQuotaRefresh(false);

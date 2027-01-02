@@ -188,7 +188,7 @@ export struct NativeImageView {
           if (this.alt.length > 0 && this.alt !== 'Image') {
             Text(this.alt)
               .fontSize(11)
-              .fontColor('#94A3B8')
+              .fontColor(PaseoColors.TEXT_MUTED)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
@@ -198,10 +198,10 @@ export struct NativeImageView {
             LoadingProgress()
               .width(20)
               .height(20)
-              .color('#3B82F6')
+              .color(PaseoColors.ACCENT)
             Text(this.alt.length > 0 ? `正在加载图片 (${this.alt})...` : '正在加载图片...')
               .fontSize(12)
-              .fontColor('#94A3B8')
+              .fontColor(PaseoColors.TEXT_MUTED)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
@@ -212,19 +212,18 @@ export struct NativeImageView {
           .justifyContent(FlexAlign.Center)
           .borderRadius(PaseoRadius.MD)
           .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
-          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
         } else {
           Row({ space: 8 }) {
             Column({ space: 3 }) {
               Text(this.alt.length > 0 ? `图片无法显示：${this.alt}` : '图片无法显示')
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#FCA5A5')
+                .fontColor(PaseoColors.DANGER_TEXT)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               Text(this.errorMessage.length > 0 ? this.errorMessage : '点击重试')
                 .fontSize(11)
-                .fontColor('#94A3B8')
+                .fontColor(PaseoColors.TEXT_MUTED)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
@@ -233,16 +232,17 @@ export struct NativeImageView {
 
             Text('重试')
               .fontSize(12)
-              .fontColor('#60A5FA')
-              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-              .borderRadius(6)
-              .backgroundColor('#172554')
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+              .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+              .borderRadius(PaseoRadius.PILL)
+              .backgroundColor(PaseoColors.ACCENT_SOFT)
           }
           .width('100%')
           .padding(12)
-          .borderRadius(10)
-          .backgroundColor('#1B1521')
-          .border({ width: 1, color: '#451A1A' })
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.DANGER_BG)
+          .border({ width: 0.6, color: PaseoColors.DANGER_BORDER })
           .onClick(() => {
             this.startLoad(true);
           })

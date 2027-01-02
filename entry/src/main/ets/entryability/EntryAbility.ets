@@ -240,7 +240,7 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, TAG, 'setWindowLayoutFullScreen failed: %{public}s', err.message);
       });
       try {
-        win.setWindowBackgroundColor('#080C14');
+        win.setWindowBackgroundColor('#000000');
       } catch (bgErr) {
         const err = bgErr as BusinessError;
         hilog.warn(DOMAIN, TAG, 'setWindowBackgroundColor warning: %{public}s', err.message);

@@ -628,23 +628,23 @@ export struct NativeMarkdownView {
           Span(` ${sp.text} `)
             .fontSize(Math.max(12, baseFontSize - 1))
             .fontFamily('monospace')
-            .fontColor('#7DD3FC')
-            .textBackgroundStyle({ color: PaseoColors.BG_CODE, radius: 4 })
+            .fontColor(PaseoColors.TEAL_TEXT)
+            .textBackgroundStyle({ color: PaseoColors.BG_CARD_ELEVATED, radius: 5 })
         } else if (sp.style === 'italic') {
           Span(sp.text)
             .fontSize(baseFontSize)
             .fontStyle(FontStyle.Italic)
-            .fontColor('#CBD5E1')
+            .fontColor(PaseoColors.TEXT_SECONDARY)
         } else if (sp.style === 'strike') {
           Span(sp.text)
             .fontSize(baseFontSize)
-            .fontColor('#94A3B8')
-            .decoration({ type: TextDecorationType.LineThrough, color: '#94A3B8' })
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .decoration({ type: TextDecorationType.LineThrough, color: PaseoColors.TEXT_MUTED })
         } else if (sp.style === 'link') {
           Span(sp.text)
             .fontSize(baseFontSize)
-            .fontColor(sp.isImageLink ? '#38BDF8' : '#60A5FA')
-            .decoration({ type: TextDecorationType.Underline, color: sp.isImageLink ? '#38BDF8' : '#60A5FA' })
+            .fontColor(sp.isImageLink ? PaseoColors.TEAL : PaseoColors.ACCENT)
+            .decoration({ type: TextDecorationType.Underline, color: sp.isImageLink ? PaseoColors.TEAL : PaseoColors.ACCENT })
             .onClick(() => {
               this.handleLinkSpanClick(sp);
             })
@@ -712,7 +712,7 @@ export struct NativeMarkdownView {
       ForEach(parseMarkdownBlocks(this.content), (blk: MdBlock, idx: number) => {
         if (blk.type === 'heading') {
           Row() {
-            this.renderRichText(blk.spans, this.getHeadingFontSize(blk.level), '#F8FAFC', true)
+            this.renderRichText(blk.spans, this.getHeadingFontSize(blk.level), PaseoColors.TEXT_PRIMARY, true)
           }
           .width('100%')
           .padding({ top: idx > 0 ? 4 : 0 })
@@ -722,34 +722,35 @@ export struct NativeMarkdownView {
               Text(blk.lang)
                 .fontSize(11)
                 .fontFamily('monospace')
-                .fontColor(PaseoColors.TEXT_MUTED)
+                .fontColor(PaseoColors.TEXT_SUBTLE)
               Blank()
               Row({ space: 4 }) {
                 SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
                   .fontSize(11)
-                  .fontColor([PaseoColors.ACCENT_TEXT])
+                  .fontColor([PaseoColors.ACCENT])
                 Text('复制')
                   .fontSize(11)
-                  .fontColor(PaseoColors.ACCENT_TEXT)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.ACCENT)
               }
-              .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-              .borderRadius(6)
-              .backgroundColor(PaseoColors.BG_CARD)
+              .padding({ left: 9, right: 9, top: 3, bottom: 3 })
+              .borderRadius(PaseoRadius.PILL)
+              .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
               .onClick(() => {
                 this.copyCode(blk.rawText);
               })
             }
             .width('100%')
-            .padding({ left: 10, right: 8, top: 6, bottom: 6 })
-            .backgroundColor(PaseoColors.BG_SURFACE)
-            .border({ width: { bottom: 1 }, color: PaseoColors.BORDER_SUBTLE })
+            .padding({ left: 12, right: 10, top: 7, bottom: 7 })
+            .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
+            .border({ width: { bottom: 0.5 }, color: PaseoColors.SEPARATOR })
 
             Scroll() {
               Text(blk.rawText)
-                .fontSize(12)
+                .fontSize(12.5)
                 .fontFamily('monospace')
                 .lineHeight(19)
-                .fontColor('#E2E8F0')
+                .fontColor(PaseoColors.TEXT_SECONDARY)
                 .padding(12)
                 .copyOption(CopyOptions.LocalDevice)
             }
@@ -761,7 +762,7 @@ export struct NativeMarkdownView {
           .borderRadius(PaseoRadius.MD)
           .clip(true)
           .backgroundColor(PaseoColors.BG_CODE)
-          .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+          .border({ width: 0.5, color: PaseoColors.BORDER_SUBTLE })
         } else if (blk.type === 'quote') {
           Row({ space: 10 }) {
             Row()
@@ -789,10 +790,10 @@ export struct NativeMarkdownView {
                 Text(entry.marker)
                   .fontSize(14)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor('#60A5FA')
+                  .fontColor(PaseoColors.ACCENT)
                   .margin({ top: 1 })
                 Column({ space: 2 }) {
-                  this.renderRichText(entry.spans, 14, '#F1F5F9')
+                  this.renderRichText(entry.spans, 14.5, PaseoColors.TEXT_PRIMARY)
                   if (entry.images.length > 0) {
                     this.renderInlineImageGallery(entry.images, `li_${idx}_${liIdx}`)
                   }
@@ -814,30 +815,30 @@ export struct NativeMarkdownView {
                   Text(head)
                     .fontSize(12)
                     .fontWeight(FontWeight.Bold)
-                    .fontColor('#F8FAFC')
+                    .fontColor(PaseoColors.TEXT_PRIMARY)
                     .constraintSize({ minWidth: 88, maxWidth: 200 })
-                    .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+                    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
                 }, (head: string, hIdx: number) => `${idx}_th_${hIdx}`)
               }
-              .backgroundColor('#1E293B')
+              .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
 
               ForEach(blk.tableRows, (row: Array<string>, rIdx: number) => {
                 Row({ space: 0 }) {
                   ForEach(row, (cell: string, cIdx: number) => {
                     Text(cell)
                       .fontSize(12)
-                      .fontColor('#CBD5E1')
+                      .fontColor(PaseoColors.TEXT_SECONDARY)
                       .constraintSize({ minWidth: 88, maxWidth: 200 })
-                      .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+                      .padding({ left: 10, right: 10, top: 7, bottom: 7 })
                   }, (cell: string, cIdx: number) => `${idx}_td_${rIdx}_${cIdx}`)
                 }
-                .backgroundColor(rIdx % 2 === 0 ? '#0F1521' : '#131B2A')
-                .border({ width: { top: 1 }, color: '#1E293B' })
+                .backgroundColor(rIdx % 2 === 0 ? PaseoColors.BG_CODE : PaseoColors.BG_CARD_SUBTLE)
+                .border({ width: { top: 0.5 }, color: PaseoColors.SEPARATOR })
               }, (row: Array<string>, rIdx: number) => `${idx}_tr_${rIdx}`)
             }
-            .borderRadius(8)
+            .borderRadius(PaseoRadius.SM)
             .clip(true)
-            .border({ width: 1, color: '#243047' })
+            .border({ width: 0.5, color: PaseoColors.BORDER_DEFAULT })
           }
           .scrollable(ScrollDirection.Horizontal)
           .scrollBar(BarState.Off)
@@ -854,12 +855,13 @@ export struct NativeMarkdownView {
           })
         } else if (blk.type === 'hr') {
           Divider()
-            .color('#243047')
-            .strokeWidth(1)
+            .color(PaseoColors.SEPARATOR)
+            .opacity(0.65)
+            .strokeWidth(0.5)
             .margin({ top: 4, bottom: 4 })
         } else {
           Column({ space: 2 }) {
-            this.renderRichText(blk.spans, 15, '#F1F5F9')
+            this.renderRichText(blk.spans, 15.5, PaseoColors.TEXT_PRIMARY)
             if (blk.inlineImages.length > 0) {
               this.renderInlineImageGallery(blk.inlineImages, `p_${idx}`)
             }

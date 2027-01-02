@@ -138,21 +138,21 @@ export class LiveViewAdapter implements AgentStatusLiveAdapter {
     const contentList: Array<liveViewManager.RichText> = [
       {
         text: detail,
-        textColor: '#FFCBD5E1'
+        textColor: '#FFC7C7CC'
       }
     ];
     const progressLayout: liveViewManager.ProgressLayout = {
       layoutType: liveViewManager.LayoutType.LAYOUT_TYPE_PROGRESS,
       progress: progress,
-      color: '#FF2563EB',
-      backgroundColor: '#FF1E293B'
+      color: '#FF0A84FF',
+      backgroundColor: '#FF1C1C1E'
     };
     const capsule: liveViewManager.ProgressCapsule = {
       type: liveViewManager.CapsuleType.CAPSULE_TYPE_PROGRESS,
       status: 1,
       max: 100,
       progress: progress,
-      backgroundColor: '#FF2563EB'
+      backgroundColor: '#FF0A84FF'
     };
 
     const liveView: liveViewManager.LiveView = {
@@ -411,13 +411,13 @@ export class DynamicIslandLiveSync {
     const capsuleTitle = needApprovalCount > 0
       ? `待审批 ${needApprovalCount}`
       : (runningCount > 1 ? `${items.length} 进行中` : '进行中');
-    const capsuleBg = needApprovalCount > 0 ? '#FFD97706' : '#FF2563EB';
+    const capsuleBg = needApprovalCount > 0 ? '#FFFF9F0A' : '#FF0A84FF';
     const clickAction = await DynamicIslandLiveSync.createIslandWantAgent(ctx, lead.agentId, lead.title);
 
     const contentList: Array<liveViewManager.RichText> = [
       {
         text: detailParts.join(' '),
-        textColor: '#FFCBD5E1'
+        textColor: '#FFC7C7CC'
       }
     ];
     const pickupLayout: liveViewManager.PickupLayout = {
@@ -469,7 +469,7 @@ export class DynamicIslandLiveSync {
       status: -1,
       icon: 'live_paseo.png',
       title: '已完成',
-      backgroundColor: '#FF1E293B'
+      backgroundColor: '#FF1C1C1E'
     };
     const liveView: liveViewManager.LiveView = {
       id: ISLAND_LIVE_VIEW_ID,
@@ -482,7 +482,7 @@ export class DynamicIslandLiveSync {
           content: [
             {
               text: '所有进行中会话已结束',
-              textColor: '#FF94A3B8'
+              textColor: '#FF8E8E93'
             }
           ],
           keepTime: 0,

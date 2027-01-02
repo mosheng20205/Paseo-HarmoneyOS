@@ -582,26 +582,26 @@ export struct FloatingSessionOrbOverlay {
     if (unreadCount > 0) {
       return PaseoColors.SUCCESS_BORDER;
     }
-    return PaseoColors.BORDER_DEFAULT;
+    return 'rgba(255, 255, 255, 0.18)';
   }
 
   private getOrbBackgroundColor(runningCount: number, unreadCount: number, needsInputCount: number, failedCount: number): string {
     if (this.isDragging) {
-      return '#172338';
+      return '#D92C2C2E';
     }
     if (needsInputCount > 0) {
-      return '#221A0E';
+      return '#E62B1F0B';
     }
     if (runningCount > 0) {
-      return '#111D35';
+      return '#E6142030';
     }
     if (failedCount > 0) {
-      return '#231317';
+      return '#E62C1414';
     }
     if (unreadCount > 0) {
-      return '#0C2418';
+      return '#E60E2917';
     }
-    return '#131C2D';
+    return '#CC1C1C1E';
   }
 
   private getOrbOpacity(runningCount: number, unreadCount: number): number {
@@ -609,15 +609,15 @@ export struct FloatingSessionOrbOverlay {
       return 1;
     }
     if (runningCount === 0 && unreadCount === 0) {
-      return 0.42;
+      return 0.56;
     }
-    return 0.94;
+    return 0.96;
   }
 
   @Builder
   private floatingOrbView() {
     Stack({ alignContent: Alignment.Center }) {
-      // 主圆形悬浮按钮（50×50vp，配合外层 60×60vp 热区满足移动端 >=48vp 触控规范）
+      // Apple iOS AssistiveTouch 毛玻璃悬浮球（50×50vp，配合外层 60×60vp 热区满足 >=48vp 触控规范）
       Stack({ alignContent: Alignment.Center }) {
         if (this.runningCount > 0) {
           SessionStatusIndicator({
@@ -634,8 +634,8 @@ export struct FloatingSessionOrbOverlay {
             .fontColor([PaseoColors.STATUS_SUCCESS])
         } else {
           SymbolGlyph($r('sys.symbol.rectangle_stack'))
-            .fontSize(20)
-            .fontColor([PaseoColors.TEXT_SECONDARY])
+            .fontSize(19)
+            .fontColor([PaseoColors.TEXT_PRIMARY])
         }
       }
       .width(ORB_VISUAL_SIZE_VP)
@@ -644,19 +644,18 @@ export struct FloatingSessionOrbOverlay {
       .backgroundColor(
         this.getOrbBackgroundColor(this.runningCount, this.unreadCount, this.needsInputCount, this.failedCount)
       )
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
       .border({
-        width: this.isDragging ? 1.5 : 1.2,
+        width: this.isDragging ? 1.2 : 0.6,
         color: this.getOrbBorderColor(this.runningCount, this.unreadCount, this.needsInputCount, this.failedCount)
       })
       .shadow({
-        radius: this.isDragging ? 22 : 16,
-        color: 'rgba(0, 0, 0, 0.62)',
+        radius: this.isDragging ? 24 : 18,
+        color: 'rgba(0, 0, 0, 0.58)',
         offsetY: this.isDragging ? 8 : 5
       })
 
-      // 右上角主数字徽章：
-      // - 有已完成未读时优先显示未读数（含出错用红色，否则绿色）
-      // - 无未读但有运行中时显示运行数（含待审批用琥珀黄，否则科技蓝）
+      // 右上角主数字徽章（Apple Notification Badge）
       if (this.unreadCount > 0) {
         Text(this.formatBadgeNumber(this.unreadCount))
           .fontSize(10)
@@ -667,7 +666,7 @@ export struct FloatingSessionOrbOverlay {
           .height(18)
           .padding({ left: 5, right: 5 })
           .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(this.failedCount > 0 ? PaseoColors.DANGER_SOLID : '#16A34A')
+          .backgroundColor(this.failedCount > 0 ? PaseoColors.DANGER_SOLID : PaseoColors.SUCCESS)
           .border({ width: 1.5, color: PaseoColors.BG_CANVAS })
           .position({ x: ORB_BOX_SIZE_VP - 21, y: 1 })
       } else if (this.runningCount > 0) {
@@ -869,28 +868,28 @@ export struct FloatingSessionOrbOverlay {
       .layoutWeight(1)
 
       SymbolGlyph($r('sys.symbol.chevron_right'))
-        .fontSize(13)
-        .fontColor([PaseoColors.TEXT_SUBTLE])
+        .fontSize(12)
+        .fontColor([PaseoColors.CHEVRON])
         .flexShrink(0)
     }
     .width('100%')
-    .constraintSize({ minHeight: 56 })
-    .padding({ left: 12, right: 10, top: 10, bottom: 10 })
-    .borderRadius(PaseoRadius.MD)
+    .constraintSize({ minHeight: 58 })
+    .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+    .borderRadius(PaseoRadius.LG)
     .backgroundColor(
       entry.bucket === 'needs_input'
         ? PaseoColors.WARNING_BG
         : (entry.bucket === 'failed'
-          ? '#1E1114'
+          ? PaseoColors.DANGER_BG
           : (entry.agentId.length > 0 && this.currentViewingAgentId === entry.agentId ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.BG_CARD))
     )
     .border({
-      width: 1,
+      width: (entry.bucket === 'needs_input' || entry.bucket === 'failed' || (entry.agentId.length > 0 && this.currentViewingAgentId === entry.agentId)) ? 0.8 : 0,
       color: entry.bucket === 'needs_input'
         ? PaseoColors.WARNING_BORDER
         : (entry.bucket === 'failed'
           ? PaseoColors.DANGER_BORDER
-          : (entry.agentId.length > 0 && this.currentViewingAgentId === entry.agentId ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE))
+          : (entry.agentId.length > 0 && this.currentViewingAgentId === entry.agentId ? PaseoColors.ACCENT : Color.Transparent))
     })
     .onClick(() => {
       this.handleSelectSession(entry);
@@ -904,20 +903,20 @@ export struct FloatingSessionOrbOverlay {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('rgba(3, 6, 12, 0.72)')
+        .backgroundColor('rgba(0, 0, 0, 0.68)')
         .onClick(() => {
           this.toggleExpanded(false);
         })
 
-      // 速览面板主体（手机端底部拇指友好浮卡，平板/折叠屏居中卡片）
+      // Apple iOS 速览毛玻璃弹层
       Column({ space: 12 }) {
-        // 顶部把手提示
+        // iOS Grabber 顶部把手
         Row()
           .width(36)
-          .height(4)
-          .borderRadius(2)
+          .height(5)
+          .borderRadius(3)
           .backgroundColor(PaseoColors.BORDER_STRONG)
-          .margin({ top: 10 })
+          .margin({ top: 9 })
 
         // 标题栏
         Row({ space: 10 }) {
@@ -995,57 +994,55 @@ export struct FloatingSessionOrbOverlay {
         .width('100%')
         .padding({ left: 16, right: 16 })
 
-        // 过滤切换胶囊：全部待看 / 运行中 / 已完成未读
+        // Apple iOS 无框过滤切换胶囊：全部待看 / 运行中 / 已完成未读
         Row({ space: 8 }) {
           Row({ space: 5 }) {
             Text('全部待看')
-              .fontSize(12)
+              .fontSize(13)
               .fontWeight(this.filterTab === 'all' ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.filterTab === 'all' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              .fontColor(this.filterTab === 'all' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
             Text(`${this.runningCount + this.unreadCount}`)
               .fontSize(10)
               .fontWeight(FontWeight.Bold)
-              .fontColor(this.filterTab === 'all' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
-              .backgroundColor(this.filterTab === 'all' ? '#1D4ED8' : PaseoColors.BG_CARD_ELEVATED)
-              .borderRadius(8)
-              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .fontColor(this.filterTab === 'all' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              .backgroundColor(this.filterTab === 'all' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.BG_CARD_ELEVATED)
+              .borderRadius(PaseoRadius.PILL)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
           }
           .height(34)
-          .padding({ left: 12, right: 12 })
+          .padding({ left: 13, right: 11 })
           .borderRadius(PaseoRadius.PILL)
           .backgroundColor(this.filterTab === 'all' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-          .border({ width: 1, color: this.filterTab === 'all' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
           .onClick(() => {
             this.filterTab = 'all';
           })
 
           Row({ space: 5 }) {
             Text('运行中')
-              .fontSize(12)
+              .fontSize(13)
               .fontWeight(this.filterTab === 'running' ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.filterTab === 'running' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              .fontColor(this.filterTab === 'running' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
             Text(`${this.runningCount}`)
               .fontSize(10)
               .fontWeight(FontWeight.Bold)
               .fontColor(this.filterTab === 'running' ? '#FFFFFF' : PaseoColors.ACCENT_TEXT)
-              .backgroundColor(this.filterTab === 'running' ? '#1D4ED8' : PaseoColors.ACCENT_SOFT)
-              .borderRadius(8)
-              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .backgroundColor(this.filterTab === 'running' ? PaseoColors.BADGE_ON_ACCENT : PaseoColors.ACCENT_SOFT)
+              .borderRadius(PaseoRadius.PILL)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
           }
           .height(34)
-          .padding({ left: 12, right: 12 })
+          .padding({ left: 13, right: 11 })
           .borderRadius(PaseoRadius.PILL)
           .backgroundColor(this.filterTab === 'running' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-          .border({ width: 1, color: this.filterTab === 'running' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
           .onClick(() => {
             this.filterTab = 'running';
           })
 
           Row({ space: 5 }) {
             Text('已完成未读')
-              .fontSize(12)
+              .fontSize(13)
               .fontWeight(this.filterTab === 'unread' ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.filterTab === 'unread' ? '#FFFFFF' : PaseoColors.TEXT_MUTED)
+              .fontColor(this.filterTab === 'unread' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
             Text(`${this.unreadCount}`)
               .fontSize(10)
               .fontWeight(FontWeight.Bold)
@@ -1056,17 +1053,16 @@ export struct FloatingSessionOrbOverlay {
               )
               .backgroundColor(
                 this.filterTab === 'unread'
-                  ? '#1D4ED8'
+                  ? PaseoColors.BADGE_ON_ACCENT
                   : (this.failedCount > 0 ? PaseoColors.DANGER_BG : PaseoColors.SUCCESS_BG)
               )
-              .borderRadius(8)
-              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .borderRadius(PaseoRadius.PILL)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
           }
           .height(34)
-          .padding({ left: 12, right: 12 })
+          .padding({ left: 13, right: 11 })
           .borderRadius(PaseoRadius.PILL)
           .backgroundColor(this.filterTab === 'unread' ? PaseoColors.ACCENT_BG : PaseoColors.BG_CARD)
-          .border({ width: 1, color: this.filterTab === 'unread' ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
           .onClick(() => {
             this.filterTab = 'unread';
           })
@@ -1212,10 +1208,11 @@ export struct FloatingSessionOrbOverlay {
           ? { bottom: Math.max(12, this.safeBottom) + 12 }
           : { top: 24, bottom: 24 }
       )
-      .borderRadius(24)
-      .backgroundColor('#0A101D')
-      .border({ width: 1, color: '#2B3E5E' })
-      .shadow({ radius: 28, color: 'rgba(0, 0, 0, 0.75)', offsetY: 10 })
+      .borderRadius(28)
+      .backgroundColor('#E6141416')
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+      .border({ width: 0.5, color: PaseoColors.BORDER_DEFAULT })
+      .shadow({ radius: 30, color: 'rgba(0, 0, 0, 0.72)', offsetY: 10 })
       .clip(true)
       .transition(
         TransitionEffect.OPACITY
