@@ -16,9 +16,12 @@ import {
   BotDelegationTarget,
   BotSummary,
   DefaultAgentPrefs,
+  deriveCompletedTurnDurations,
   DraftOptionEntry,
   formatRelativeTime,
   formatThinkingOptionIdLabel,
+  formatTurnCompletedTimestamp,
+  formatTurnWorkedLabel,
   matchThinkingOptionForModel,
   NativeProfileStore,
   PendingComposerAttachment,
@@ -35,6 +38,7 @@ import {
   ThinkingOptionItem,
   TimelineImageItem,
   TimelineMessageItem,
+  TurnDurationInfo,
   WorkspaceFileSuggestion,
   WorkspaceSummary
 } from '../model/PaseoModels';
@@ -104,13 +108,18 @@ export struct NativeChatPage {
 
   @State currentAgentId: string = '';
   @State quickBookmarks: Array<QuickBookmarkItem> = [];
-  @State agent: AgentSummary | null = null;
+  @State @Watch('onTurnTimingSourceChanged') agent: AgentSummary | null = null;
   @State linkedBot: BotSummary | null = null;
-  @State streamTurnRunning: boolean = false;
+  @State @Watch('onTurnTimingSourceChanged') streamTurnRunning: boolean = false;
   @State currentWorkspace: WorkspaceSummary | null = null;
   @State siblingAgents: Array<AgentSummary> = [];
   @State providers: Array<ProviderSnapshotItem> = [];
-  @State timeline: Array<TimelineMessageItem> = [];
+  @State @Watch('onTurnTimingSourceChanged') timeline: Array<TimelineMessageItem> = [];
+  @State turnDurationVersion: number = 0;
+  @State revealedTimestampItemKey: string = '';
+  private turnDurations: Map<string, TurnDurationInfo> = new Map<string, TurnDurationInfo>();
+  private turnDurationsSig: string = '';
+  private revealedTimestampTimer: number = -1;
   @State pendingPermissions: Array<PermissionRequestItem> = [];
   @State pendingAttachments: Array<PendingComposerAttachment> = [];
   @State isPinnedAgent: boolean = false;
@@ -351,6 +360,7 @@ export struct NativeChatPage {
       clearTimeout(this.promptSuggestionCopyTimer);
       this.promptSuggestionCopyTimer = -1;
     }
+    this.clearRevealedTimestamp();
     this.stopSpeedRefreshLoop();
     if (AppStorage.get<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID) === this.currentAgentId) {
       AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, '');
@@ -1106,6 +1116,7 @@ export struct NativeChatPage {
     this.creationStatusLabel = '';
     this.creationErrorText = '';
     this.streamTurnRunning = false;
+    this.clearRevealedTimestamp();
     this.linkedBot = null;
     this.currentAgentId = agentId;
     AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, agentId);
@@ -1879,7 +1890,14 @@ export struct NativeChatPage {
         '',
         'failed',
         '',
-        update.timestamp
+        update.timestamp,
+        [],
+        [],
+        '',
+        update.epoch,
+        '',
+        update.turnId,
+        false
       ));
       this.timeline = next;
       this.scrollToBottom();
@@ -1920,6 +1938,14 @@ export struct NativeChatPage {
     if (incoming.kind === 'tool' && incoming.callId.length > 0) {
       for (let i = next.length - 1; i >= 0; i--) {
         if (next[i].kind === 'tool' && next[i].callId === incoming.callId) {
+          const curTool = next[i];
+          if (curTool.isTurnTrigger && curTool.timestamp.length > 0) {
+            incoming.timestamp = curTool.timestamp;
+            incoming.isTurnTrigger = true;
+          }
+          if (incoming.turnId.length === 0 && curTool.turnId.length > 0) {
+            incoming.turnId = curTool.turnId;
+          }
           next[i] = incoming;
           updatedExisting = true;
           break;
@@ -1949,7 +1975,10 @@ export struct NativeChatPage {
             cur.images,
             cur.todoItems,
             incoming.messageId.length > 0 ? incoming.messageId : cur.messageId,
-            incoming.epoch.length > 0 ? incoming.epoch : (cur.epoch.length > 0 ? cur.epoch : this.currentTimelineEpoch)
+            incoming.epoch.length > 0 ? incoming.epoch : (cur.epoch.length > 0 ? cur.epoch : this.currentTimelineEpoch),
+            cur.actionAgentId,
+            incoming.turnId.length > 0 ? incoming.turnId : cur.turnId,
+            cur.isTurnTrigger || incoming.isTurnTrigger
           );
           updatedExisting = true;
           break;
@@ -2004,6 +2033,93 @@ export struct NativeChatPage {
       out.push(this.timeline[i]);
     }
     return out;
+  }
+
+  private onTurnTimingSourceChanged(): void {
+    this.recomputeTurnDurations();
+  }
+
+  private recomputeTurnDurations(): void {
+    const nextMap = deriveCompletedTurnDurations(this.timeline, this.isAgentRunning());
+    let sig = '';
+    nextMap.forEach((info: TurnDurationInfo, key: string) => {
+      sig += `${key}:${Math.floor(info.durationMs / 1000)}:${info.completedAtMs}|`;
+    });
+    if (sig !== this.turnDurationsSig) {
+      this.turnDurations = nextMap;
+      this.turnDurationsSig = sig;
+      this.turnDurationVersion += 1;
+    }
+  }
+
+  private clearRevealedTimestamp(): void {
+    if (this.revealedTimestampTimer !== -1) {
+      clearTimeout(this.revealedTimestampTimer);
+      this.revealedTimestampTimer = -1;
+    }
+    if (this.revealedTimestampItemKey.length > 0) {
+      this.revealedTimestampItemKey = '';
+    }
+  }
+
+  private toggleTurnTimestampReveal(itemKey: string): void {
+    const info = this.turnDurations.get(itemKey);
+    if (!info || info.durationMs < 0 || info.completedAtMs <= 0) {
+      return;
+    }
+    if (this.revealedTimestampTimer !== -1) {
+      clearTimeout(this.revealedTimestampTimer);
+      this.revealedTimestampTimer = -1;
+    }
+    if (this.revealedTimestampItemKey === itemKey) {
+      this.revealedTimestampItemKey = '';
+      return;
+    }
+    this.revealedTimestampItemKey = itemKey;
+    this.revealedTimestampTimer = setTimeout(() => {
+      this.revealedTimestampItemKey = '';
+      this.revealedTimestampTimer = -1;
+    }, 3000);
+  }
+
+  private getTurnFooterLabel(itemKey: string): string {
+    if (this.turnDurationVersion < 0) {
+      return '';
+    }
+    const info = this.turnDurations.get(itemKey);
+    if (!info || info.durationMs < 0) {
+      return '';
+    }
+    if (this.revealedTimestampItemKey === itemKey && info.completedAtMs > 0) {
+      const tsLabel = formatTurnCompletedTimestamp(info.completedAtMs);
+      if (tsLabel.length > 0) {
+        return tsLabel;
+      }
+    }
+    return formatTurnWorkedLabel(info.durationMs);
+  }
+
+  private getTurnFooterAccessibilityLabel(itemKey: string): string {
+    const info = this.turnDurations.get(itemKey);
+    if (!info || info.durationMs < 0) {
+      return '';
+    }
+    const durLabel = formatTurnWorkedLabel(info.durationMs);
+    const tsLabel = info.completedAtMs > 0 ? formatTurnCompletedTimestamp(info.completedAtMs) : '';
+    return tsLabel.length > 0 ? `${durLabel}，完成于 ${tsLabel}` : durLabel;
+  }
+
+  private getTurnDurationKeyTag(itemKey: string): string {
+    const ver = this.turnDurationVersion;
+    if (ver < 0) {
+      return 'dn';
+    }
+    const info = this.turnDurations.get(itemKey);
+    if (!info || info.durationMs < 0) {
+      return 'dn';
+    }
+    const mode = this.revealedTimestampItemKey === itemKey ? 't' : 'd';
+    return `d${Math.floor(info.durationMs / 1000)}_${mode}`;
   }
 
   private parseSuggestionTimestampMs(ts: string): number {
@@ -5863,8 +5979,22 @@ export struct NativeChatPage {
             backgroundColor: PaseoColors.BG_CARD,
             backgroundBlurStyle: BlurStyle.NONE
           })
+
+          if (this.getTurnFooterLabel(item.key).length > 0) {
+            Text(this.getTurnFooterLabel(item.key))
+              .fontSize(11)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .padding({ left: 4, right: 4, top: 6, bottom: 6 })
+              .accessibilityText(this.getTurnFooterAccessibilityLabel(item.key))
+              .onClick(() => {
+                this.toggleTurnTimestampReveal(item.key);
+              })
+          }
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
         .padding({ top: 2 })
       }
       .width('100%')
@@ -7646,7 +7776,7 @@ export struct NativeChatPage {
                 ListItem() {
                   this.timelineRow(item)
                 }
-              }, (item: TimelineMessageItem) => `${item.key}_${item.text.length}_${item.status}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.forkingItemKey === item.key}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}`)
+              }, (item: TimelineMessageItem) => `${item.key}_${item.text.length}_${item.status}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.forkingItemKey === item.key}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}_${this.getTurnDurationKeyTag(item.key)}`)
 
               if (this.promptSuggestionText.length > 0 && !this.isAgentRunning()) {
                 ListItem() {

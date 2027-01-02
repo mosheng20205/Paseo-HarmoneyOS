@@ -1646,6 +1646,8 @@ export class TimelineMessageItem {
   messageId: string = '';
   epoch: string = '';
   actionAgentId: string = '';
+  turnId: string = '';
+  isTurnTrigger: boolean = false;
 
   constructor(
     key: string,
@@ -1663,7 +1665,9 @@ export class TimelineMessageItem {
     todoItems: Array<PlanStepItem> = [],
     messageId: string = '',
     epoch: string = '',
-    actionAgentId: string = ''
+    actionAgentId: string = '',
+    turnId: string = '',
+    isTurnTrigger: boolean = false
   ) {
     this.key = key;
     this.seqStart = seqStart;
@@ -1681,6 +1685,18 @@ export class TimelineMessageItem {
     this.messageId = messageId;
     this.epoch = epoch;
     this.actionAgentId = actionAgentId;
+    this.turnId = turnId;
+    this.isTurnTrigger = isTurnTrigger;
+  }
+}
+
+export class TurnDurationInfo {
+  completedAtMs: number = 0;
+  durationMs: number = -1;
+
+  constructor(completedAtMs: number, durationMs: number) {
+    this.completedAtMs = completedAtMs;
+    this.durationMs = durationMs;
   }
 }
 
@@ -2474,6 +2490,125 @@ export function formatShortDate(isoStr: string): string {
   const d = new Date(ts);
   const months: Array<string> = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   return `${months[d.getMonth()]} ${d.getDate()}`;
+}
+
+/**
+ * 格式化单轮工作时长（与 Paseo Windows/Desktop `formatDuration` 完全一致）：
+ * - < 60s: 整秒（"35s"）
+ * - < 60m: 分/秒（"2m" / "2m 12s"）
+ * - >= 60m: 时/分（"1h" / "1h 5m"）
+ */
+export function formatTurnDuration(durationMs: number): string {
+  if (!isFinite(durationMs) || durationMs < 0) {
+    return '0s';
+  }
+  const totalSeconds = durationMs / 1000;
+  if (totalSeconds < 60) {
+    return `${Math.floor(totalSeconds)}s`;
+  }
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  if (totalMinutes < 60) {
+    const seconds = Math.floor(totalSeconds) % 60;
+    return seconds === 0 ? `${totalMinutes}m` : `${totalMinutes}m ${seconds}s`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  return remMinutes === 0 ? `${hours}h` : `${hours}h ${remMinutes}m`;
+}
+
+export function formatTurnWorkedLabel(durationMs: number): string {
+  return `工作了 ${formatTurnDuration(durationMs)}`;
+}
+
+export function formatTurnCompletedTimestamp(timestampMs: number): string {
+  if (!isFinite(timestampMs) || timestampMs <= 0) {
+    return '';
+  }
+  const d = new Date(timestampMs);
+  const now = new Date();
+  const pad2 = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const isSameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (isSameDay) {
+    return hm;
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  }
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
+function parseTimelineTimestampMs(isoStr: string): number {
+  if (!isoStr || isoStr.length === 0) {
+    return 0;
+  }
+  const ts = Date.parse(isoStr);
+  return isFinite(ts) && ts > 0 ? ts : 0;
+}
+
+function isTimelineItemTrigger(item: TimelineMessageItem): boolean {
+  return item.isTurnTrigger || item.kind === 'user';
+}
+
+function continuesVisualTurn(prev: TimelineMessageItem, next: TimelineMessageItem): boolean {
+  if (next.kind === 'user') {
+    return false;
+  }
+  if (prev.turnId.length > 0 && next.turnId.length > 0) {
+    return prev.turnId === next.turnId;
+  }
+  return !isTimelineItemTrigger(next);
+}
+
+/**
+ * 计算每个已完成轮次的工作时长（对齐 Paseo Desktop `deriveStreamTurnTiming` + `findTurnFooterSource`）。
+ * 仅挂载到每轮的最后一条 `assistant` 回复上，避免多步中间回复重复显示总耗时。
+ */
+export function deriveCompletedTurnDurations(
+  entries: Array<TimelineMessageItem>,
+  isTurnActive: boolean
+): Map<string, TurnDurationInfo> {
+  const result: Map<string, TurnDurationInfo> = new Map<string, TurnDurationInfo>();
+  let triggerAtMs = 0;
+  let lastItemAtMs = 0;
+  let lastAssistantKey = '';
+  let previousItem: TimelineMessageItem | null = null;
+
+  const closeCurrentTurn = (): void => {
+    if (lastAssistantKey.length === 0 || lastItemAtMs <= 0) {
+      return;
+    }
+    const durationMs = triggerAtMs > 0 ? Math.max(0, lastItemAtMs - triggerAtMs) : -1;
+    result.set(lastAssistantKey, new TurnDurationInfo(lastItemAtMs, durationMs));
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    const trigger = isTimelineItemTrigger(item);
+    const startsNew = previousItem === null || !continuesVisualTurn(previousItem, item);
+    if (startsNew) {
+      closeCurrentTurn();
+      triggerAtMs = trigger ? parseTimelineTimestampMs(item.timestamp) : 0;
+      lastItemAtMs = 0;
+      lastAssistantKey = '';
+    }
+    const itemTs = parseTimelineTimestampMs(item.timestamp);
+    if (itemTs > 0) {
+      lastItemAtMs = lastItemAtMs > 0 ? Math.max(lastItemAtMs, itemTs) : itemTs;
+    }
+    if (!trigger && item.kind === 'assistant') {
+      lastAssistantKey = item.key;
+    }
+    previousItem = item;
+  }
+
+  if (!isTurnActive) {
+    closeCurrentTurn();
+  }
+  return result;
 }
 
 export function guessMimeType(fileName: string, isImageHint: boolean): string {

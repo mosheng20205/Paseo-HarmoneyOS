@@ -174,6 +174,7 @@ export interface TimelineStreamUpdate {
   seqStart: number;
   epoch: string;
   timestamp: string;
+  turnId: string;
 }
 
 export interface ForkContextResult {
@@ -4696,9 +4697,10 @@ export class PaseoNativeClient {
       const seqStart = JsonHelper.num(entryRec, 'seqStart', i);
       const seqEnd = JsonHelper.num(entryRec, 'seqEnd', seqStart);
       const ts = JsonHelper.str(entryRec, 'timestamp');
+      const turnId = JsonHelper.str(entryRec, 'turnId');
       const itemRec = JsonHelper.asRecord(entryRec['item']);
       if (itemRec) {
-        const parsedItem = this.parseTimelineItem(itemRec, seqStart, seqEnd, ts, payloadEpoch);
+        const parsedItem = this.parseTimelineItem(itemRec, seqStart, seqEnd, ts, payloadEpoch, turnId);
         if (parsedItem) {
           items.push(parsedItem);
         }
@@ -5890,6 +5892,7 @@ export class PaseoNativeClient {
     const seqStart = JsonHelper.num(payload, 'seqStart', seq);
     const epoch = JsonHelper.str(payload, 'epoch');
     const ts = JsonHelper.str(payload, 'timestamp');
+    const turnId = JsonHelper.str(eventRec, 'turnId');
 
     let item: TimelineMessageItem | null = null;
     let permReq: PermissionRequestItem | null = null;
@@ -5920,7 +5923,7 @@ export class PaseoNativeClient {
     } else if (eventType === 'timeline') {
       const itemRec = JsonHelper.asRecord(eventRec['item']);
       if (itemRec) {
-        item = this.parseTimelineItem(itemRec, seqStart, seq, ts, epoch);
+        item = this.parseTimelineItem(itemRec, seqStart, seq, ts, epoch, turnId);
       }
       metrics = this.parseMetrics(eventRec['turnMetrics']);
       if (item && item.kind === 'tool' && item.status === 'running') {
@@ -6110,7 +6113,8 @@ export class PaseoNativeClient {
       seq: seq,
       seqStart: seqStart,
       epoch: epoch,
-      timestamp: ts
+      timestamp: ts,
+      turnId: turnId
     };
     this.listeners.forEach((l: PaseoClientListener) => {
       if (l.onTimelineStream) {
@@ -6509,7 +6513,37 @@ export class PaseoNativeClient {
     return new PermissionRequestItem(id, agentId, provider, name, kind, title, description, preview, actions);
   }
 
+  private isDeliveredPromptToolName(name: string): boolean {
+    return name === 'heartbeat' ||
+      name === 'agent_message' ||
+      name === 'agent_finished' ||
+      name === 'agent_errored' ||
+      name === 'agent_needs_permission' ||
+      name === 'agent_closed';
+  }
+
   private parseTimelineItem(
+    rec: Record<string, Object>,
+    seqStart: number,
+    seqEnd: number,
+    timestamp: string,
+    epoch: string = '',
+    turnId: string = ''
+  ): TimelineMessageItem | null {
+    const parsed = this.parseTimelineItemBody(rec, seqStart, seqEnd, timestamp, epoch);
+    if (!parsed) {
+      return null;
+    }
+    const t = JsonHelper.str(rec, 'type');
+    parsed.turnId = turnId;
+    parsed.isTurnTrigger =
+      t === 'user_message' ||
+      t === 'provider_switch' ||
+      (t === 'tool_call' && this.isDeliveredPromptToolName(JsonHelper.str(rec, 'name')));
+    return parsed;
+  }
+
+  private parseTimelineItemBody(
     rec: Record<string, Object>,
     seqStart: number,
     seqEnd: number,
