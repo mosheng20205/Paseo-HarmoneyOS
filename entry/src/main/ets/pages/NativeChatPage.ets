@@ -42,7 +42,7 @@ import {
   WorkspaceFileSuggestion,
   WorkspaceSummary
 } from '../model/PaseoModels';
-import { SessionStatusIndicator } from '../components/SessionStatusIndicator';
+import { SessionStatusIndicator, TimelineItemStatusIndicator } from '../components/SessionStatusIndicator';
 import { FilePickerService } from '../service/FilePickerService';
 import {
   ExtractedImageRef,
@@ -1952,7 +1952,10 @@ export struct NativeChatPage {
     }
 
     const incoming = update.item;
-    if (incoming.kind === 'tool' && incoming.status === 'running' && !this.streamTurnRunning) {
+    if (
+      ((incoming.kind === 'tool' && incoming.status === 'running') || incoming.kind === 'reasoning') &&
+      !this.streamTurnRunning
+    ) {
       this.streamTurnRunning = true;
       if (this.agent && this.agent.status !== 'running') {
         const nextAg = this.agent.clone();
@@ -2645,17 +2648,49 @@ export struct NativeChatPage {
     }
   }
 
+  private isComposerWhitespace(ch: string): boolean {
+    return ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r' || ch === '\u3000';
+  }
+
+  private isSlashChar(ch: string): boolean {
+    return ch === '/' || ch === '／';
+  }
+
+  private isAsciiPathPrefixChar(ch: string): boolean {
+    const code = ch.charCodeAt(0);
+    const isDigit = code >= 48 && code <= 57;
+    const isUpper = code >= 65 && code <= 90;
+    const isLower = code >= 97 && code <= 122;
+    return isDigit || isUpper || isLower ||
+      ch === '.' || ch === '_' || ch === ':' || ch === '/' || ch === '\\' || ch === '~' || ch === '-';
+  }
+
+  private resolveSlashPopupMode(): string {
+    if (this.composerPopupMode === 'commands') {
+      if (this.getCommandCount() === 0 && this.availableCommands.length > 0) {
+        return 'slash_all';
+      }
+      return 'commands';
+    }
+    if (this.composerPopupMode === 'skills') {
+      if (this.getSkillCount() === 0 && this.availableCommands.length > 0) {
+        return 'slash_all';
+      }
+      return 'skills';
+    }
+    return 'slash_all';
+  }
+
   private handleInputChanged(val: string): void {
     this.inputText = val;
     if (val.length === 0) {
       this.closeComposerPopup();
       return;
     }
-    // 查找末尾未以空白结束的当前输入词元（支持 @file 与 /command 或句内 /skill）
+    // 查找末尾未以空白结束的当前输入词元（支持 @file 与行首/文末 /指令）
     let tokenStart = val.length;
     for (let i = val.length - 1; i >= 0; i--) {
-      const ch = val.charAt(i);
-      if (ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r') {
+      if (this.isComposerWhitespace(val.charAt(i))) {
         break;
       }
       tokenStart = i;
@@ -2673,21 +2708,30 @@ export struct NativeChatPage {
       this.scheduleFileSearch(query);
       return;
     }
-    if (token.startsWith('/')) {
+    if (this.isSlashChar(token.charAt(0))) {
       this.activeTokenStart = tokenStart;
-      const query = token.substring(1);
-      this.composerQuery = query;
-      if (tokenStart === 0) {
-        if (this.composerPopupMode !== 'commands' && this.composerPopupMode !== 'skills') {
-          this.composerPopupMode = 'slash_all';
-        }
-      } else {
-        this.composerPopupMode = 'skills';
-      }
+      this.composerQuery = token.substring(1);
+      this.composerPopupMode = this.resolveSlashPopupMode();
       if (this.availableCommands.length === 0 && !this.isLoadingCommands) {
         this.loadAgentCommands(true);
       }
       return;
+    }
+    // 兼容中文等无空格场景（如「记得要符合ios的风格/」或「，/plan」），同时排除 URL 与文件路径
+    for (let i = val.length - 1; i > tokenStart; i--) {
+      if (this.isSlashChar(val.charAt(i))) {
+        const prevCh = val.charAt(i - 1);
+        if (!this.isAsciiPathPrefixChar(prevCh)) {
+          this.activeTokenStart = i;
+          this.composerQuery = val.substring(i + 1);
+          this.composerPopupMode = this.resolveSlashPopupMode();
+          if (this.availableCommands.length === 0 && !this.isLoadingCommands) {
+            this.loadAgentCommands(true);
+          }
+          return;
+        }
+        break;
+      }
     }
     this.closeComposerPopup();
   }
@@ -2726,7 +2770,12 @@ export struct NativeChatPage {
   }
 
   private triggerQuickPopup(mode: string): void {
-    if (this.composerPopupMode === mode) {
+    const isSlashMode = mode === 'slash_all' || mode === 'commands' || mode === 'skills';
+    const isCurrentSlash =
+      this.composerPopupMode === 'slash_all' ||
+      this.composerPopupMode === 'commands' ||
+      this.composerPopupMode === 'skills';
+    if (this.composerPopupMode === mode || (mode === 'slash_all' && isCurrentSlash)) {
       this.closeComposerPopup();
       return;
     }
@@ -2734,10 +2783,7 @@ export struct NativeChatPage {
     if (mode === 'files') {
       const trimmedEnd = this.inputText;
       if (this.activeTokenStart < 0 || !trimmedEnd.substring(this.activeTokenStart).startsWith('@')) {
-        const needsSpace = trimmedEnd.length > 0 &&
-          !trimmedEnd.endsWith(' ') &&
-          !trimmedEnd.endsWith('\n') &&
-          !trimmedEnd.endsWith('\t');
+        const needsSpace = trimmedEnd.length > 0 && !this.isComposerWhitespace(trimmedEnd.charAt(trimmedEnd.length - 1));
         const prefix = needsSpace ? `${trimmedEnd} @` : `${trimmedEnd}@`;
         this.activeTokenStart = prefix.length - 1;
         this.inputText = prefix;
@@ -2747,21 +2793,22 @@ export struct NativeChatPage {
       this.scheduleFileSearch('');
       return;
     }
-    // commands / skills
-    const cur = this.inputText;
-    if (this.activeTokenStart < 0 || !cur.substring(this.activeTokenStart).startsWith('/')) {
-      const needsSpace = cur.length > 0 &&
-        !cur.endsWith(' ') &&
-        !cur.endsWith('\n') &&
-        !cur.endsWith('\t');
-      const nextText = needsSpace ? `${cur} /` : `${cur}/`;
-      this.activeTokenStart = nextText.length - 1;
-      this.inputText = nextText;
-    }
-    this.composerPopupMode = mode;
-    this.composerQuery = '';
-    if (this.availableCommands.length === 0 && !this.isLoadingCommands) {
-      this.loadAgentCommands(true);
+    if (isSlashMode) {
+      const cur = this.inputText;
+      const hasActiveSlash = this.activeTokenStart >= 0 &&
+        this.activeTokenStart < cur.length &&
+        this.isSlashChar(cur.charAt(this.activeTokenStart));
+      if (!hasActiveSlash) {
+        const needsSpace = cur.length > 0 && !this.isComposerWhitespace(cur.charAt(cur.length - 1));
+        const nextText = needsSpace ? `${cur} /` : `${cur}/`;
+        this.activeTokenStart = nextText.length - 1;
+        this.inputText = nextText;
+      }
+      this.composerPopupMode = mode;
+      this.composerQuery = '';
+      if (this.availableCommands.length === 0 && !this.isLoadingCommands) {
+        this.loadAgentCommands(true);
+      }
     }
   }
 
@@ -2803,9 +2850,10 @@ export struct NativeChatPage {
     const insertion = `/${cmd.name} `;
     if (this.activeTokenStart >= 0 && this.activeTokenStart <= this.inputText.length) {
       const before = this.inputText.substring(0, this.activeTokenStart);
-      this.inputText = `${before}${insertion}`;
+      const needsSpace = before.length > 0 && !this.isComposerWhitespace(before.charAt(before.length - 1));
+      this.inputText = `${before}${needsSpace ? ' ' : ''}${insertion}`;
     } else {
-      const needsSpace = this.inputText.length > 0 && !this.inputText.endsWith(' ') && !this.inputText.endsWith('\n');
+      const needsSpace = this.inputText.length > 0 && !this.isComposerWhitespace(this.inputText.charAt(this.inputText.length - 1));
       this.inputText = `${this.inputText}${needsSpace ? ' ' : ''}${insertion}`;
     }
     this.closeComposerPopup();
@@ -3786,6 +3834,75 @@ export struct NativeChatPage {
       return true;
     }
     return false;
+  }
+
+  private getTimelineItemVisualStatus(item: TimelineMessageItem, index: number): string {
+    const isLastItem = index >= 0 && index === this.timeline.length - 1;
+    const agentRunning = this.isAgentRunning();
+    const st = item.status.toLowerCase();
+
+    if (item.kind === 'error') {
+      return 'failed';
+    }
+    if (item.kind === 'tool') {
+      if (st === 'failed' || st === 'error' || st === 'canceled') {
+        return 'failed';
+      }
+      if (st === 'running' || st === 'pending' || st === 'in_progress') {
+        if (this.agent !== null && (this.agent.status === 'closed' || this.agent.status === 'error') && !this.streamTurnRunning && this.pendingPermissions.length === 0) {
+          return this.agent.status === 'error' ? 'failed' : 'completed';
+        }
+        return 'running';
+      }
+      return 'completed';
+    }
+    if (item.kind === 'bot_delegation') {
+      if (item.actionAgentId.length > 0) {
+        const child = this.client.getCachedAgentById(item.actionAgentId);
+        if (child) {
+          if (child.status === 'running' || child.status === 'initializing') {
+            return 'running';
+          }
+          if (child.status === 'error') {
+            return 'failed';
+          }
+          return 'completed';
+        }
+      }
+      if (st === 'failed' || st === 'error') {
+        return 'failed';
+      }
+      if (st === 'running') {
+        return 'running';
+      }
+      return 'completed';
+    }
+    if (item.kind === 'todo') {
+      if (st === 'failed' || st === 'error') {
+        return 'failed';
+      }
+      if (st === 'running') {
+        return 'running';
+      }
+      if (agentRunning && isLastItem && item.todoItems.length > 0 &&
+        this.getPlanCompletedCount(item.todoItems) < item.todoItems.length) {
+        return 'running';
+      }
+      return 'completed';
+    }
+    if (item.kind === 'reasoning' || item.kind === 'assistant') {
+      if (agentRunning && isLastItem) {
+        return 'running';
+      }
+      return 'completed';
+    }
+    if (st === 'running' || st === 'pending' || st === 'in_progress') {
+      return 'running';
+    }
+    if (st === 'failed' || st === 'error') {
+      return 'failed';
+    }
+    return 'completed';
   }
 
   private getStatusLabel(): string {
@@ -6148,7 +6265,7 @@ export struct NativeChatPage {
   }
 
   @Builder
-  private timelineRow(item: TimelineMessageItem) {
+  private timelineRow(item: TimelineMessageItem, index: number) {
     if (item.kind === 'user') {
       Row() {
         Blank()
@@ -6197,7 +6314,11 @@ export struct NativeChatPage {
     } else if (item.kind === 'assistant') {
       Column({ space: 8 }) {
         Row({ space: 6 }) {
-          Row({ space: 5 }) {
+          Row({ space: 6 }) {
+            TimelineItemStatusIndicator({
+              status: this.getTimelineItemVisualStatus(item, index),
+              indicatorSize: 13
+            })
             SymbolGlyph($r('sys.symbol.wand_and_stars'))
               .fontSize(12)
               .fontColor([PaseoColors.ACCENT_TEXT])
@@ -6206,6 +6327,7 @@ export struct NativeChatPage {
               .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.TEXT_SECONDARY)
           }
+          .alignItems(VerticalAlign.Center)
 
           Blank()
 
@@ -6216,6 +6338,7 @@ export struct NativeChatPage {
           }
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         NativeMarkdownView({
           content: item.text,
@@ -6298,6 +6421,10 @@ export struct NativeChatPage {
     } else if (item.kind === 'reasoning') {
       Column({ space: 6 }) {
         Row({ space: 6 }) {
+          TimelineItemStatusIndicator({
+            status: this.getTimelineItemVisualStatus(item, index),
+            indicatorSize: 13
+          })
           SymbolGlyph(this.isReasoningExpanded(item.key) ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
             .fontSize(12)
             .fontColor([PaseoColors.INDIGO_TEXT])
@@ -6327,6 +6454,7 @@ export struct NativeChatPage {
             .fontColor(PaseoColors.TEXT_SUBTLE)
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
         .padding({ top: 2, bottom: 2 })
         .onClick(() => {
           this.toggleReasoningExpanded(item.key);
@@ -6380,15 +6508,10 @@ export struct NativeChatPage {
     } else if (item.kind === 'tool') {
       Column({ space: 6 }) {
         Row({ space: 8 }) {
-          Row()
-            .width(7)
-            .height(7)
-            .borderRadius(4)
-            .backgroundColor(
-              item.status === 'running'
-                ? PaseoColors.WARNING
-                : (item.status === 'failed' ? PaseoColors.DANGER : PaseoColors.SUCCESS)
-            )
+          TimelineItemStatusIndicator({
+            status: this.getTimelineItemVisualStatus(item, index),
+            indicatorSize: 13
+          })
           SymbolGlyph($r('sys.symbol.wrench_and_screwdriver'))
             .fontSize(12)
             .fontColor([PaseoColors.TEXT_MUTED])
@@ -6417,6 +6540,7 @@ export struct NativeChatPage {
             .fontColor(PaseoColors.ACCENT_TEXT)
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
         .onClick(() => {
           this.toggleExpanded(item.key);
         })
@@ -6472,6 +6596,10 @@ export struct NativeChatPage {
     } else if (item.kind === 'todo' && item.todoItems.length > 0) {
       Column({ space: 10 }) {
         Row({ space: 8 }) {
+          TimelineItemStatusIndicator({
+            status: this.getTimelineItemVisualStatus(item, index),
+            indicatorSize: 13
+          })
           SymbolGlyph($r('sys.symbol.list_checkmark'))
             .fontSize(14)
             .fontColor([PaseoColors.SUCCESS])
@@ -6491,6 +6619,7 @@ export struct NativeChatPage {
             )
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         // 绿色进度条（与桌面端计划卡片保持一致）
         Stack({ alignContent: Alignment.Start }) {
@@ -6524,6 +6653,10 @@ export struct NativeChatPage {
     } else if (item.kind === 'bot_delegation') {
       Column({ space: 8 }) {
         Row({ space: 8 }) {
+          TimelineItemStatusIndicator({
+            status: this.getTimelineItemVisualStatus(item, index),
+            indicatorSize: 13
+          })
           Row() {
             SymbolGlyph($r('sys.symbol.person_crop_circle_fill'))
               .fontSize(15)
@@ -6580,10 +6713,17 @@ export struct NativeChatPage {
       .border({ width: 1, color: PaseoColors.INDIGO_BORDER })
     } else if (item.kind === 'error') {
       Column({ space: 4 }) {
-        Text('执行错误')
-          .fontSize(12)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(PaseoColors.DANGER_TEXT)
+        Row({ space: 6 }) {
+          TimelineItemStatusIndicator({
+            status: 'failed',
+            indicatorSize: 13
+          })
+          Text('执行错误')
+            .fontSize(12)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.DANGER_TEXT)
+        }
+        .alignItems(VerticalAlign.Center)
         Text(item.text)
           .fontSize(13)
           .lineHeight(20)
@@ -6597,16 +6737,32 @@ export struct NativeChatPage {
       .border({ width: 1, color: PaseoColors.DANGER_BORDER })
     } else {
       Column({ space: 4 }) {
-        if (item.title.length > 0) {
-          Text(item.title)
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PaseoColors.ACCENT_TEXT)
+        Row({ space: 6 }) {
+          TimelineItemStatusIndicator({
+            status: this.getTimelineItemVisualStatus(item, index),
+            indicatorSize: 13
+          })
+          if (item.title.length > 0) {
+            Text(item.title)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+          } else {
+            Text(item.text)
+              .fontSize(13)
+              .lineHeight(20)
+              .fontColor(PaseoColors.TEXT_SECONDARY)
+              .layoutWeight(1)
+          }
         }
-        Text(item.text)
-          .fontSize(13)
-          .lineHeight(20)
-          .fontColor(PaseoColors.TEXT_SECONDARY)
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        if (item.title.length > 0) {
+          Text(item.text)
+            .fontSize(13)
+            .lineHeight(20)
+            .fontColor(PaseoColors.TEXT_SECONDARY)
+        }
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
@@ -7290,7 +7446,13 @@ export struct NativeChatPage {
           Text(
             this.availableCommands.length === 0
               ? '当前 Agent 未上报可用的 /commands 或 /skills'
-              : `未找到匹配 "/${this.composerQuery}" 的命令或技能`
+              : (this.composerQuery.trim().length === 0
+                ? (this.composerPopupMode === 'skills'
+                  ? '当前 Agent 暂无可用的 /skills'
+                  : (this.composerPopupMode === 'commands'
+                    ? '当前 Agent 暂无可用的 /commands'
+                    : '当前 Agent 未上报可用的 /commands 或 /skills'))
+                : `未找到匹配 "/${this.composerQuery}" 的命令或技能`)
           )
             .fontSize(12)
             .fontColor(PaseoColors.TEXT_SUBTLE)
@@ -7353,7 +7515,7 @@ export struct NativeChatPage {
               }
             }, (cmd: AgentSlashCommandItem) => `${cmd.kind}_${cmd.name}`)
           }
-          .constraintSize({ maxHeight: 204 })
+          .constraintSize({ maxHeight: this.keyboardHeight > 0 ? 176 : 216 })
           .width('100%')
           .padding({ left: 8, right: 8, bottom: 8 })
           .edgeEffect(EdgeEffect.Spring)
@@ -8096,11 +8258,11 @@ export struct NativeChatPage {
                 }
               }
 
-              ForEach(this.timeline, (item: TimelineMessageItem) => {
+              ForEach(this.timeline, (item: TimelineMessageItem, index: number) => {
                 ListItem() {
-                  this.timelineRow(item)
+                  this.timelineRow(item, index)
                 }
-              }, (item: TimelineMessageItem) => `${item.key}_${item.text.length}_${item.status}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.forkingItemKey === item.key}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}_${this.getTurnDurationKeyTag(item.key)}`)
+              }, (item: TimelineMessageItem, index: number) => `${item.key}_${item.text.length}_${item.status}_${this.getTimelineItemVisualStatus(item, index)}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.forkingItemKey === item.key}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}_${this.getTurnDurationKeyTag(item.key)}`)
 
               if (this.promptSuggestionText.length > 0 && !this.isAgentRunning()) {
                 ListItem() {

@@ -161,3 +161,131 @@ export struct SessionStatusIndicator {
     .flexShrink(0)
   }
 }
+
+const IOS_SPINNER_PERIOD_MS: number = 850;
+const IOS_SPINNER_ANGLES: Array<number> = [0, 45, 90, 135, 180, 225, 270, 315];
+const IOS_SPINNER_OPACITIES: Array<number> = [1.0, 0.14, 0.22, 0.32, 0.44, 0.58, 0.72, 0.86];
+
+/**
+ * Apple iOS 风格菊花加载指示器（UIActivityIndicatorView 8 瓣渐变刻度）
+ * 使用墙钟时间同步初始相位，确保流式输出触发列表项刷新时旋转连续无跳变
+ */
+@Component
+struct IosActivitySpinner {
+  @Prop spinnerSize: number = 13;
+  @Prop tintColor: string = PaseoColors.STATUS_RUNNING;
+  @State private spinAngle: number = 0;
+
+  aboutToAppear(): void {
+    this.spinAngle = ((Date.now() % IOS_SPINNER_PERIOD_MS) / IOS_SPINNER_PERIOD_MS) * 360;
+  }
+
+  private startSpin(): void {
+    const startAngle = ((Date.now() % IOS_SPINNER_PERIOD_MS) / IOS_SPINNER_PERIOD_MS) * 360;
+    this.spinAngle = startAngle;
+    try {
+      this.getUIContext().animateTo(
+        {
+          duration: IOS_SPINNER_PERIOD_MS,
+          curve: Curve.Linear,
+          iterations: -1,
+          playMode: PlayMode.Normal
+        },
+        () => {
+          this.spinAngle = startAngle + 360;
+        }
+      );
+    } catch (_e) {
+      // ignore if UIContext unavailable in preview
+    }
+  }
+
+  private getSpokeWidth(): number {
+    return Math.max(1.3, Math.round(this.spinnerSize * 0.115 * 10) / 10);
+  }
+
+  private getSpokeHeight(): number {
+    return Math.max(3.0, Math.round(this.spinnerSize * 0.28 * 10) / 10);
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      ForEach(IOS_SPINNER_ANGLES, (deg: number, idx: number) => {
+        Column() {
+          Row()
+            .width(this.getSpokeWidth())
+            .height(this.getSpokeHeight())
+            .borderRadius(this.getSpokeWidth() / 2)
+            .backgroundColor(this.tintColor)
+            .opacity(IOS_SPINNER_OPACITIES[idx])
+        }
+        .width(this.spinnerSize)
+        .height(this.spinnerSize)
+        .alignItems(HorizontalAlign.Center)
+        .justifyContent(FlexAlign.Start)
+        .rotate({ angle: deg })
+      }, (deg: number) => `ios_spoke_${deg}`)
+    }
+    .width(this.spinnerSize)
+    .height(this.spinnerSize)
+    .rotate({ angle: this.spinAngle })
+    .onAppear(() => {
+      this.startSpin();
+    })
+  }
+}
+
+/**
+ * 会话单条消息状态指示器（Apple iOS 18 HIG Dark Mode）
+ * - running   : iOS 风格 8 瓣转圈（任务/工具/思考/回复仍在进行中）
+ * - completed : Apple System Green (#30D158) 实心圆点（该条消息已完成）
+ * - failed    : Apple System Red (#FF453A) 实心圆点（该条消息执行失败）
+ */
+@Component
+export struct TimelineItemStatusIndicator {
+  @Prop status: string = 'completed'; // 'running' | 'completed' | 'failed'
+  @Prop indicatorSize: number = 13;
+  @Prop spinnerColor: string = PaseoColors.STATUS_RUNNING;
+
+  private getDotSize(): number {
+    return Math.max(6, Math.round(this.indicatorSize * 0.54));
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.status === 'running') {
+        IosActivitySpinner({
+          spinnerSize: this.indicatorSize,
+          tintColor: this.spinnerColor
+        })
+      } else if (this.status === 'failed') {
+        Row()
+          .width(this.getDotSize())
+          .height(this.getDotSize())
+          .borderRadius(this.getDotSize() / 2)
+          .backgroundColor(PaseoColors.STATUS_DANGER)
+          .shadow({
+            radius: 4,
+            color: '#4DFF453A',
+            offsetX: 0,
+            offsetY: 0
+          })
+      } else {
+        Row()
+          .width(this.getDotSize())
+          .height(this.getDotSize())
+          .borderRadius(this.getDotSize() / 2)
+          .backgroundColor(PaseoColors.STATUS_SUCCESS)
+          .shadow({
+            radius: 4,
+            color: '#4D30D158',
+            offsetX: 0,
+            offsetY: 0
+          })
+      }
+    }
+    .width(this.indicatorSize)
+    .height(this.indicatorSize)
+    .flexShrink(0)
+  }
+}
