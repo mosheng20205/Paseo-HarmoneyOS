@@ -2135,7 +2135,9 @@ export struct NativeChatPage {
   }
 
   private openChatMoreSheet(): void {
-    this.renameWorkspaceDraft = this.currentWorkspace ? this.currentWorkspace.getDisplayName() : '';
+    this.renameWorkspaceDraft = (this.currentWorkspace && (this.currentWorkspace.hasExplicitTitle() || this.currentWorkspace.getDisplayName() !== '新会话'))
+      ? this.currentWorkspace.getDisplayName()
+      : '';
     this.renameAgentDraft = this.agent ? this.agent.getDisplayTitle() : '';
     this.isRenamingItem = false;
     this.openBottomSheet('chat_more');

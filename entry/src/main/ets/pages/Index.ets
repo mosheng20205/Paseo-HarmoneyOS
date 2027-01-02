@@ -898,7 +898,9 @@ struct Index {
     const latest = this.findWorkspaceById(ws.id) ?? ws;
     this.actionWorkspace = latest;
     this.actionAgent = null;
-    this.renameDraftText = latest.getDisplayName();
+    this.renameDraftText = (!latest.hasExplicitTitle() && latest.getDisplayName() === '新会话')
+      ? ''
+      : latest.getDisplayName();
     this.isRenamingSession = false;
     this.openHomeSheet('session_actions');
   }
@@ -6994,7 +6996,7 @@ struct Index {
                       this.getGridColumns() === 1
                     )
                   }
-                }, (ws: WorkspaceSummary, index: number) => `pin_ws_${ws.id}_${index === 0 ? 'f' : ''}_${index === this.getPinnedWorkspaces().length - 1 ? 'l' : ''}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.status}_${ws.waitingOn}_${ws.activityAt}_${ws.agentCount}_${ws.primaryAgentId}_${ws.primaryAgentTitle}`)
+                }, (ws: WorkspaceSummary, index: number) => `pin_ws_${ws.id}_${index === 0 ? 'f' : ''}_${index === this.getPinnedWorkspaces().length - 1 ? 'l' : ''}_${ws.getDisplayName()}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.status}_${ws.waitingOn}_${ws.activityAt}_${ws.agentCount}_${ws.primaryAgentId}_${ws.primaryAgentTitle}`)
 
                 if (this.getPinnedWorkspaces().length > 0 && this.getPinnedAgents().length > 0) {
                   ListItem() {

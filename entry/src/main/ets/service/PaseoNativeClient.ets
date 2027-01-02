@@ -4,6 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { NoiseNkClientSession } from '../crypto/NoiseNkChannel';
 import { decodeBase64, encodeBase64, utf8Decode, utf8Encode, concatBytes } from '../crypto/NoiseCrypto';
+import { extractShortChineseSessionTitle, isGenericWorkspaceName } from './SessionTitleExtractor';
 import {
   AgentMetricItem,
   AgentModeItem,
@@ -363,6 +364,9 @@ export class PaseoNativeClient {
   private lanTcpWs: LanTcpWebSocket | null = null;
   private noiseSession: NoiseNkClientSession | null = null;
   private usingRelay: boolean = false;
+  private pendingAutoTitleWorkspaceIds: Set<string> = new Set<string>();
+  private autoNamedWorkspaceIds: Set<string> = new Set<string>();
+  private inFlightAutoTitles: Map<string, string> = new Map<string, string>();
   private generation: number = 0;
   private seqCounter: number = 1;
   private clientId: string = `ohos_native_${Date.now()}`;
@@ -720,6 +724,9 @@ export class PaseoNativeClient {
       this.emptyProjectsMap.clear();
       this.archivedWorkspaceSnapshots.clear();
       this.pendingUndoWorkspaceIds.clear();
+      this.pendingAutoTitleWorkspaceIds.clear();
+      this.autoNamedWorkspaceIds.clear();
+      this.inFlightAutoTitles.clear();
       this.emitAllDirectoryChanged();
     }
     this.botChangeSubId = '';
@@ -3102,6 +3109,12 @@ export class PaseoNativeClient {
       throw new Error(errText);
     }
     const resolvedTitle = trimmed.length === 0 ? '' : JsonHelper.str(payload, 'title', trimmed).trim();
+    if (resolvedTitle.length > 0) {
+      this.autoNamedWorkspaceIds.add(workspaceId);
+      this.pendingAutoTitleWorkspaceIds.delete(workspaceId);
+    } else {
+      this.inFlightAutoTitles.delete(workspaceId);
+    }
     const ws = this.workspacesMap.get(workspaceId);
     if (ws) {
       const nextWs = ws.clone();
@@ -4082,6 +4095,73 @@ export class PaseoNativeClient {
     if (!JsonHelper.bool(payload, 'accepted', true)) {
       throw new Error(JsonHelper.str(payload, 'error', '发送消息被拒绝'));
     }
+    this.maybeAutoNameWorkspaceFromFirstMessage(agentId, text, attachments);
+  }
+
+  private extractAutoTitleFromAttachments(
+    text: string,
+    attachments: Array<PendingComposerAttachment>
+  ): string {
+    let hasFork = false;
+    let hasImage = false;
+    let firstFileName = '';
+    for (let i = 0; i < attachments.length; i++) {
+      const att = attachments[i];
+      if (att.isForkContext()) {
+        hasFork = true;
+      } else if (att.isImage) {
+        hasImage = true;
+      } else if (firstFileName.length === 0 && att.fileName.trim().length > 0) {
+        firstFileName = att.fileName.trim();
+      }
+    }
+    return extractShortChineseSessionTitle(text, 12, hasFork, hasImage, firstFileName);
+  }
+
+  private maybeAutoNameWorkspaceFromFirstMessage(
+    agentId: string,
+    text: string,
+    attachments: Array<PendingComposerAttachment>
+  ): void {
+    const agent = this.agentsMap.get(agentId);
+    if (!agent || agent.workspaceId.length === 0) {
+      return;
+    }
+    const ws = this.workspacesMap.get(agent.workspaceId);
+    if (!ws || ws.title.trim().length > 0) {
+      return;
+    }
+    if (this.autoNamedWorkspaceIds.has(ws.id) || this.inFlightAutoTitles.has(ws.id)) {
+      return;
+    }
+    const isEligible = this.pendingAutoTitleWorkspaceIds.has(ws.id) ||
+      isGenericWorkspaceName(ws.name, ws.branch);
+    if (!isEligible) {
+      return;
+    }
+    const autoTitle = this.extractAutoTitleFromAttachments(text, attachments);
+    if (autoTitle.length === 0) {
+      return;
+    }
+    const targetWsId = ws.id;
+    this.autoNamedWorkspaceIds.add(targetWsId);
+    this.pendingAutoTitleWorkspaceIds.delete(targetWsId);
+    this.inFlightAutoTitles.set(targetWsId, autoTitle);
+
+    const optimistic = ws.clone();
+    optimistic.title = autoTitle;
+    optimistic.name = autoTitle;
+    this.workspacesMap.set(targetWsId, optimistic);
+    this.emitAllDirectoryChanged();
+
+    this.renameWorkspace(targetWsId, autoTitle)
+      .then(() => {
+        this.inFlightAutoTitles.delete(targetWsId);
+      })
+      .catch((err: Error) => {
+        this.inFlightAutoTitles.delete(targetWsId);
+        hilog.warn(DOMAIN, TAG, 'auto-name workspace failed: %{public}s', err.message);
+      });
   }
 
   public async cancelAgent(agentId: string): Promise<void> {
@@ -4208,11 +4288,10 @@ export class PaseoNativeClient {
     for (let i = 0; i < initialAttachments.length; i++) {
       task.initialAttachments.push(initialAttachments[i]);
     }
-    task.workspaceName = task.title.length > 0
+    const autoPreviewTitle = task.title.length > 0
       ? task.title
-      : (task.initialPrompt.length > 0
-        ? (task.initialPrompt.length > 26 ? `${task.initialPrompt.substring(0, 26)}…` : task.initialPrompt)
-        : '新会话');
+      : this.extractAutoTitleFromAttachments(task.initialPrompt, task.initialAttachments);
+    task.workspaceName = autoPreviewTitle.length > 0 ? autoPreviewTitle : '新会话';
     task.idempotencyKey = `ohos_ws_${Date.now()}_${this.seqCounter++}`;
 
     this.creationTasks.set(task.taskId, task);
@@ -4510,6 +4589,10 @@ export class PaseoNativeClient {
       : `ohos_ws_${Date.now()}_${this.seqCounter++}`;
     const trimmedPrompt = initialPrompt.trim();
     const trimmedTitle = sessionTitle.trim();
+    const autoExtractedTitle = trimmedTitle.length === 0
+      ? this.extractAutoTitleFromAttachments(trimmedPrompt, initialAttachments)
+      : '';
+    const effectiveTitle = trimmedTitle.length > 0 ? trimmedTitle : autoExtractedTitle;
     const hasRealProject = projectId.length > 0 &&
       !projectId.startsWith('name:') &&
       projectId !== 'ungrouped';
@@ -4575,8 +4658,8 @@ export class PaseoNativeClient {
       'source': sourceObj,
       'agent': agentObj
     };
-    if (trimmedTitle.length > 0) {
-      reqObj['title'] = trimmedTitle;
+    if (effectiveTitle.length > 0) {
+      reqObj['title'] = effectiveTitle;
     }
     if (trimmedPrompt.length > 0) {
       const ctxObj: Record<string, Object> = {
@@ -4596,6 +4679,15 @@ export class PaseoNativeClient {
     if (wsRec) {
       createdWs = this.parseWorkspace(wsRec);
       if (createdWs.id.length > 0) {
+        if (effectiveTitle.length > 0) {
+          if (createdWs.title.trim().length === 0) {
+            createdWs.title = effectiveTitle;
+            createdWs.name = effectiveTitle;
+          }
+          this.autoNamedWorkspaceIds.add(createdWs.id);
+        } else if (createdWs.title.trim().length === 0) {
+          this.pendingAutoTitleWorkspaceIds.add(createdWs.id);
+        }
         this.workspacesMap.set(createdWs.id, createdWs);
       }
     }
@@ -4633,7 +4725,7 @@ export class PaseoNativeClient {
     this.scheduleDirectoryChanged();
     return {
       workspaceId: createdWs ? createdWs.id : '',
-      workspaceName: createdWs ? createdWs.getDisplayName() : (trimmedTitle.length > 0 ? trimmedTitle : '新会话'),
+      workspaceName: createdWs ? createdWs.getDisplayName() : (effectiveTitle.length > 0 ? effectiveTitle : '新会话'),
       agentId: createdAgentId
     };
   }
@@ -5065,6 +5157,19 @@ export class PaseoNativeClient {
     ws.pinnedAt = JsonHelper.str(rec, 'pinnedAt');
     ws.archivedAt = JsonHelper.str(rec, 'archivedAt');
     ws.waitingOn = JsonHelper.num(rec, 'waitingOn', 0);
+    if (ws.id.length > 0) {
+      const prev = this.workspacesMap.get(ws.id);
+      if (prev) {
+        ws.primaryAgentRawTitle = prev.primaryAgentRawTitle;
+      }
+      if (ws.title.trim().length === 0) {
+        const inFlight = this.inFlightAutoTitles.get(ws.id);
+        if (inFlight && inFlight.length > 0) {
+          ws.title = inFlight;
+          ws.name = inFlight;
+        }
+      }
+    }
     return ws;
   }
 
@@ -5922,6 +6027,14 @@ export class PaseoNativeClient {
       ws.pendingPermissionCount = perms;
       ws.primaryAgentId = ags.length > 0 ? ags[0].id : '';
       ws.primaryAgentTitle = ags.length > 0 ? ags[0].getDisplayTitle() : '';
+      let rawPrimaryTitle = '';
+      for (let i = 0; i < ags.length; i++) {
+        if (ags[i].title.trim().length > 0) {
+          rawPrimaryTitle = ags[i].title.trim();
+          break;
+        }
+      }
+      ws.primaryAgentRawTitle = rawPrimaryTitle;
       ws.primaryProvider = ags.length > 0 ? ags[0].provider : '';
       list.push(ws);
     });

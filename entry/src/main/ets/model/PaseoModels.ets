@@ -3,6 +3,7 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { decodeBase64, utf8Decode } from '../crypto/NoiseCrypto';
+import { extractShortChineseSessionTitle, isGenericWorkspaceName } from '../service/SessionTitleExtractor';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoModels';
@@ -1352,6 +1353,7 @@ export class WorkspaceSummary {
   pendingPermissionCount: number = 0;
   primaryAgentId: string = '';
   primaryAgentTitle: string = '';
+  primaryAgentRawTitle: string = '';
   primaryProvider: string = '';
 
   public isPinned(): boolean {
@@ -1388,17 +1390,26 @@ export class WorkspaceSummary {
     return this.projectKind === 'git' || this.branch.length > 0 || this.workspaceKind === 'worktree';
   }
 
+  public hasExplicitTitle(): boolean {
+    return this.title.trim().length > 0;
+  }
+
   public getDisplayName(): string {
     if (this.title.trim().length > 0) {
       return this.title.trim();
     }
-    if (this.name.trim().length > 0) {
+    if (this.name.trim().length > 0 && !isGenericWorkspaceName(this.name, this.branch)) {
       return this.name.trim();
     }
-    if (this.projectDisplayName.trim().length > 0) {
-      return this.projectDisplayName.trim();
+    const rawAgentTitle = this.primaryAgentRawTitle.trim();
+    if (rawAgentTitle.length > 0 && !isGenericWorkspaceName(rawAgentTitle, this.branch)) {
+      const extracted = extractShortChineseSessionTitle(rawAgentTitle);
+      if (extracted.length > 0) {
+        return extracted;
+      }
+      return rawAgentTitle;
     }
-    return this.id;
+    return '新会话';
   }
 
   public clone(): WorkspaceSummary {
@@ -1425,6 +1436,7 @@ export class WorkspaceSummary {
     copy.pendingPermissionCount = this.pendingPermissionCount;
     copy.primaryAgentId = this.primaryAgentId;
     copy.primaryAgentTitle = this.primaryAgentTitle;
+    copy.primaryAgentRawTitle = this.primaryAgentRawTitle;
     copy.primaryProvider = this.primaryProvider;
     return copy;
   }
@@ -1456,16 +1468,17 @@ export class ArchivedWorkspaceSummary {
   agents: Array<ArchivedWorkspaceAgentItem> = [];
 
   public getDisplayName(): string {
-    if (this.name.trim().length > 0) {
+    if (this.name.trim().length > 0 && !isGenericWorkspaceName(this.name, this.branch)) {
       return this.name.trim();
     }
     if (this.agents.length > 0 && this.agents[0].title.trim().length > 0) {
+      const extracted = extractShortChineseSessionTitle(this.agents[0].title);
+      if (extracted.length > 0) {
+        return extracted;
+      }
       return this.agents[0].title.trim();
     }
-    if (this.projectName.trim().length > 0) {
-      return this.projectName.trim();
-    }
-    return this.workspaceId.length > 10 ? `会话 ${this.workspaceId.substring(0, 8)}` : this.workspaceId;
+    return '未命名会话';
   }
 
   public getPrimaryAgentId(): string {
