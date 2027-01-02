@@ -328,6 +328,12 @@ interface ActiveBinaryFileDownload {
   receivedBytes: number;
 }
 
+interface PendingConnectionWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timerId: number;
+}
+
 class RaceAttempt {
   channel: 'direct' | 'relay';
   endpointLabel: string;
@@ -335,6 +341,7 @@ class RaceAttempt {
   lanTcpWs: LanTcpWebSocket | null = null;
   ws: webSocket.WebSocket | null = null;
   noiseSession: NoiseNkClientSession | null = null;
+  wsSendChain: Promise<void> = Promise.resolve();
   relayHelloRetryTimer: number = -1;
   connectTimeoutTimer: number = -1;
   startedAt: number = 0;
@@ -456,7 +463,10 @@ export class PaseoNativeClient {
   private ws: webSocket.WebSocket | null = null;
   private lanTcpWs: LanTcpWebSocket | null = null;
   private noiseSession: NoiseNkClientSession | null = null;
+  private wsSendChain: Promise<void> = Promise.resolve();
   private usingRelay: boolean = false;
+  private lastKnownServerId: string = '';
+  private connectionWaiters: Array<PendingConnectionWaiter> = [];
   private pendingAutoTitleWorkspaceIds: Set<string> = new Set<string>();
   private autoNamedWorkspaceIds: Set<string> = new Set<string>();
   private inFlightAutoTitles: Map<string, string> = new Map<string, string>();
@@ -977,6 +987,7 @@ export class PaseoNativeClient {
     this.probeSeq += 1;
     this.activeLatencyMs = -1;
     if (!sameProfile) {
+      this.lastKnownServerId = profile.serverId.trim();
       this.directLatencyMs = -1;
       this.relayLatencyMs = -1;
       this.latencyUpdatedAt = 0;
@@ -1035,7 +1046,71 @@ export class PaseoNativeClient {
     this.closeAllRaceAttempts();
     this.closeCurrentSocket();
     this.rejectAllPendingRpcs('连接已断开');
+    this.rejectAllConnectionWaiters('连接已断开');
     this.updateState('disconnected', '', '', '', '', '');
+  }
+
+  public getStableServerId(): string {
+    if (this.connState.serverId.trim().length > 0) {
+      return this.connState.serverId.trim();
+    }
+    if (this.lastKnownServerId.trim().length > 0) {
+      return this.lastKnownServerId.trim();
+    }
+    if (this.profile && this.profile.serverId.trim().length > 0) {
+      return this.profile.serverId.trim();
+    }
+    return 'local';
+  }
+
+  public waitForConnection(timeoutMs: number = 12000): Promise<void> {
+    if (this.connState.status === 'connected') {
+      return Promise.resolve();
+    }
+    if (this.manualDisconnect || this.authRejected || !this.profile) {
+      return Promise.reject(new Error('尚未连接到 Paseo 主机'));
+    }
+    const safeTimeout = timeoutMs > 0 ? timeoutMs : 12000;
+    return new Promise<void>((resolve, reject) => {
+      const waiter: PendingConnectionWaiter = {
+        resolve: resolve,
+        reject: reject,
+        timerId: -1
+      };
+      waiter.timerId = setTimeout(() => {
+        const idx = this.connectionWaiters.indexOf(waiter);
+        if (idx >= 0) {
+          this.connectionWaiters.splice(idx, 1);
+        }
+        reject(new Error('等待中继重连超时'));
+      }, safeTimeout);
+      this.connectionWaiters.push(waiter);
+    });
+  }
+
+  private resolveAllConnectionWaiters(): void {
+    if (this.connectionWaiters.length === 0) {
+      return;
+    }
+    const list = this.connectionWaiters;
+    this.connectionWaiters = [];
+    for (let i = 0; i < list.length; i++) {
+      clearTimeout(list[i].timerId);
+      list[i].resolve();
+    }
+  }
+
+  private rejectAllConnectionWaiters(reason: string): void {
+    if (this.connectionWaiters.length === 0) {
+      return;
+    }
+    const list = this.connectionWaiters;
+    this.connectionWaiters = [];
+    const err = new Error(reason);
+    for (let i = 0; i < list.length; i++) {
+      clearTimeout(list[i].timerId);
+      list[i].reject(err);
+    }
   }
 
   public switchChannel(mode: 'direct' | 'relay' | 'auto'): void {
@@ -1577,17 +1652,26 @@ export class PaseoNativeClient {
       if (!attempt.noiseSession || !attempt.noiseSession.isReady()) {
         return;
       }
-      const record = attempt.noiseSession.encryptTextFrame(helloJson);
-      if (attempt.noiseSession.usesBinaryCiphertext()) {
-        const buf: ArrayBuffer = record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength);
-        attempt.ws.send(buf).catch((err: BusinessError) => {
-          hilog.warn(DOMAIN, TAG, 'send encrypted attempt hello failed: %{public}s', err.message);
-        });
-      } else {
-        attempt.ws.send(encodeBase64(record)).catch((err: BusinessError) => {
-          hilog.warn(DOMAIN, TAG, 'send encrypted b64 attempt hello failed: %{public}s', err.message);
-        });
-      }
+      const targetWs = attempt.ws;
+      const targetNoise = attempt.noiseSession;
+      const sendTask = attempt.wsSendChain.then(async () => {
+        if (attempt.closed && !attempt.promoted) {
+          return;
+        }
+        if (!targetNoise.isReady()) {
+          return;
+        }
+        const record = targetNoise.encryptTextFrame(helloJson);
+        if (targetNoise.usesBinaryCiphertext()) {
+          const buf: ArrayBuffer = record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength);
+          await targetWs.send(buf);
+        } else {
+          await targetWs.send(encodeBase64(record));
+        }
+      });
+      attempt.wsSendChain = sendTask.catch((err: BusinessError) => {
+        hilog.warn(DOMAIN, TAG, 'send encrypted attempt hello failed: %{public}s', err.message ?? String(err));
+      });
       return;
     }
     attempt.ws.send(helloJson).catch((err: BusinessError) => {
@@ -1724,9 +1808,11 @@ export class PaseoNativeClient {
     this.lanTcpWs = winner.lanTcpWs;
     this.ws = winner.ws;
     this.noiseSession = winner.noiseSession;
+    this.wsSendChain = winner.wsSendChain;
     winner.lanTcpWs = null;
     winner.ws = null;
     winner.noiseSession = null;
+    winner.wsSendChain = Promise.resolve();
 
     const now = Date.now();
     this.lastInboundAt = now;
@@ -1774,6 +1860,9 @@ export class PaseoNativeClient {
 
   private onConnectedServerInfo(endpointLabel: string, payload: Record<string, Object>): void {
     const serverId = JsonHelper.str(payload, 'serverId');
+    if (serverId.trim().length > 0) {
+      this.lastKnownServerId = serverId.trim();
+    }
     const version = JsonHelper.str(payload, 'version');
     const featuresRec = JsonHelper.asRecord(payload['features']);
     this.serverSupportsProviderOptionControls = JsonHelper.bool(featuresRec, 'providerOptionControls', false);
@@ -1791,6 +1880,7 @@ export class PaseoNativeClient {
       version,
       ''
     );
+    this.resolveAllConnectionWaiters();
     this.lanSlowerStreak = 0;
     this.sendPingProbe(true);
     this.bootstrapSubscriptions();
@@ -2034,6 +2124,42 @@ export class PaseoNativeClient {
     return JSON.stringify(helloObj);
   }
 
+  /**
+   * 严格串行化中继加密发送队列：
+   * 保证 Noise NK 加密与 OpenHarmony webSocket.send() 按完全一致的 FIFO 顺序执行，
+   * 避免并发 ws.send 经底层线程池乱序到达 Daemon 触发 Noise AEAD 认证失败（1011 断连）。
+   */
+  private enqueueRelaySend(isBinary: boolean, text: string, binaryBytes: Uint8Array | null): Promise<void> {
+    const targetWs = this.ws;
+    const targetNoise = this.noiseSession;
+    const targetGen = this.generation;
+    if (!targetWs) {
+      return Promise.reject(new Error('WebSocket 未连接'));
+    }
+    if (!targetNoise || !targetNoise.isReady()) {
+      return Promise.reject(new Error('E2EE 通道尚未就绪'));
+    }
+    const task = this.wsSendChain.then(async () => {
+      if (this.generation !== targetGen || this.ws !== targetWs || this.noiseSession !== targetNoise) {
+        throw new Error('中继连接已切换');
+      }
+      if (!targetNoise.isReady()) {
+        throw new Error('E2EE 通道已关闭');
+      }
+      const record = isBinary
+        ? targetNoise.encryptBinaryFrame(binaryBytes ? binaryBytes : new Uint8Array(0))
+        : targetNoise.encryptTextFrame(text);
+      if (targetNoise.usesBinaryCiphertext()) {
+        const buf: ArrayBuffer = record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength);
+        await targetWs.send(buf);
+      } else {
+        await targetWs.send(encodeBase64(record));
+      }
+    });
+    this.wsSendChain = task.catch(() => {});
+    return task;
+  }
+
   private sendRawJson(jsonText: string): void {
     if (!this.usingRelay && this.lanTcpWs) {
       this.lanTcpWs.sendText(jsonText).catch((err: Error) => {
@@ -2048,21 +2174,21 @@ export class PaseoNativeClient {
       if (!this.noiseSession || !this.noiseSession.isReady()) {
         throw new Error('E2EE 通道尚未就绪');
       }
-      const record = this.noiseSession.encryptTextFrame(jsonText);
-      if (this.noiseSession.usesBinaryCiphertext()) {
-        const buf: ArrayBuffer = record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength);
-        this.ws.send(buf).catch((err: BusinessError) => {
-          hilog.warn(DOMAIN, TAG, 'send encrypted binary failed: %{public}s', err.message);
-        });
-      } else {
-        this.ws.send(encodeBase64(record)).catch((err: BusinessError) => {
-          hilog.warn(DOMAIN, TAG, 'send encrypted b64 failed: %{public}s', err.message);
-        });
-      }
+      this.enqueueRelaySend(false, jsonText, null).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'send encrypted relay json failed: %{public}s', err.message);
+      });
       return;
     }
-    this.ws.send(jsonText).catch((err: BusinessError) => {
-      hilog.warn(DOMAIN, TAG, 'send plain json failed: %{public}s', err.message);
+    const targetWs = this.ws;
+    const targetGen = this.generation;
+    const task = this.wsSendChain.then(async () => {
+      if (this.generation !== targetGen || this.ws !== targetWs) {
+        return;
+      }
+      await targetWs.send(jsonText);
+    });
+    this.wsSendChain = task.catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, 'send plain json failed: %{public}s', err.message ?? String(err));
     });
   }
 
@@ -2075,23 +2201,23 @@ export class PaseoNativeClient {
       throw new Error('WebSocket 未连接');
     }
     if (this.usingRelay) {
-      if (!this.noiseSession || !this.noiseSession.isReady()) {
-        throw new Error('E2EE 通道尚未就绪');
-      }
-      const record = this.noiseSession.encryptBinaryFrame(frameBytes);
-      if (this.noiseSession.usesBinaryCiphertext()) {
-        const buf: ArrayBuffer = record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength);
-        await this.ws.send(buf);
-      } else {
-        await this.ws.send(encodeBase64(record));
-      }
+      await this.enqueueRelaySend(true, '', frameBytes);
       return;
     }
+    const targetWs = this.ws;
+    const targetGen = this.generation;
     const plainBuf: ArrayBuffer = frameBytes.buffer.slice(
       frameBytes.byteOffset,
       frameBytes.byteOffset + frameBytes.byteLength
     );
-    await this.ws.send(plainBuf);
+    const task = this.wsSendChain.then(async () => {
+      if (this.generation !== targetGen || this.ws !== targetWs) {
+        throw new Error('WebSocket 已切换');
+      }
+      await targetWs.send(plainBuf);
+    });
+    this.wsSendChain = task.catch(() => {});
+    await task;
   }
 
   private sendSessionPayload(messageObj: Record<string, Object>): void {
@@ -2173,6 +2299,7 @@ export class PaseoNativeClient {
       this.clearAllTimers();
       this.closeCurrentSocket();
       this.rejectAllPendingRpcs(detail);
+      this.rejectAllConnectionWaiters(detail);
       this.updateState('error', this.connState.activeChannel, this.connState.endpointLabel, '', '', detail);
       return;
     }
@@ -5157,12 +5284,16 @@ export class PaseoNativeClient {
    * 通过 Paseo 官方 file_explorer_request 协议从 Daemon 读取文件字节
    * 优先走二进制分片通道（0x10/0x11/0x12），兼容旧版 JSON base64 回退
    */
-  public readFile(
+  public async readFile(
     cwd: string,
     filePath: string,
     maxBytes: number = 16 * 1024 * 1024,
     timeoutMs: number = 30000
   ): Promise<DaemonReadFileResult> {
+    if (this.connState.status !== 'connected') {
+      const waitBudget = Math.min(12000, Math.max(3000, Math.floor(timeoutMs / 2)));
+      await this.waitForConnection(waitBudget);
+    }
     return new Promise<DaemonReadFileResult>((resolve, reject) => {
       if (this.connState.status !== 'connected') {
         reject(new Error('尚未连接到 Paseo 主机'));
@@ -5173,6 +5304,8 @@ export class PaseoNativeClient {
         if (this.pendingFileReads.has(reqId)) {
           this.pendingFileReads.delete(reqId);
           this.activeFileDownloads.delete(reqId);
+          hilog.warn(DOMAIN, TAG, 'readFile timeout (reqId=%{public}s, relay=%{public}s, path=%{public}s)',
+            reqId, String(this.usingRelay), filePath);
           reject(new Error('拉取图片超时'));
         }
       }, timeoutMs);
@@ -7745,6 +7878,7 @@ export class PaseoNativeClient {
   }
 
   private closeCurrentSocket(): void {
+    this.wsSendChain = Promise.resolve();
     if (this.noiseSession) {
       this.noiseSession.close();
       this.noiseSession = null;

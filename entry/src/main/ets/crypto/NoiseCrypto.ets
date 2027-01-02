@@ -22,7 +22,6 @@ const SHA256_K: Uint32Array = new Uint32Array([
 
 const P25519: bigint = (1n << 255n) - 19n;
 const A24: bigint = 121665n;
-const P1305: bigint = (1n << 130n) - 5n;
 
 const utf8Encoder: util.TextEncoder = new util.TextEncoder('utf-8');
 const utf8Decoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
@@ -227,21 +226,13 @@ function chachaQuarterRound(s: Uint32Array, a: number, b: number, c: number, d: 
   s[b] = rotl32((s[b] ^ s[c]) >>> 0, 7);
 }
 
-function chacha20Block(key: Uint8Array, counter: number, nonce: Uint8Array): Uint8Array {
-  const state = new Uint32Array(16);
-  state[0] = 0x61707865;
-  state[1] = 0x3320646e;
-  state[2] = 0x79622d32;
-  state[3] = 0x6b206574;
-  for (let i = 0; i < 8; i++) {
-    state[4 + i] = readU32LE(key, i * 4);
-  }
+function chacha20BlockInto(
+  state: Uint32Array,
+  working: Uint32Array,
+  out: Uint8Array,
+  counter: number
+): void {
   state[12] = counter >>> 0;
-  state[13] = readU32LE(nonce, 0);
-  state[14] = readU32LE(nonce, 4);
-  state[15] = readU32LE(nonce, 8);
-
-  const working = new Uint32Array(16);
   for (let i = 0; i < 16; i++) {
     working[i] = state[i];
   }
@@ -257,19 +248,47 @@ function chacha20Block(key: Uint8Array, counter: number, nonce: Uint8Array): Uin
     chachaQuarterRound(working, 3, 4, 9, 14);
   }
 
-  const out = new Uint8Array(64);
   for (let i = 0; i < 16; i++) {
     writeU32LE(out, i * 4, (working[i] + state[i]) >>> 0);
   }
+}
+
+function initChaChaState(key: Uint8Array, counter: number, nonce: Uint8Array): Uint32Array {
+  const state = new Uint32Array(16);
+  state[0] = 0x61707865;
+  state[1] = 0x3320646e;
+  state[2] = 0x79622d32;
+  state[3] = 0x6b206574;
+  for (let i = 0; i < 8; i++) {
+    state[4 + i] = readU32LE(key, i * 4);
+  }
+  state[12] = counter >>> 0;
+  state[13] = readU32LE(nonce, 0);
+  state[14] = readU32LE(nonce, 4);
+  state[15] = readU32LE(nonce, 8);
+  return state;
+}
+
+function chacha20Block(key: Uint8Array, counter: number, nonce: Uint8Array): Uint8Array {
+  const state = initChaChaState(key, counter, nonce);
+  const working = new Uint32Array(16);
+  const out = new Uint8Array(64);
+  chacha20BlockInto(state, working, out, counter);
   return out;
 }
 
 function chacha20Xor(key: Uint8Array, counter: number, nonce: Uint8Array, input: Uint8Array): Uint8Array {
   const out = new Uint8Array(input.byteLength);
+  if (input.byteLength === 0) {
+    return out;
+  }
+  const state = initChaChaState(key, counter, nonce);
+  const working = new Uint32Array(16);
+  const keystream = new Uint8Array(64);
   let blockCounter = counter >>> 0;
   let offset = 0;
   while (offset < input.byteLength) {
-    const keystream = chacha20Block(key, blockCounter, nonce);
+    chacha20BlockInto(state, working, keystream, blockCounter);
     blockCounter = (blockCounter + 1) >>> 0;
     const take = Math.min(64, input.byteLength - offset);
     for (let i = 0; i < take; i++) {
@@ -298,30 +317,235 @@ function bigIntToLeBytes(value: bigint, length: number): Uint8Array {
   return out;
 }
 
+/**
+ * RFC 8439 Poly1305 MAC（10×13-bit limb 纯整数实现：中间项最大值 < 2^32 << 2^53，零 BigInt 分配、零精度丢失）
+ */
 function poly1305Mac(oneTimeKey: Uint8Array, msg: Uint8Array): Uint8Array {
-  const rBytes = new Uint8Array(16);
+  const rb = new Uint8Array(16);
   for (let i = 0; i < 16; i++) {
-    rBytes[i] = oneTimeKey[i];
+    rb[i] = oneTimeKey[i];
   }
-  rBytes[3] &= 15;
-  rBytes[7] &= 15;
-  rBytes[11] &= 15;
-  rBytes[15] &= 15;
-  rBytes[4] &= 252;
-  rBytes[8] &= 252;
-  rBytes[12] &= 252;
+  rb[3] &= 15;
+  rb[7] &= 15;
+  rb[11] &= 15;
+  rb[15] &= 15;
+  rb[4] &= 252;
+  rb[8] &= 252;
+  rb[12] &= 252;
 
-  const r = leBytesToBigInt(rBytes, 0, 16);
-  const s = leBytesToBigInt(oneTimeKey, 16, 16);
+  const r0 = (rb[0] | (rb[1] << 8)) & 0x1fff;
+  const r1 = ((rb[1] >>> 5) | (rb[2] << 3) | (rb[3] << 11)) & 0x1fff;
+  const r2 = ((rb[3] >>> 2) | (rb[4] << 6)) & 0x1fff;
+  const r3 = ((rb[4] >>> 7) | (rb[5] << 1) | (rb[6] << 9)) & 0x1fff;
+  const r4 = ((rb[6] >>> 4) | (rb[7] << 4) | (rb[8] << 12)) & 0x1fff;
+  const r5 = ((rb[8] >>> 1) | (rb[9] << 7)) & 0x1fff;
+  const r6 = ((rb[9] >>> 6) | (rb[10] << 2) | (rb[11] << 10)) & 0x1fff;
+  const r7 = ((rb[11] >>> 3) | (rb[12] << 5)) & 0x1fff;
+  const r8 = (rb[13] | (rb[14] << 8)) & 0x1fff;
+  const r9 = ((rb[14] >>> 5) | (rb[15] << 3)) & 0x1fff;
 
-  let acc = 0n;
-  for (let offset = 0; offset < msg.byteLength; offset += 16) {
-    const blockLen = Math.min(16, msg.byteLength - offset);
-    const n = leBytesToBigInt(msg, offset, blockLen) | (1n << BigInt(blockLen * 8));
-    acc = ((acc + n) * r) % P1305;
+  const s1 = r1 * 5;
+  const s2 = r2 * 5;
+  const s3 = r3 * 5;
+  const s4 = r4 * 5;
+  const s5 = r5 * 5;
+  const s6 = r6 * 5;
+  const s7 = r7 * 5;
+  const s8 = r8 * 5;
+  const s9 = r9 * 5;
+
+  let h0 = 0;
+  let h1 = 0;
+  let h2 = 0;
+  let h3 = 0;
+  let h4 = 0;
+  let h5 = 0;
+  let h6 = 0;
+  let h7 = 0;
+  let h8 = 0;
+  let h9 = 0;
+
+  const tail = new Uint8Array(16);
+  const totalLen = msg.byteLength;
+  let offset = 0;
+
+  while (offset < totalLen) {
+    const remaining = totalLen - offset;
+    let src: Uint8Array = msg;
+    let p = offset;
+    let hibit = 1 << 11; // bit 128 sits at bit 11 of limb 9 (117 + 11 = 128)
+    if (remaining < 16) {
+      tail.fill(0);
+      for (let i = 0; i < remaining; i++) {
+        tail[i] = msg[offset + i];
+      }
+      tail[remaining] = 1;
+      src = tail;
+      p = 0;
+      hibit = 0;
+    }
+
+    h0 += (src[p] | (src[p + 1] << 8)) & 0x1fff;
+    h1 += ((src[p + 1] >>> 5) | (src[p + 2] << 3) | (src[p + 3] << 11)) & 0x1fff;
+    h2 += ((src[p + 3] >>> 2) | (src[p + 4] << 6)) & 0x1fff;
+    h3 += ((src[p + 4] >>> 7) | (src[p + 5] << 1) | (src[p + 6] << 9)) & 0x1fff;
+    h4 += ((src[p + 6] >>> 4) | (src[p + 7] << 4) | (src[p + 8] << 12)) & 0x1fff;
+    h5 += ((src[p + 8] >>> 1) | (src[p + 9] << 7)) & 0x1fff;
+    h6 += ((src[p + 9] >>> 6) | (src[p + 10] << 2) | (src[p + 11] << 10)) & 0x1fff;
+    h7 += ((src[p + 11] >>> 3) | (src[p + 12] << 5)) & 0x1fff;
+    h8 += (src[p + 13] | (src[p + 14] << 8)) & 0x1fff;
+    h9 += (((src[p + 14] >>> 5) | (src[p + 15] << 3)) & 0x1fff) | hibit;
+
+    const d0 = h0 * r0 + h1 * s9 + h2 * s8 + h3 * s7 + h4 * s6 + h5 * s5 + h6 * s4 + h7 * s3 + h8 * s2 + h9 * s1;
+    const d1 = h0 * r1 + h1 * r0 + h2 * s9 + h3 * s8 + h4 * s7 + h5 * s6 + h6 * s5 + h7 * s4 + h8 * s3 + h9 * s2;
+    const d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s9 + h4 * s8 + h5 * s7 + h6 * s6 + h7 * s5 + h8 * s4 + h9 * s3;
+    const d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s9 + h5 * s8 + h6 * s7 + h7 * s6 + h8 * s5 + h9 * s4;
+    const d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0 + h5 * s9 + h6 * s8 + h7 * s7 + h8 * s6 + h9 * s5;
+    const d5 = h0 * r5 + h1 * r4 + h2 * r3 + h3 * r2 + h4 * r1 + h5 * r0 + h6 * s9 + h7 * s8 + h8 * s7 + h9 * s6;
+    const d6 = h0 * r6 + h1 * r5 + h2 * r4 + h3 * r3 + h4 * r2 + h5 * r1 + h6 * r0 + h7 * s9 + h8 * s8 + h9 * s7;
+    const d7 = h0 * r7 + h1 * r6 + h2 * r5 + h3 * r4 + h4 * r3 + h5 * r2 + h6 * r1 + h7 * r0 + h8 * s9 + h9 * s8;
+    const d8 = h0 * r8 + h1 * r7 + h2 * r6 + h3 * r5 + h4 * r4 + h5 * r3 + h6 * r2 + h7 * r1 + h8 * r0 + h9 * s9;
+    const d9 = h0 * r9 + h1 * r8 + h2 * r7 + h3 * r6 + h4 * r5 + h5 * r4 + h6 * r3 + h7 * r2 + h8 * r1 + h9 * r0;
+
+    let c = Math.floor(d0 / 8192);
+    h0 = d0 - c * 8192;
+    const t1 = d1 + c;
+    c = Math.floor(t1 / 8192);
+    h1 = t1 - c * 8192;
+    const t2 = d2 + c;
+    c = Math.floor(t2 / 8192);
+    h2 = t2 - c * 8192;
+    const t3 = d3 + c;
+    c = Math.floor(t3 / 8192);
+    h3 = t3 - c * 8192;
+    const t4 = d4 + c;
+    c = Math.floor(t4 / 8192);
+    h4 = t4 - c * 8192;
+    const t5 = d5 + c;
+    c = Math.floor(t5 / 8192);
+    h5 = t5 - c * 8192;
+    const t6 = d6 + c;
+    c = Math.floor(t6 / 8192);
+    h6 = t6 - c * 8192;
+    const t7 = d7 + c;
+    c = Math.floor(t7 / 8192);
+    h7 = t7 - c * 8192;
+    const t8 = d8 + c;
+    c = Math.floor(t8 / 8192);
+    h8 = t8 - c * 8192;
+    const t9 = d9 + c;
+    c = Math.floor(t9 / 8192);
+    h9 = t9 - c * 8192;
+
+    h0 += c * 5;
+    c = h0 >>> 13;
+    h0 &= 0x1fff;
+    h1 += c;
+
+    offset += 16;
   }
-  acc = (acc + s) & ((1n << 128n) - 1n);
-  return bigIntToLeBytes(acc, 16);
+
+  let c = h1 >>> 13;
+  h1 &= 0x1fff;
+  h2 += c;
+  c = h2 >>> 13;
+  h2 &= 0x1fff;
+  h3 += c;
+  c = h3 >>> 13;
+  h3 &= 0x1fff;
+  h4 += c;
+  c = h4 >>> 13;
+  h4 &= 0x1fff;
+  h5 += c;
+  c = h5 >>> 13;
+  h5 &= 0x1fff;
+  h6 += c;
+  c = h6 >>> 13;
+  h6 &= 0x1fff;
+  h7 += c;
+  c = h7 >>> 13;
+  h7 &= 0x1fff;
+  h8 += c;
+  c = h8 >>> 13;
+  h8 &= 0x1fff;
+  h9 += c;
+  c = h9 >>> 13;
+  h9 &= 0x1fff;
+  h0 += c * 5;
+  c = h0 >>> 13;
+  h0 &= 0x1fff;
+  h1 += c;
+
+  // Final conditional subtraction of p = 2^130 - 5
+  let g0 = h0 + 5;
+  c = g0 >>> 13;
+  g0 &= 0x1fff;
+  let g1 = h1 + c;
+  c = g1 >>> 13;
+  g1 &= 0x1fff;
+  let g2 = h2 + c;
+  c = g2 >>> 13;
+  g2 &= 0x1fff;
+  let g3 = h3 + c;
+  c = g3 >>> 13;
+  g3 &= 0x1fff;
+  let g4 = h4 + c;
+  c = g4 >>> 13;
+  g4 &= 0x1fff;
+  let g5 = h5 + c;
+  c = g5 >>> 13;
+  g5 &= 0x1fff;
+  let g6 = h6 + c;
+  c = g6 >>> 13;
+  g6 &= 0x1fff;
+  let g7 = h7 + c;
+  c = g7 >>> 13;
+  g7 &= 0x1fff;
+  let g8 = h8 + c;
+  c = g8 >>> 13;
+  g8 &= 0x1fff;
+  let g9 = (h9 + c - 8192) | 0;
+
+  const mask = (g9 >>> 31) - 1;
+  const nmask = ~mask;
+  h0 = (h0 & nmask) | (g0 & mask);
+  h1 = (h1 & nmask) | (g1 & mask);
+  h2 = (h2 & nmask) | (g2 & mask);
+  h3 = (h3 & nmask) | (g3 & mask);
+  h4 = (h4 & nmask) | (g4 & mask);
+  h5 = (h5 & nmask) | (g5 & mask);
+  h6 = (h6 & nmask) | (g6 & mask);
+  h7 = (h7 & nmask) | (g7 & mask);
+  h8 = (h8 & nmask) | (g8 & mask);
+  h9 = (h9 & nmask) | (g9 & mask);
+
+  // Convert 13-bit limbs back to 16 little-endian bytes and add s (oneTimeKey[16..31]) mod 2^128
+  const hBytes = new Uint8Array(16);
+  hBytes[0] = h0 & 0xff;
+  hBytes[1] = ((h0 >>> 8) | (h1 << 5)) & 0xff;
+  hBytes[2] = (h1 >>> 3) & 0xff;
+  hBytes[3] = ((h1 >>> 11) | (h2 << 2)) & 0xff;
+  hBytes[4] = ((h2 >>> 6) | (h3 << 7)) & 0xff;
+  hBytes[5] = (h3 >>> 1) & 0xff;
+  hBytes[6] = ((h3 >>> 9) | (h4 << 4)) & 0xff;
+  hBytes[7] = (h4 >>> 4) & 0xff;
+  hBytes[8] = ((h4 >>> 12) | (h5 << 1)) & 0xff;
+  hBytes[9] = ((h5 >>> 7) | (h6 << 6)) & 0xff;
+  hBytes[10] = (h6 >>> 2) & 0xff;
+  hBytes[11] = ((h6 >>> 10) | (h7 << 3)) & 0xff;
+  hBytes[12] = (h7 >>> 5) & 0xff;
+  hBytes[13] = h8 & 0xff;
+  hBytes[14] = ((h8 >>> 8) | (h9 << 5)) & 0xff;
+  hBytes[15] = (h9 >>> 3) & 0xff;
+
+  const out = new Uint8Array(16);
+  let carry = 0;
+  for (let i = 0; i < 16; i++) {
+    const sum = hBytes[i] + oneTimeKey[16 + i] + carry;
+    out[i] = sum & 0xff;
+    carry = sum >>> 8;
+  }
+  return out;
 }
 
 function pad16Length(len: number): number {

@@ -1,4 +1,5 @@
-import { NativeImageCacheService } from '../service/NativeImageCacheService';
+import { isPermanentImageError, NativeImageCacheService } from '../service/NativeImageCacheService';
+import { NativeConnectionState, PaseoClientListener, PaseoNativeClient } from '../service/PaseoNativeClient';
 import { PaseoColors, PaseoRadius } from '../theme/DesignTokens';
 
 /**
@@ -14,25 +15,51 @@ export struct NativeImageView {
   @Prop workspaceRoot: string = '';
   @Prop localUriHint: string = '';
   @Prop compact: boolean = false;
+  @Prop autoHideIfMissing: boolean = false;
   onPreview: (uri: string, alt: string) => void = (_uri: string, _alt: string) => {};
 
   @State resolvedUri: string = '';
   @State loadState: string = 'loading'; // 'loading' | 'ready' | 'error'
   @State errorMessage: string = '';
+  @State hiddenAsMissing: boolean = false;
 
   private loadSeq: number = 0;
+  private connListener: PaseoClientListener | null = null;
 
   aboutToAppear(): void {
+    const listener: PaseoClientListener = {
+      onConnectionStateChanged: (state: NativeConnectionState) => {
+        if (
+          state.status === 'connected' &&
+          this.loadState === 'error' &&
+          !this.hiddenAsMissing &&
+          !isPermanentImageError(this.errorMessage)
+        ) {
+          this.startLoad(false);
+        }
+      }
+    };
+    this.connListener = listener;
+    PaseoNativeClient.getInstance().addListener(listener);
     this.startLoad(false);
   }
 
+  aboutToDisappear(): void {
+    if (this.connListener) {
+      PaseoNativeClient.getInstance().removeListener(this.connListener);
+      this.connListener = null;
+    }
+  }
+
   private onSourceChanged(): void {
+    this.hiddenAsMissing = false;
     this.startLoad(false);
   }
 
   private startLoad(forceRefresh: boolean): void {
     this.loadSeq += 1;
     const seq = this.loadSeq;
+    this.hiddenAsMissing = false;
 
     if (this.localUriHint.trim().length > 0) {
       this.resolvedUri = this.localUriHint.trim();
@@ -72,13 +99,21 @@ export struct NativeImageView {
         if (seq !== this.loadSeq) {
           return;
         }
+        const msg = err.message && err.message.length > 0 ? err.message : '图片加载失败';
         this.loadState = 'error';
-        this.errorMessage = err.message && err.message.length > 0 ? err.message : '图片加载失败';
+        this.errorMessage = msg;
+        if (this.autoHideIfMissing && isPermanentImageError(msg)) {
+          this.hiddenAsMissing = true;
+        }
       });
   }
 
   build() {
-    if (this.compact) {
+    if (this.hiddenAsMissing) {
+      Row()
+        .width(0)
+        .height(0)
+    } else if (this.compact) {
       // 紧凑缩略图模式（用于用户气泡、Markdown 图片画廊、工具卡片、思考过程）
       Stack() {
         if (this.loadState === 'ready' && this.resolvedUri.length > 0) {

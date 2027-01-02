@@ -47,6 +47,7 @@ import { FilePickerService } from '../service/FilePickerService';
 import {
   ExtractedImageRef,
   extractImageRefsFromText,
+  extractToolCardImageRefs,
   NativeImageCacheService
 } from '../service/NativeImageCacheService';
 import { NativeMarkdownView } from '../components/NativeMarkdownView';
@@ -3562,8 +3563,7 @@ export struct NativeChatPage {
 
   private getTimelineItemImages(item: TimelineMessageItem): Array<ExtractedImageRef> {
     if (item.kind === 'tool') {
-      const combined = item.detailText.length > 0 ? `${item.text}\n${item.detailText}` : item.text;
-      return extractImageRefsFromText(combined);
+      return extractToolCardImageRefs(item.title, item.text, item.detailText);
     }
     if (item.kind === 'reasoning') {
       return extractImageRefsFromText(item.text);
@@ -5935,6 +5935,7 @@ export struct NativeChatPage {
           alt: images[0].alt,
           workspaceRoot: this.getEffectiveWorkspaceCwd(),
           compact: false,
+          autoHideIfMissing: true,
           onPreview: (uri: string, alt: string) => {
             this.openImagePreview(uri, alt);
           }
@@ -5954,6 +5955,7 @@ export struct NativeChatPage {
                 alt: img.alt,
                 workspaceRoot: this.getEffectiveWorkspaceCwd(),
                 compact: true,
+                autoHideIfMissing: true,
                 onPreview: (uri: string, alt: string) => {
                   this.openImagePreview(uri, alt);
                 }
@@ -6440,6 +6442,7 @@ export struct NativeChatPage {
               alt: this.getTimelineItemImages(item)[0].alt,
               workspaceRoot: this.getEffectiveWorkspaceCwd(),
               compact: false,
+              autoHideIfMissing: true,
               onPreview: (uri: string, alt: string) => {
                 this.openImagePreview(uri, alt);
               }

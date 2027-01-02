@@ -12,6 +12,72 @@ const TAG = 'NativeImageCache';
 const CACHE_SUBDIR = 'paseo_img_cache';
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_MEMORY_ENTRIES = 240;
+const MAX_CONCURRENT_IMAGE_FETCHES = 3;
+
+export function isPermanentImageError(message: string): boolean {
+  const lower = (message || '').toLowerCase();
+  return (
+    lower.indexOf('enoent') >= 0 ||
+    lower.indexOf('no such file') >= 0 ||
+    lower.indexOf('not a file') >= 0 ||
+    lower.indexOf('文件不存在') >= 0 ||
+    lower.indexOf('outside') >= 0 ||
+    lower.indexOf('permission denied') >= 0 ||
+    lower.indexOf('eacces') >= 0 ||
+    lower.indexOf('eperm') >= 0 ||
+    lower.indexOf('too large') >= 0 ||
+    lower.indexOf('文件过大') >= 0 ||
+    lower.indexOf('无法解析图片路径') >= 0 ||
+    lower.indexOf('图片地址为空') >= 0 ||
+    lower.indexOf('图片地址无效') >= 0 ||
+    lower.indexOf('图片内容为空') >= 0 ||
+    lower.indexOf('文件编码不支持') >= 0
+  );
+}
+
+export function isTransientImageError(message: string): boolean {
+  if (isPermanentImageError(message)) {
+    return false;
+  }
+  const lower = (message || '').toLowerCase();
+  return (
+    lower.indexOf('尚未连接') >= 0 ||
+    lower.indexOf('正在切换通道') >= 0 ||
+    lower.indexOf('连接已断开') >= 0 ||
+    lower.indexOf('连接已关闭') >= 0 ||
+    lower.indexOf('超时') >= 0 ||
+    lower.indexOf('e2ee') >= 0 ||
+    lower.indexOf('中继连接已切换') >= 0 ||
+    lower.indexOf('websocket') >= 0 ||
+    lower.indexOf('文件下载不完整') >= 0
+  );
+}
+
+function isPlaceholderImagePath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  if (/^data:image\//i.test(trimmed)) {
+    return false;
+  }
+  // 过滤示例代码/注释中的省略号或模板占位路径，如 file:///C:/Users/.../v2_chat_idle.jpeg、${dir}/a.png、<path>/a.png
+  if (
+    trimmed.indexOf('...') >= 0 ||
+    trimmed.indexOf('…') >= 0 ||
+    trimmed.indexOf('${') >= 0 ||
+    trimmed.indexOf('{{') >= 0 ||
+    trimmed.indexOf('}}') >= 0 ||
+    trimmed.indexOf('*') >= 0
+  ) {
+    return true;
+  }
+  const noScheme = trimmed.replace(/^[a-zA-Z]+:\/\//, '');
+  if (/[<>]/.test(noScheme)) {
+    return true;
+  }
+  return false;
+}
 
 export class ExtractedImageRef {
   url: string = '';
@@ -64,7 +130,7 @@ export function extractImageRefsFromText(text: string): Array<ExtractedImageRef>
   const seen: Set<string> = new Set<string>();
   const pushRef = (rawUrl: string, rawAlt: string = '') => {
     const cleaned = rawUrl.trim().replace(/^['"`<]+|['"`>,.;:)\]]+$/g, '');
-    if (cleaned.length === 0 || !isImageUrlOrPath(cleaned)) {
+    if (cleaned.length === 0 || !isImageUrlOrPath(cleaned) || isPlaceholderImagePath(cleaned)) {
       return;
     }
     const key = normalizeImageDedupKey(cleaned);
@@ -127,6 +193,53 @@ export function extractImageRefsFromText(text: string): Array<ExtractedImageRef>
   }
 
   return out;
+}
+
+function isCodeOrFileInspectionTool(toolName: string): boolean {
+  const lower = toolName.trim().toLowerCase();
+  if (lower.length === 0) {
+    return false;
+  }
+  return (
+    lower === 'read' ||
+    lower === 'read_file' ||
+    lower === 'view_file' ||
+    lower === 'edit' ||
+    lower === 'edit_file' ||
+    lower === 'write' ||
+    lower === 'write_file' ||
+    lower === 'multi_edit' ||
+    lower === 'apply_patch' ||
+    lower === 'search' ||
+    lower === 'grep' ||
+    lower === 'grep_search' ||
+    lower === 'find' ||
+    lower === 'find_by_name' ||
+    lower === 'glob' ||
+    lower === 'list_dir' ||
+    lower.endsWith(':read_file') ||
+    lower.endsWith(':edit_file') ||
+    lower.endsWith(':write_file') ||
+    lower.endsWith(':grep_search')
+  );
+}
+
+/**
+ * 从工具调用卡片提取真实图片引用：
+ * - 对于 read / edit / write / search 等代码/文件读写工具，若目标路径本身不是图片文件，
+ *   禁止从源码内容或 diff 中正则误匹配字符串字面量/注释（如 "C:\\qr.png" 或注释中的 ".../v2_chat_idle.jpeg"）。
+ * - 若目标路径本身是图片，或属于 shell / fetch / 生成图片等工具，正常提取真实图片引用。
+ */
+export function extractToolCardImageRefs(
+  toolName: string,
+  summaryText: string,
+  detailText: string
+): Array<ExtractedImageRef> {
+  if (isCodeOrFileInspectionTool(toolName)) {
+    return extractImageRefsFromText(summaryText);
+  }
+  const combined = detailText.length > 0 ? `${summaryText}\n${detailText}` : summaryText;
+  return extractImageRefsFromText(combined);
 }
 
 interface FileReadTarget {
@@ -383,6 +496,31 @@ export class NativeImageCacheService {
   private resolvedUriCache: Map<string, string> = new Map<string, string>();
   private inFlight: Map<string, Promise<string>> = new Map<string, Promise<string>>();
   private cacheDirReady: boolean = false;
+  private activeFetchCount: number = 0;
+  private fetchWaitQueue: Array<() => void> = [];
+
+  private async acquireFetchSlot(): Promise<void> {
+    if (this.activeFetchCount < MAX_CONCURRENT_IMAGE_FETCHES) {
+      this.activeFetchCount += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.fetchWaitQueue.push(() => {
+        this.activeFetchCount += 1;
+        resolve();
+      });
+    });
+  }
+
+  private releaseFetchSlot(): void {
+    this.activeFetchCount = Math.max(0, this.activeFetchCount - 1);
+    if (this.fetchWaitQueue.length > 0 && this.activeFetchCount < MAX_CONCURRENT_IMAGE_FETCHES) {
+      const next = this.fetchWaitQueue.shift();
+      if (next) {
+        next();
+      }
+    }
+  }
 
   public peekCachedUri(source: string, workspaceRoot: string = ''): string {
     const trimmed = source.trim();
@@ -435,8 +573,7 @@ export class NativeImageCacheService {
 
   private buildCacheKey(source: string, workspaceRoot: string): string {
     const client = PaseoNativeClient.getInstance();
-    const conn = client.getConnectionState();
-    const serverId = conn.serverId.length > 0 ? conn.serverId : 'local';
+    const serverId = client.getStableServerId();
     if (/^data:image\//i.test(source)) {
       return `data|${sha256Hex(source)}`;
     }
@@ -495,12 +632,34 @@ export class NativeImageCacheService {
     }
 
     const client = PaseoNativeClient.getInstance();
-    const fileResult: DaemonReadFileResult = await client.readFile(
-      target.cwd,
-      target.path,
-      MAX_IMAGE_BYTES,
-      35000
-    );
+    await this.acquireFetchSlot();
+    let fileResult: DaemonReadFileResult;
+    try {
+      try {
+        fileResult = await client.readFile(
+          target.cwd,
+          target.path,
+          MAX_IMAGE_BYTES,
+          35000
+        );
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        if (!isTransientImageError(firstMsg)) {
+          throw firstErr instanceof Error ? firstErr : new Error(firstMsg);
+        }
+        hilog.warn(DOMAIN, TAG, 'Transient image fetch error (%{public}s), waiting for reconnect and retrying: %{public}s',
+          firstMsg, target.path);
+        await client.waitForConnection(12000);
+        fileResult = await client.readFile(
+          target.cwd,
+          target.path,
+          MAX_IMAGE_BYTES,
+          35000
+        );
+      }
+    } finally {
+      this.releaseFetchSlot();
+    }
     if (fileResult.bytes.byteLength === 0) {
       throw new Error('图片内容为空');
     }
