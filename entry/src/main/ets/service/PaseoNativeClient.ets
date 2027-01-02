@@ -7097,22 +7097,29 @@ export class PaseoNativeClient {
       const detailRec = JsonHelper.asRecord(rec['detail']);
       let summary = '';
       let fullDetail = '';
+      let toolType = '';
+      let toolTarget = '';
       if (detailRec) {
         const dType = JsonHelper.str(detailRec, 'type');
+        toolType = dType;
         if (dType === 'shell') {
           summary = JsonHelper.str(detailRec, 'command');
+          toolTarget = summary;
           const out = JsonHelper.str(detailRec, 'output');
           fullDetail = out.length > 0 ? `$ ${summary}\n\n${out}` : `$ ${summary}`;
         } else if (dType === 'read' || dType === 'edit' || dType === 'write') {
           summary = JsonHelper.str(detailRec, 'filePath');
+          toolTarget = summary;
           const diff = JsonHelper.str(detailRec, 'unifiedDiff');
           const content = JsonHelper.str(detailRec, 'content');
           fullDetail = diff.length > 0 ? diff : (content.length > 0 ? content : summary);
         } else if (dType === 'search') {
           summary = JsonHelper.str(detailRec, 'query');
+          toolTarget = summary;
           fullDetail = JsonHelper.str(detailRec, 'content', summary);
         } else if (dType === 'fetch') {
           summary = JsonHelper.str(detailRec, 'url');
+          toolTarget = summary;
           fullDetail = JsonHelper.str(detailRec, 'result', summary);
         } else if (dType === 'plain_text') {
           summary = JsonHelper.str(detailRec, 'label', name);
@@ -7143,7 +7150,16 @@ export class PaseoNativeClient {
         fullDetail,
         status,
         callId,
-        timestamp
+        timestamp,
+        [],
+        [],
+        '',
+        '',
+        '',
+        '',
+        false,
+        toolType,
+        toolTarget
       );
     }
     if (t === 'todo') {

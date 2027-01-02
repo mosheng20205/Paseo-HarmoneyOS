@@ -62,6 +62,13 @@ import {
   TimelineStreamUpdate
 } from '../service/PaseoNativeClient';
 import {
+  buildTimelineDisplayEntries,
+  getCompactWorkRowLabel,
+  getCompactWorkRowPreview,
+  resolveCanonicalToolType,
+  TimelineDisplayEntry
+} from '../service/TimelineWorkGroupHelper';
+import {
   formatTurnSpeedRate,
   meterUsageModeForProvider,
   MeterUsageInput,
@@ -110,12 +117,13 @@ export struct NativeChatPage {
   @State currentAgentId: string = '';
   @State quickBookmarks: Array<QuickBookmarkItem> = [];
   @State @Watch('onTurnTimingSourceChanged') agent: AgentSummary | null = null;
-  @State linkedBot: BotSummary | null = null;
+  @State @Watch('onTurnTimingSourceChanged') linkedBot: BotSummary | null = null;
   @State @Watch('onTurnTimingSourceChanged') streamTurnRunning: boolean = false;
   @State currentWorkspace: WorkspaceSummary | null = null;
   @State siblingAgents: Array<AgentSummary> = [];
   @State providers: Array<ProviderSnapshotItem> = [];
   @State @Watch('onTurnTimingSourceChanged') timeline: Array<TimelineMessageItem> = [];
+  @State displayEntries: Array<TimelineDisplayEntry> = [];
   @State turnDurationVersion: number = 0;
   @State revealedTimestampItemKey: string = '';
   private turnDurations: Map<string, TurnDurationInfo> = new Map<string, TurnDurationInfo>();
@@ -171,6 +179,7 @@ export struct NativeChatPage {
   @State errorText: string = '';
   @State expandedKeys: Array<string> = [];
   @State toggledReasoningKeys: Array<string> = [];
+  @State expandedWorkGroupKeys: Array<string> = [];
   @State connStatus: string = 'connected';
   @State showChatControls: boolean = false;
   @State isAtBottom: boolean = true;
@@ -964,6 +973,7 @@ export struct NativeChatPage {
     this.activeTokenStart = -1;
     this.expandedKeys = [];
     this.toggledReasoningKeys = [];
+    this.expandedWorkGroupKeys = [];
     this.olderEpoch = '';
     this.olderSeq = -1;
     this.currentTimelineEpoch = '';
@@ -1164,6 +1174,7 @@ export struct NativeChatPage {
     this.activeTokenStart = -1;
     this.expandedKeys = [];
     this.toggledReasoningKeys = [];
+    this.expandedWorkGroupKeys = [];
     this.olderEpoch = '';
     this.olderSeq = -1;
     this.currentTimelineEpoch = '';
@@ -1984,6 +1995,12 @@ export struct NativeChatPage {
           if (incoming.turnId.length === 0 && curTool.turnId.length > 0) {
             incoming.turnId = curTool.turnId;
           }
+          if (incoming.toolType.length === 0 && curTool.toolType.length > 0) {
+            incoming.toolType = curTool.toolType;
+          }
+          if (incoming.toolTarget.length === 0 && curTool.toolTarget.length > 0) {
+            incoming.toolTarget = curTool.toolTarget;
+          }
           next[i] = incoming;
           updatedExisting = true;
           break;
@@ -2075,6 +2092,15 @@ export struct NativeChatPage {
 
   private onTurnTimingSourceChanged(): void {
     this.recomputeTurnDurations();
+    this.rebuildDisplayTimeline();
+  }
+
+  private rebuildDisplayTimeline(): void {
+    this.displayEntries = buildTimelineDisplayEntries(
+      this.timeline,
+      this.alwaysExpandReasoning,
+      this.isAgentRunning()
+    );
   }
 
   private recomputeTurnDurations(): void {
@@ -2324,8 +2350,104 @@ export struct NativeChatPage {
   }
 
   private onAlwaysExpandReasoningChanged(): void {
-    // 全局切换「始终展开推理过程」时清除单条手动覆盖，立即生效于全部思考卡片
+    // 全局切换「始终展开推理过程」时清除单条与分组手动覆盖，立即生效于全部轮次过程
     this.toggledReasoningKeys = [];
+    this.expandedWorkGroupKeys = [];
+    this.rebuildDisplayTimeline();
+  }
+
+  private isWorkGroupExpanded(groupKey: string): boolean {
+    return this.expandedWorkGroupKeys.indexOf(groupKey) >= 0;
+  }
+
+  private toggleWorkGroupExpanded(groupKey: string): void {
+    this.getUIContext().animateTo({ duration: 220, curve: Curve.FastOutSlowIn }, () => {
+      const idx = this.expandedWorkGroupKeys.indexOf(groupKey);
+      const next: Array<string> = [];
+      for (let i = 0; i < this.expandedWorkGroupKeys.length; i++) {
+        if (i !== idx) {
+          next.push(this.expandedWorkGroupKeys[i]);
+        }
+      }
+      if (idx < 0) {
+        next.push(groupKey);
+      }
+      this.expandedWorkGroupKeys = next;
+    });
+  }
+
+  private isWorkGroupChildExpanded(item: TimelineMessageItem): boolean {
+    if (item.kind === 'reasoning') {
+      return this.isReasoningExpanded(item.key);
+    }
+    return this.isExpanded(item.key);
+  }
+
+  private toggleWorkGroupChildExpanded(item: TimelineMessageItem): void {
+    this.getUIContext().animateTo({ duration: 180, curve: Curve.FastOutSlowIn }, () => {
+      if (item.kind === 'reasoning') {
+        this.toggleReasoningExpanded(item.key);
+      } else {
+        this.toggleExpanded(item.key);
+      }
+    });
+  }
+
+  private getWorkGroupChildrenStateTag(entry: TimelineDisplayEntry): string {
+    if (!this.isWorkGroupExpanded(entry.key)) {
+      return 'c';
+    }
+    const parts: Array<string> = ['o'];
+    for (let i = 0; i < entry.items.length; i++) {
+      const child = entry.items[i];
+      parts.push(`${child.key}:${this.isWorkGroupChildExpanded(child) ? 1 : 0}:${child.status}:${child.text.length}`);
+    }
+    return parts.join('|');
+  }
+
+  private getCompactWorkRowIcon(item: TimelineMessageItem): Resource {
+    const canonical = resolveCanonicalToolType(item);
+    if (canonical === 'thinking') {
+      return $r('sys.symbol.wand_and_stars');
+    }
+    if (canonical === 'shell') {
+      return $r('sys.symbol.bolt');
+    }
+    if (canonical === 'read') {
+      return $r('sys.symbol.doc_text');
+    }
+    if (canonical === 'edit' || canonical === 'write') {
+      return $r('sys.symbol.square_and_pencil');
+    }
+    if (canonical === 'search') {
+      return $r('sys.symbol.magnifyingglass');
+    }
+    if (canonical === 'fetch') {
+      return $r('sys.symbol.discover');
+    }
+    return $r('sys.symbol.wrench_and_screwdriver');
+  }
+
+  private isWorkItemFailed(item: TimelineMessageItem): boolean {
+    const st = item.status.trim().toLowerCase();
+    return st === 'failed' || st === 'error' || st === 'canceled';
+  }
+
+  private getCompactWorkRowIconColor(item: TimelineMessageItem): string {
+    if (this.isWorkItemFailed(item)) {
+      return PaseoColors.DANGER_TEXT;
+    }
+    const canonical = resolveCanonicalToolType(item);
+    if (canonical === 'thinking') {
+      return PaseoColors.INDIGO_TEXT;
+    }
+    if (canonical === 'edit' || canonical === 'write') {
+      return PaseoColors.ACCENT_TEXT;
+    }
+    if (canonical === 'fetch') {
+      return PaseoColors.TEAL_TEXT;
+    }
+    return PaseoColors.TEXT_MUTED;
   }
 
   private isReasoningExpanded(key: string): boolean {
@@ -5645,7 +5767,7 @@ export struct NativeChatPage {
               .fontSize(PaseoType.BODY_SM)
               .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('默认情况下完全展开 AI 的思考和推理过程')
+            Text('关闭时将已完成轮次的思考和工具过程折叠为汇总条，开启时始终展开')
               .fontSize(PaseoType.MICRO)
               .fontColor(PaseoColors.TEXT_MUTED)
           }
@@ -6262,6 +6384,260 @@ export struct NativeChatPage {
     .padding(14)
     .borderRadius(PaseoRadius.LG)
     .backgroundColor(PaseoColors.BG_CARD)
+  }
+
+  @Builder
+  private workGroupRow(entry: TimelineDisplayEntry) {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        if (entry.hasFailure) {
+          Row()
+            .width(6)
+            .height(6)
+            .borderRadius(3)
+            .backgroundColor(PaseoColors.DANGER)
+        }
+        SymbolGlyph(
+          this.isWorkGroupExpanded(entry.key)
+            ? $r('sys.symbol.chevron_down')
+            : $r('sys.symbol.wrench_and_screwdriver')
+        )
+          .fontSize(13)
+          .fontColor([
+            this.isWorkGroupExpanded(entry.key)
+              ? PaseoColors.TEXT_SECONDARY
+              : (entry.hasFailure ? PaseoColors.DANGER_TEXT : PaseoColors.TEXT_SUBTLE)
+          ])
+        Text(entry.summaryLabel)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(
+            this.isWorkGroupExpanded(entry.key)
+              ? PaseoColors.TEXT_PRIMARY
+              : PaseoColors.TEXT_SECONDARY
+          )
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        if (this.isWorkGroupExpanded(entry.key)) {
+          Text(`${entry.items.length} 步`)
+            .fontSize(11)
+            .fontFamily('monospace')
+            .fontColor(PaseoColors.TEXT_SUBTLE)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .borderRadius(PaseoRadius.PILL)
+            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        } else {
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(11)
+            .fontColor([PaseoColors.CHEVRON])
+        }
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 40 })
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+      .borderRadius(PaseoRadius.MD)
+      .backgroundColor(
+        this.isWorkGroupExpanded(entry.key)
+          ? PaseoColors.BG_CARD
+          : PaseoColors.BG_SURFACE
+      )
+      .border({
+        width: 0.5,
+        color: entry.hasFailure
+          ? PaseoColors.DANGER_BORDER
+          : (this.isWorkGroupExpanded(entry.key) ? PaseoColors.BORDER_DEFAULT : PaseoColors.BORDER_SUBTLE)
+      })
+      .stateStyles({
+        pressed: {
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        }
+      })
+      .accessibilityText(
+        this.isWorkGroupExpanded(entry.key)
+          ? `${entry.summaryLabel}，已展开，轻点收起`
+          : `${entry.summaryLabel}，已折叠，轻点展开 ${entry.items.length} 条过程`
+      )
+      .onClick(() => {
+        this.toggleWorkGroupExpanded(entry.key);
+      })
+
+      if (this.isWorkGroupExpanded(entry.key)) {
+        Row() {
+          Column({ space: 2 }) {
+            ForEach(entry.items, (child: TimelineMessageItem) => {
+              this.workGroupChildRow(child)
+            }, (child: TimelineMessageItem) => `${child.key}_${child.status}_${child.text.length}_${child.images.length}_${this.isWorkGroupChildExpanded(child)}`)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          .padding({ left: 10, top: 2, bottom: 2 })
+          .border({ width: { left: 1.5 }, color: PaseoColors.BORDER_SUBTLE })
+        }
+        .width('100%')
+        .padding({ left: 10 })
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private workGroupChildRow(child: TimelineMessageItem) {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        SymbolGlyph(this.getCompactWorkRowIcon(child))
+          .fontSize(13)
+          .fontColor([this.getCompactWorkRowIconColor(child)])
+        Text(getCompactWorkRowLabel(child))
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(
+            child.kind === 'reasoning'
+              ? PaseoColors.INDIGO_TEXT
+              : (this.isWorkItemFailed(child) ? PaseoColors.DANGER_TEXT : PaseoColors.TEXT_SECONDARY)
+          )
+          .maxLines(1)
+          .flexShrink(0)
+        if (child.kind === 'reasoning') {
+          if (child.subtitle.length > 0) {
+            Text(child.subtitle)
+              .fontSize(11)
+              .fontColor(PaseoColors.TEXT_SUBTLE)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          } else {
+            Blank()
+          }
+        } else if (getCompactWorkRowPreview(child).length > 0) {
+          Text(getCompactWorkRowPreview(child))
+            .fontSize(12)
+            .fontFamily('monospace')
+            .fontColor(PaseoColors.TEXT_SUBTLE)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        } else {
+          Blank()
+        }
+        if (this.getTimelineItemImages(child).length > 0) {
+          Row({ space: 3 }) {
+            SymbolGlyph($r('sys.symbol.picture'))
+              .fontSize(10)
+              .fontColor([PaseoColors.ACCENT_TEXT])
+            Text(`${this.getTimelineItemImages(child).length} 图`)
+              .fontSize(10)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+          }
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(PaseoRadius.PILL)
+          .backgroundColor(PaseoColors.ACCENT_SOFT)
+        }
+        SymbolGlyph(
+          this.isWorkGroupChildExpanded(child)
+            ? $r('sys.symbol.chevron_down')
+            : $r('sys.symbol.chevron_right')
+        )
+          .fontSize(10)
+          .fontColor([PaseoColors.CHEVRON])
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 36 })
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 8, right: 8, top: 7, bottom: 7 })
+      .borderRadius(PaseoRadius.SM)
+      .backgroundColor(
+        this.isWorkGroupChildExpanded(child)
+          ? PaseoColors.BG_CARD_SUBTLE
+          : Color.Transparent
+      )
+      .stateStyles({
+        pressed: {
+          .backgroundColor(PaseoColors.BG_CARD)
+        }
+      })
+      .accessibilityText(
+        `${getCompactWorkRowLabel(child)} ${getCompactWorkRowPreview(child)}，${this.isWorkGroupChildExpanded(child) ? '已展开，轻点收起' : '轻点查看详情'}`
+      )
+      .onClick(() => {
+        this.toggleWorkGroupChildExpanded(child);
+      })
+
+      if (this.isWorkGroupChildExpanded(child)) {
+        if (child.kind === 'reasoning') {
+          Column({ space: 8 }) {
+            NativeMarkdownView({
+              content: child.text,
+              workspaceRoot: this.getEffectiveWorkspaceCwd(),
+              onImageClick: (uri: string, alt: string) => {
+                this.openImagePreview(uri, alt);
+              },
+              onImageSourceClick: (source: string, alt: string) => {
+                this.openImageSourcePreview(source, alt);
+              }
+            })
+            if (this.getBareReasoningImages(child.text).length > 0) {
+              this.extractedImagesStrip(this.getBareReasoningImages(child.text), `wg_r_${child.key}`, false)
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
+          .border({ width: { left: 2 }, color: PaseoColors.INDIGO_BORDER })
+        } else {
+          Column({ space: 6 }) {
+            if (child.text.length > 0) {
+              Text(child.text)
+                .fontSize(12)
+                .fontFamily('monospace')
+                .lineHeight(18)
+                .fontColor(PaseoColors.TEXT_MUTED)
+                .width('100%')
+            }
+            if (this.getTimelineItemImages(child).length > 0) {
+              if (this.getTimelineItemImages(child).length === 1) {
+                NativeImageView({
+                  source: this.getTimelineItemImages(child)[0].url,
+                  alt: this.getTimelineItemImages(child)[0].alt,
+                  workspaceRoot: this.getEffectiveWorkspaceCwd(),
+                  compact: false,
+                  autoHideIfMissing: true,
+                  onPreview: (uri: string, alt: string) => {
+                    this.openImagePreview(uri, alt);
+                  }
+                })
+              } else {
+                this.extractedImagesStrip(this.getTimelineItemImages(child), `wg_t_${child.key}`, false)
+              }
+            }
+            if (child.detailText.length > 0) {
+              Text(child.detailText)
+                .fontSize(12)
+                .fontFamily('monospace')
+                .lineHeight(18)
+                .fontColor(PaseoColors.TEXT_SECONDARY)
+                .backgroundColor(PaseoColors.BG_CODE)
+                .border({ width: 0.5, color: PaseoColors.BORDER_SUBTLE })
+                .borderRadius(PaseoRadius.SM)
+                .padding(10)
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_CARD_SUBTLE)
+          .border({ width: 0.5, color: PaseoColors.BORDER_SUBTLE })
+        }
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -8258,11 +8634,22 @@ export struct NativeChatPage {
                 }
               }
 
-              ForEach(this.timeline, (item: TimelineMessageItem, index: number) => {
+              ForEach(this.displayEntries, (entry: TimelineDisplayEntry) => {
                 ListItem() {
-                  this.timelineRow(item, index)
+                  if (entry.kind === 'work_group') {
+                    this.workGroupRow(entry)
+                  } else if (entry.item !== null) {
+                    this.timelineRow(entry.item, entry.timelineIndex)
+                  }
                 }
-              }, (item: TimelineMessageItem, index: number) => `${item.key}_${item.text.length}_${item.status}_${this.getTimelineItemVisualStatus(item, index)}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.forkingItemKey === item.key}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}_${this.getTurnDurationKeyTag(item.key)}`)
+              }, (entry: TimelineDisplayEntry) => {
+                if (entry.kind === 'work_group') {
+                  return `${entry.key}_${entry.items.length}_${entry.summaryLabel}_${entry.hasFailure}_${this.isWorkGroupExpanded(entry.key)}_${this.getWorkGroupChildrenStateTag(entry)}`;
+                }
+                const item = entry.item!;
+                const idx = entry.timelineIndex;
+                return `${item.key}_${item.text.length}_${item.status}_${this.getTimelineItemVisualStatus(item, idx)}_${item.images.length}_${item.todoItems.length}_${item.subtitle}_${this.forkingItemKey === item.key}_${this.alwaysExpandReasoning}_${this.toggledReasoningKeys.indexOf(item.key) >= 0}_${this.expandedKeys.indexOf(item.key) >= 0}_${this.getTurnDurationKeyTag(item.key)}`;
+              })
 
               if (this.promptSuggestionText.length > 0 && !this.isAgentRunning()) {
                 ListItem() {

@@ -4361,7 +4361,7 @@ struct Index {
                 .fontSize(PaseoType.BODY_SM)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(PaseoColors.TEXT_PRIMARY)
-              Text('默认情况下完全展开 AI 的思考和推理过程')
+              Text('关闭时将已完成轮次的思考和工具过程折叠为汇总条，开启时始终展开')
                 .fontSize(PaseoType.MICRO)
                 .fontColor(PaseoColors.TEXT_SUBTLE)
             }

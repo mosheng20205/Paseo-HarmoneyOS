@@ -1649,6 +1649,8 @@ export class TimelineMessageItem {
   actionAgentId: string = '';
   turnId: string = '';
   isTurnTrigger: boolean = false;
+  toolType: string = '';
+  toolTarget: string = '';
 
   constructor(
     key: string,
@@ -1668,7 +1670,9 @@ export class TimelineMessageItem {
     epoch: string = '',
     actionAgentId: string = '',
     turnId: string = '',
-    isTurnTrigger: boolean = false
+    isTurnTrigger: boolean = false,
+    toolType: string = '',
+    toolTarget: string = ''
   ) {
     this.key = key;
     this.seqStart = seqStart;
@@ -1688,6 +1692,8 @@ export class TimelineMessageItem {
     this.actionAgentId = actionAgentId;
     this.turnId = turnId;
     this.isTurnTrigger = isTurnTrigger;
+    this.toolType = toolType;
+    this.toolTarget = toolTarget;
   }
 }
 
