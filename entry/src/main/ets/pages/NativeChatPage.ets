@@ -2395,12 +2395,13 @@ export struct NativeChatPage {
 
   private getWorkGroupChildrenStateTag(entry: TimelineDisplayEntry): string {
     if (!this.isWorkGroupExpanded(entry.key)) {
-      return 'c';
+      return entry.isRunning ? 'cr' : 'c';
     }
-    const parts: Array<string> = ['o'];
+    const parts: Array<string> = [entry.isRunning ? 'or' : 'o'];
     for (let i = 0; i < entry.items.length; i++) {
       const child = entry.items[i];
-      parts.push(`${child.key}:${this.isWorkGroupChildExpanded(child) ? 1 : 0}:${child.status}:${child.text.length}`);
+      const idx = i < entry.timelineIndices.length ? entry.timelineIndices[i] : -1;
+      parts.push(`${child.key}:${this.isWorkGroupChildExpanded(child) ? 1 : 0}:${this.getTimelineItemVisualStatus(child, idx)}:${child.text.length}`);
     }
     return parts.join('|');
   }
@@ -5767,7 +5768,7 @@ export struct NativeChatPage {
               .fontSize(PaseoType.BODY_SM)
               .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('关闭时将已完成轮次的思考和工具过程折叠为汇总条，开启时始终展开')
+            Text('关闭时将思考和工具过程折叠为汇总条，开启时始终展开')
               .fontSize(PaseoType.MICRO)
               .fontColor(PaseoColors.TEXT_MUTED)
           }
@@ -6390,29 +6391,36 @@ export struct NativeChatPage {
   private workGroupRow(entry: TimelineDisplayEntry) {
     Column({ space: 6 }) {
       Row({ space: 8 }) {
-        if (entry.hasFailure) {
+        if (entry.isRunning) {
+          TimelineItemStatusIndicator({
+            status: 'running',
+            indicatorSize: 13
+          })
+        } else if (entry.hasFailure) {
           Row()
             .width(6)
             .height(6)
             .borderRadius(3)
             .backgroundColor(PaseoColors.DANGER)
         }
-        SymbolGlyph(
-          this.isWorkGroupExpanded(entry.key)
-            ? $r('sys.symbol.chevron_down')
-            : $r('sys.symbol.wrench_and_screwdriver')
-        )
-          .fontSize(13)
-          .fontColor([
+        if (!entry.isRunning || this.isWorkGroupExpanded(entry.key)) {
+          SymbolGlyph(
             this.isWorkGroupExpanded(entry.key)
-              ? PaseoColors.TEXT_SECONDARY
-              : (entry.hasFailure ? PaseoColors.DANGER_TEXT : PaseoColors.TEXT_SUBTLE)
-          ])
+              ? $r('sys.symbol.chevron_down')
+              : $r('sys.symbol.wrench_and_screwdriver')
+          )
+            .fontSize(13)
+            .fontColor([
+              this.isWorkGroupExpanded(entry.key)
+                ? PaseoColors.TEXT_SECONDARY
+                : (entry.hasFailure ? PaseoColors.DANGER_TEXT : PaseoColors.TEXT_SUBTLE)
+            ])
+        }
         Text(entry.summaryLabel)
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor(
-            this.isWorkGroupExpanded(entry.key)
+            this.isWorkGroupExpanded(entry.key) || entry.isRunning
               ? PaseoColors.TEXT_PRIMARY
               : PaseoColors.TEXT_SECONDARY
           )
@@ -6447,7 +6455,9 @@ export struct NativeChatPage {
         width: 0.5,
         color: entry.hasFailure
           ? PaseoColors.DANGER_BORDER
-          : (this.isWorkGroupExpanded(entry.key) ? PaseoColors.BORDER_DEFAULT : PaseoColors.BORDER_SUBTLE)
+          : (entry.isRunning
+            ? PaseoColors.ACCENT_BORDER
+            : (this.isWorkGroupExpanded(entry.key) ? PaseoColors.BORDER_DEFAULT : PaseoColors.BORDER_SUBTLE))
       })
       .stateStyles({
         pressed: {
@@ -6457,7 +6467,7 @@ export struct NativeChatPage {
       .accessibilityText(
         this.isWorkGroupExpanded(entry.key)
           ? `${entry.summaryLabel}，已展开，轻点收起`
-          : `${entry.summaryLabel}，已折叠，轻点展开 ${entry.items.length} 条过程`
+          : `${entry.summaryLabel}，${entry.isRunning ? '执行中，' : ''}已折叠，轻点展开 ${entry.items.length} 条过程`
       )
       .onClick(() => {
         this.toggleWorkGroupExpanded(entry.key);
@@ -6466,14 +6476,20 @@ export struct NativeChatPage {
       if (this.isWorkGroupExpanded(entry.key)) {
         Row() {
           Column({ space: 2 }) {
-            ForEach(entry.items, (child: TimelineMessageItem) => {
-              this.workGroupChildRow(child)
-            }, (child: TimelineMessageItem) => `${child.key}_${child.status}_${child.text.length}_${child.images.length}_${this.isWorkGroupChildExpanded(child)}`)
+            ForEach(entry.items, (child: TimelineMessageItem, childIdx: number) => {
+              this.workGroupChildRow(
+                child,
+                childIdx < entry.timelineIndices.length ? entry.timelineIndices[childIdx] : -1
+              )
+            }, (child: TimelineMessageItem, childIdx: number) => {
+              const idx = childIdx < entry.timelineIndices.length ? entry.timelineIndices[childIdx] : -1;
+              return `${child.key}_${child.status}_${this.getTimelineItemVisualStatus(child, idx)}_${child.text.length}_${child.images.length}_${this.isWorkGroupChildExpanded(child)}`;
+            })
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
           .padding({ left: 10, top: 2, bottom: 2 })
-          .border({ width: { left: 1.5 }, color: PaseoColors.BORDER_SUBTLE })
+          .border({ width: { left: 1.5 }, color: entry.isRunning ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE })
         }
         .width('100%')
         .padding({ left: 10 })
@@ -6484,12 +6500,19 @@ export struct NativeChatPage {
   }
 
   @Builder
-  private workGroupChildRow(child: TimelineMessageItem) {
+  private workGroupChildRow(child: TimelineMessageItem, timelineIdx: number) {
     Column({ space: 6 }) {
       Row({ space: 8 }) {
-        SymbolGlyph(this.getCompactWorkRowIcon(child))
-          .fontSize(13)
-          .fontColor([this.getCompactWorkRowIconColor(child)])
+        if (this.getTimelineItemVisualStatus(child, timelineIdx) === 'running') {
+          TimelineItemStatusIndicator({
+            status: 'running',
+            indicatorSize: 13
+          })
+        } else {
+          SymbolGlyph(this.getCompactWorkRowIcon(child))
+            .fontSize(13)
+            .fontColor([this.getCompactWorkRowIconColor(child)])
+        }
         Text(getCompactWorkRowLabel(child))
           .fontSize(13)
           .fontWeight(FontWeight.Medium)
@@ -8644,7 +8667,7 @@ export struct NativeChatPage {
                 }
               }, (entry: TimelineDisplayEntry) => {
                 if (entry.kind === 'work_group') {
-                  return `${entry.key}_${entry.items.length}_${entry.summaryLabel}_${entry.hasFailure}_${this.isWorkGroupExpanded(entry.key)}_${this.getWorkGroupChildrenStateTag(entry)}`;
+                  return `${entry.key}_${entry.items.length}_${entry.summaryLabel}_${entry.hasFailure}_${entry.isRunning}_${this.isWorkGroupExpanded(entry.key)}_${this.getWorkGroupChildrenStateTag(entry)}`;
                 }
                 const item = entry.item!;
                 const idx = entry.timelineIndex;

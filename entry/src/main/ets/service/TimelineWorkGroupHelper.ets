@@ -11,6 +11,7 @@ export class TimelineDisplayEntry {
   timelineIndices: Array<number> = [];
   summaryLabel: string = '';
   hasFailure: boolean = false;
+  isRunning: boolean = false;
 
   public static fromItem(item: TimelineMessageItem, timelineIndex: number): TimelineDisplayEntry {
     const entry = new TimelineDisplayEntry();
@@ -23,14 +24,16 @@ export class TimelineDisplayEntry {
 
   public static fromWorkGroup(
     items: Array<TimelineMessageItem>,
-    timelineIndices: Array<number>
+    timelineIndices: Array<number>,
+    isRunning: boolean
   ): TimelineDisplayEntry {
     const entry = new TimelineDisplayEntry();
     entry.kind = 'work_group';
     entry.key = items.length > 0 ? `wg_${items[0].key}` : 'wg_empty';
     entry.items = items;
     entry.timelineIndices = timelineIndices;
-    entry.summaryLabel = summarizeWorkGroupItems(items);
+    entry.isRunning = isRunning;
+    entry.summaryLabel = summarizeWorkGroupItems(items, isRunning);
     let failed = false;
     for (let i = 0; i < items.length; i++) {
       const st = items[i].status.trim().toLowerCase();
@@ -199,7 +202,10 @@ export function isWorkGroupableItem(item: TimelineMessageItem): boolean {
   return true;
 }
 
-export function summarizeWorkGroupItems(items: Array<TimelineMessageItem>): string {
+export function summarizeWorkGroupItems(
+  items: Array<TimelineMessageItem>,
+  isRunning: boolean = false
+): string {
   const editedFiles: Set<string> = new Set<string>();
   const readFiles: Set<string> = new Set<string>();
   let thoughtCount = 0;
@@ -251,7 +257,10 @@ export function summarizeWorkGroupItems(items: Array<TimelineMessageItem>): stri
   }
 
   if (parts.length === 0) {
-    return thoughtCount > 0 ? '已思考' : '查看过程详情';
+    if (thoughtCount > 0) {
+      return isRunning ? '思考中…' : '已思考';
+    }
+    return isRunning ? '执行中…' : '查看过程详情';
   }
   if (parts.length === 1) {
     return parts[0];
@@ -283,20 +292,6 @@ export function buildTimelineDisplayEntries(
     return entries;
   }
 
-  // 与 Paseo Windows 一致：正在运行的当前轮次保持平铺展示，结束后自动折叠为汇总条
-  let liveTurnStartIndex = timeline.length;
-  if (isAgentRunning) {
-    let lastTriggerIndex = -1;
-    for (let i = timeline.length - 1; i >= 0; i--) {
-      const it = timeline[i];
-      if (it.kind === 'user' || (it.kind === 'tool' && it.isTurnTrigger)) {
-        lastTriggerIndex = i;
-        break;
-      }
-    }
-    liveTurnStartIndex = lastTriggerIndex >= 0 ? lastTriggerIndex + 1 : 0;
-  }
-
   let pendingItems: Array<TimelineMessageItem> = [];
   let pendingIndices: Array<number> = [];
 
@@ -304,18 +299,28 @@ export function buildTimelineDisplayEntries(
     if (pendingItems.length === 0) {
       return;
     }
-    entries.push(TimelineDisplayEntry.fromWorkGroup(pendingItems, pendingIndices));
+    let groupRunning = false;
+    if (isAgentRunning) {
+      const lastIdx = pendingIndices[pendingIndices.length - 1];
+      if (lastIdx === timeline.length - 1) {
+        groupRunning = true;
+      } else {
+        for (let k = 0; k < pendingItems.length; k++) {
+          const st = pendingItems[k].status.trim().toLowerCase();
+          if (st === 'running' || st === 'pending' || st === 'in_progress') {
+            groupRunning = true;
+            break;
+          }
+        }
+      }
+    }
+    entries.push(TimelineDisplayEntry.fromWorkGroup(pendingItems, pendingIndices, groupRunning));
     pendingItems = [];
     pendingIndices = [];
   };
 
   for (let i = 0; i < timeline.length; i++) {
     const item = timeline[i];
-    if (i >= liveTurnStartIndex) {
-      flushPending();
-      entries.push(TimelineDisplayEntry.fromItem(item, i));
-      continue;
-    }
     if (isWorkGroupableItem(item)) {
       pendingItems.push(item);
       pendingIndices.push(i);
