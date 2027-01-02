@@ -396,12 +396,17 @@ export class PaseoNativeClient {
   private agentsMap: Map<string, AgentSummary> = new Map<string, AgentSummary>();
   private botsCache: Array<BotSummary> = [];
   private botsPluginAvailable: boolean = true;
+  private hasHydratedBotsOnce: boolean = false;
+  private runningAgentIds: Set<string> = new Set<string>();
+  private lastAgentAlertAt: Map<string, number> = new Map<string, number>();
+  private notifiedBotUnreadIds: Set<string> = new Set<string>();
   private agyAccountsCache: AgyAccountsPayload | null = null;
   private agyAccountsPluginAvailable: boolean = true;
   private observatoryRpcAvailable: boolean = true;
   private observatoryRetryAfterMs: number = 0;
   private serverSupportsProviderOptionControls: boolean = false;
   private serverSupportsAgentConfigApply: boolean = false;
+  private serverSupportsBackgroundWorkspaces: boolean = false;
   private botChangeSubId: string = '';
   private botRefreshTimer: number = -1;
   private agentTokenRates: Map<string, AgentTokenRateCache> = new Map<string, AgentTokenRateCache>();
@@ -653,9 +658,120 @@ export class PaseoNativeClient {
     return ags[0];
   }
 
+  public findBotForAgent(agent: AgentSummary | null): BotSummary | null {
+    if (!agent) {
+      return null;
+    }
+    const ownerBotId = agent.getOwnerBotId();
+    for (let i = 0; i < this.botsCache.length; i++) {
+      const bot = this.botsCache[i];
+      if (bot.isArchived()) {
+        continue;
+      }
+      if (!bot.isTeam && ownerBotId.length > 0 && bot.id === ownerBotId) {
+        return bot;
+      }
+      if (bot.isTeam && agent.teamId.length > 0 && bot.id === agent.teamId) {
+        return bot;
+      }
+      if (agent.id.length > 0 && (bot.agentId === agent.id || bot.unreadAgentId === agent.id)) {
+        return bot;
+      }
+    }
+    return null;
+  }
+
+  public findBotByAgentId(agentId: string): BotSummary | null {
+    if (agentId.length === 0) {
+      return null;
+    }
+    const cached = this.agentsMap.get(agentId) ?? null;
+    if (cached) {
+      const matched = this.findBotForAgent(cached);
+      if (matched) {
+        return matched;
+      }
+    }
+    for (let i = 0; i < this.botsCache.length; i++) {
+      const bot = this.botsCache[i];
+      if (!bot.isArchived() && (bot.agentId === agentId || bot.unreadAgentId === agentId)) {
+        return bot;
+      }
+    }
+    return null;
+  }
+
+  public markBotViewedForAgent(agentId: string): void {
+    if (agentId.trim().length === 0 || this.connState.status !== 'connected') {
+      return;
+    }
+    const bot = this.findBotByAgentId(agentId);
+    if (!bot || !bot.hasUnread()) {
+      return;
+    }
+    const unreadId = bot.unreadId;
+    this.notifiedBotUnreadIds.add(unreadId);
+    bot.unreadId = '';
+    bot.unreadFailed = false;
+    bot.unreadPermission = false;
+    bot.unreadAgentId = '';
+    this.emitBotsChanged();
+
+    if (bot.isTeam) {
+      const readInput: Record<string, Object> = {
+        'op': 'read',
+        'main': agentId,
+        'id': unreadId
+      };
+      if (bot.hostId.length > 0 && bot.hostId !== this.connState.serverId) {
+        readInput['hostId'] = bot.hostId;
+      }
+      this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'teams', readInput, 6000)
+        .then(() => {
+          this.scheduleBotsRefresh();
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const viewedInput: Record<string, Object> = {
+      'op': 'viewed',
+      'id': bot.id,
+      'agentId': agentId,
+      'resultId': unreadId
+    };
+    if (bot.hostId.length > 0 && bot.hostId !== this.connState.serverId) {
+      viewedInput['hostId'] = bot.hostId;
+    }
+    this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'assistants', viewedInput, 6000)
+      .then(() => {
+        this.scheduleBotsRefresh();
+      })
+      .catch(() => {});
+  }
+
+  public async stopTeamSession(mainAgentId: string, hostId: string = ''): Promise<void> {
+    if (mainAgentId.trim().length === 0) {
+      return;
+    }
+    const stopInput: Record<string, Object> = {
+      'op': 'stop',
+      'main': mainAgentId
+    };
+    if (hostId.length > 0 && hostId !== this.connState.serverId) {
+      stopInput['hostId'] = hostId;
+    }
+    await this.invokePluginRpc(PERSONAL_ASSISTANTS_PLUGIN_ID, 'teams', stopInput, 10000);
+    this.scheduleBotsRefresh();
+  }
+
   public getAgentSessionDisplayName(agent: AgentSummary | null): string {
     if (!agent) {
       return 'Paseo 会话';
+    }
+    const bot = this.findBotForAgent(agent);
+    if (bot && bot.name.trim().length > 0) {
+      return bot.name.trim();
     }
     if (agent.workspaceId.length > 0) {
       const ws = this.workspacesMap.get(agent.workspaceId);
@@ -710,6 +826,10 @@ export class PaseoNativeClient {
       this.lastRelayWsFailAt = 0;
       this.botsCache = [];
       this.botsPluginAvailable = true;
+      this.hasHydratedBotsOnce = false;
+      this.runningAgentIds.clear();
+      this.lastAgentAlertAt.clear();
+      this.notifiedBotUnreadIds.clear();
       this.emitBotsChanged();
       this.agyAccountsCache = null;
       this.agyAccountsPluginAvailable = true;
@@ -734,6 +854,7 @@ export class PaseoNativeClient {
     this.observatoryRetryAfterMs = 0;
     this.serverSupportsProviderOptionControls = false;
     this.serverSupportsAgentConfigApply = false;
+    this.serverSupportsBackgroundWorkspaces = false;
     this.isProbingLatency = false;
     this.emitLatencyChanged();
     this.clearReconnectTimer();
@@ -1206,6 +1327,7 @@ export class PaseoNativeClient {
     };
     const capsObj: Record<string, Object> = {
       'all_providers': true,
+      'background_agents': true,
       'timeline_notifications': true,
       'plugin_timeline_items': true,
       'timeline_provider_switches': true,
@@ -1390,6 +1512,7 @@ export class PaseoNativeClient {
       const featuresRec = JsonHelper.asRecord(payload['features']);
       this.serverSupportsProviderOptionControls = JsonHelper.bool(featuresRec, 'providerOptionControls', false);
       this.serverSupportsAgentConfigApply = JsonHelper.bool(featuresRec, 'agentConfigApply', false);
+      this.serverSupportsBackgroundWorkspaces = JsonHelper.bool(featuresRec, 'backgroundWorkspaces', false);
       this.reconnectAttempt = 0;
       if (this.helloSentAt > 0) {
         this.helloSentAt = 0;
@@ -2500,6 +2623,12 @@ export class PaseoNativeClient {
       });
       activeTeams.sort((a: BotSummary, b: BotSummary) => a.name.localeCompare(b.name));
 
+      const prevBotsByKey = new Map<string, BotSummary>();
+      for (let i = 0; i < this.botsCache.length; i++) {
+        const prevBot = this.botsCache[i];
+        prevBotsByKey.set(`${prevBot.isTeam ? 'team' : 'bot'}:${prevBot.hostId}:${prevBot.id}`, prevBot);
+      }
+
       const merged: Array<BotSummary> = [];
       for (let i = 0; i < activeBots.length; i++) {
         merged.push(activeBots[i]);
@@ -2507,8 +2636,21 @@ export class PaseoNativeClient {
       for (let i = 0; i < activeTeams.length; i++) {
         merged.push(activeTeams[i]);
       }
+      const hadHydratedBots = this.hasHydratedBotsOnce;
       this.botsCache = merged;
       this.botsPluginAvailable = true;
+      this.hasHydratedBotsOnce = true;
+
+      if (hadHydratedBots && this.context) {
+        this.notifyBotStateTransitions(prevBotsByKey, merged);
+      } else {
+        for (let i = 0; i < merged.length; i++) {
+          if (merged[i].hasUnread()) {
+            this.notifiedBotUnreadIds.add(merged[i].unreadId);
+          }
+        }
+      }
+
       this.emitBotsChanged();
       return this.getCachedBots();
     } catch (e) {
@@ -2742,12 +2884,16 @@ export class PaseoNativeClient {
       'sort': [sortRule],
       'page': pageObj
     };
+    if (this.serverSupportsBackgroundWorkspaces) {
+      reqObj['includeBackground'] = true;
+    }
     if (subscribe) {
       reqObj['subscribe'] = new Object();
     }
     const payload = await this.sendRpc(reqId, 'fetch_agents_response', reqObj);
     const entries = JsonHelper.asArray(payload['entries']);
     this.agentsMap.clear();
+    this.runningAgentIds.clear();
     for (let i = 0; i < entries.length; i++) {
       const entryRec = JsonHelper.asRecord(entries[i]);
       if (!entryRec) {
@@ -2759,6 +2905,9 @@ export class PaseoNativeClient {
         const agent = this.parseAgent(agentRec, projectRec);
         if (agent.id.length > 0) {
           this.agentsMap.set(agent.id, agent);
+          if (!agent.background && (agent.status === 'running' || agent.status === 'initializing')) {
+            this.runningAgentIds.add(agent.id);
+          }
         }
       }
     }
@@ -3178,6 +3327,7 @@ export class PaseoNativeClient {
     if (agentId.trim().length === 0 || this.connState.status !== 'connected') {
       return;
     }
+    this.markBotViewedForAgent(agentId);
     const existing = this.agentsMap.get(agentId);
     if (!existing) {
       return;
@@ -3883,6 +4033,9 @@ export class PaseoNativeClient {
         parsedAgent.projectName = existing.projectName;
       }
       this.agentsMap.set(parsedAgent.id, parsedAgent);
+      if (!parsedAgent.background && (parsedAgent.status === 'running' || parsedAgent.status === 'initializing')) {
+        this.runningAgentIds.add(parsedAgent.id);
+      }
       this.emitAgentsChanged();
     }
 
@@ -4836,6 +4989,76 @@ export class PaseoNativeClient {
     }
   }
 
+  private notifyBotStateTransitions(
+    prevBotsByKey: Map<string, BotSummary>,
+    nextBots: Array<BotSummary>
+  ): void {
+    if (!this.context) {
+      return;
+    }
+    const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
+    const now = Date.now();
+    for (let i = 0; i < nextBots.length; i++) {
+      const bot = nextBots[i];
+      if (bot.offline || bot.isArchived()) {
+        continue;
+      }
+      const key = `${bot.isTeam ? 'team' : 'bot'}:${bot.hostId}:${bot.id}`;
+      const prev = prevBotsByKey.get(key);
+      const targetAgentId = bot.unreadAgentId.length > 0 ? bot.unreadAgentId : bot.agentId;
+      const isViewingThisBot = inForeground && targetAgentId.length > 0 && this.activeSubscribedAgentId === targetAgentId;
+
+      const botFinishedRun = prev !== undefined && prev.running && !bot.running;
+      const botNewUnread = bot.hasUnread() &&
+        (!prev || prev.unreadId !== bot.unreadId) &&
+        !this.notifiedBotUnreadIds.has(bot.unreadId);
+      const botNewWaiting = bot.waiting && (!prev || !prev.waiting);
+
+      if (!botFinishedRun && !botNewUnread && !botNewWaiting) {
+        continue;
+      }
+      if (bot.hasUnread()) {
+        this.notifiedBotUnreadIds.add(bot.unreadId);
+      }
+      if (isViewingThisBot) {
+        continue;
+      }
+      const dedupKey = targetAgentId.length > 0 ? targetAgentId : key;
+      const lastAlertAt = this.lastAgentAlertAt.get(dedupKey) ?? 0;
+      if (now - lastAlertAt < 6000) {
+        continue;
+      }
+      this.lastAgentAlertAt.set(dedupKey, now);
+
+      let alertKind: NotificationAlertKind = 'completed';
+      let bodyText = 'Bot 任务已完成，点击直达会话查看结果';
+      let tagText = '任务完成';
+      if (bot.waiting || bot.unreadPermission) {
+        alertKind = 'permission';
+        bodyText = 'Bot 等待审批确认，点击直达处理';
+        tagText = '审批授权';
+      } else if (bot.unreadFailed) {
+        alertKind = 'error';
+        bodyText = 'Bot 任务执行出错，点击直达会话查看';
+        tagText = '执行出错';
+      }
+      const displayTitle = bot.name.trim().length > 0 ? bot.name.trim() : 'Paseo Bot';
+      NotificationService.publishAgentAlert(
+        this.context,
+        alertKind === 'permission'
+          ? `${displayTitle} · 需要审批授权`
+          : (alertKind === 'error' ? `${displayTitle} · 执行出错` : `${displayTitle} · 任务已完成`),
+        bodyText,
+        tagText,
+        {
+          agentId: targetAgentId,
+          title: displayTitle,
+          alertKind: alertKind
+        }
+      );
+    }
+  }
+
   private handleAgentUpdate(payload: Record<string, Object>): void {
     const kind = JsonHelper.str(payload, 'kind');
     if (kind === 'upsert') {
@@ -4848,12 +5071,21 @@ export class PaseoNativeClient {
           if (prev && agent.projectName.length === 0) {
             agent.projectName = prev.projectName;
           }
+          const wasRunning = (prev !== undefined && (prev.status === 'running' || prev.status === 'initializing')) ||
+            this.runningAgentIds.has(agent.id);
+          if (!agent.background && (agent.status === 'running' || agent.status === 'initializing')) {
+            this.runningAgentIds.add(agent.id);
+          } else {
+            this.runningAgentIds.delete(agent.id);
+          }
           this.agentsMap.set(agent.id, agent);
           this.scheduleDirectoryChanged();
+          if (agent.background) {
+            return;
+          }
           const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
           const isViewingThisAgent = inForeground && this.activeSubscribedAgentId === agent.id;
-          const finishedFromRun = prev !== undefined && prev.status === 'running' &&
-            (agent.status === 'idle' || agent.status === 'error');
+          const finishedFromRun = wasRunning && (agent.status === 'idle' || agent.status === 'error');
           const newlyNeedsAttention = agent.requiresAttention && (!prev || !prev.requiresAttention);
 
           if (!isViewingThisAgent && this.context && (finishedFromRun || newlyNeedsAttention)) {
@@ -4875,6 +5107,17 @@ export class PaseoNativeClient {
               alertKind = 'error';
               bodyText = agent.lastError.length > 0 ? agent.lastError : '任务执行出错，点击直达会话查看';
               tagText = '执行出错';
+            }
+
+            const now = Date.now();
+            const lastAlertAt = this.lastAgentAlertAt.get(agent.id) ?? 0;
+            if (alertKind !== 'permission' && now - lastAlertAt < 4000) {
+              return;
+            }
+            this.lastAgentAlertAt.set(agent.id, now);
+            const matchedBot = this.findBotForAgent(agent);
+            if (matchedBot && matchedBot.hasUnread()) {
+              this.notifiedBotUnreadIds.add(matchedBot.unreadId);
             }
 
             const displayTitle = this.getAgentSessionDisplayName(agent);
@@ -4900,6 +5143,7 @@ export class PaseoNativeClient {
       }
     } else if (kind === 'remove') {
       const agentId = JsonHelper.str(payload, 'agentId');
+      this.runningAgentIds.delete(agentId);
       if (agentId.length > 0 && this.agentsMap.has(agentId)) {
         this.agentsMap.delete(agentId);
         this.scheduleDirectoryChanged();
@@ -5014,28 +5258,89 @@ export class PaseoNativeClient {
     let usage: AgentUsageSnapshot | null = null;
     let metrics: Array<AgentMetricItem> = [];
 
-    if (eventType === 'timeline') {
+    if (eventType === 'turn_started') {
+      const ag = this.agentsMap.get(agentId);
+      if (ag && !ag.background) {
+        this.runningAgentIds.add(agentId);
+        if (ag.status !== 'running') {
+          const nextAg = ag.clone();
+          nextAg.status = 'running';
+          if (ts.length > 0) {
+            nextAg.updatedAt = ts;
+          }
+          this.agentsMap.set(agentId, nextAg);
+          this.scheduleDirectoryChanged();
+        }
+      }
+    } else if (eventType === 'timeline') {
       const itemRec = JsonHelper.asRecord(eventRec['item']);
       if (itemRec) {
         item = this.parseTimelineItem(itemRec, seqStart, seq, ts, epoch);
       }
       metrics = this.parseMetrics(eventRec['turnMetrics']);
+      if (item && item.kind === 'tool' && item.status === 'running') {
+        const ag = this.agentsMap.get(agentId);
+        if (ag && !ag.background && ag.status !== 'running') {
+          this.runningAgentIds.add(agentId);
+          const nextAg = ag.clone();
+          nextAg.status = 'running';
+          if (ts.length > 0) {
+            nextAg.updatedAt = ts;
+          }
+          this.agentsMap.set(agentId, nextAg);
+          this.scheduleDirectoryChanged();
+        }
+      }
     } else if (eventType === 'usage_updated') {
       usage = this.parseUsage(eventRec['usage']);
       const ag = this.agentsMap.get(agentId);
       if (ag && usage) {
         ag.lastUsage = usage.clone();
       }
-    } else if (eventType === 'turn_completed') {
-      usage = this.parseUsage(eventRec['usage']);
-      metrics = this.parseMetrics(eventRec['metrics']);
+    } else if (eventType === 'turn_completed' || eventType === 'turn_canceled') {
+      usage = eventType === 'turn_completed' ? this.parseUsage(eventRec['usage']) : null;
+      metrics = eventType === 'turn_completed' ? this.parseMetrics(eventRec['metrics']) : [];
       const ag = this.agentsMap.get(agentId);
       if (ag) {
+        const nextAg = ag.clone();
         if (usage) {
-          ag.lastUsage = usage.clone();
+          nextAg.lastUsage = usage.clone();
         }
         if (metrics.length > 0) {
-          ag.sessionMetrics = metrics;
+          nextAg.sessionMetrics = metrics;
+        }
+        const statusChanged = nextAg.status === 'running' || nextAg.status === 'initializing';
+        if (statusChanged) {
+          nextAg.status = 'idle';
+          if (ts.length > 0) {
+            nextAg.updatedAt = ts;
+          }
+        }
+        this.agentsMap.set(agentId, nextAg);
+        if (statusChanged) {
+          this.scheduleDirectoryChanged();
+        }
+        if (eventType === 'turn_completed' && !nextAg.background && this.context) {
+          const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
+          const isViewingThisAgent = inForeground && this.activeSubscribedAgentId === agentId;
+          const now = Date.now();
+          const lastAlertAt = this.lastAgentAlertAt.get(agentId) ?? 0;
+          if (!isViewingThisAgent && (statusChanged || this.runningAgentIds.has(agentId)) && now - lastAlertAt >= 4000) {
+            this.lastAgentAlertAt.set(agentId, now);
+            this.runningAgentIds.delete(agentId);
+            const displayTitle = this.getAgentSessionDisplayName(nextAg);
+            NotificationService.publishAgentAlert(
+              this.context,
+              `${displayTitle} · 任务已完成`,
+              '任务已完成，点击直达会话查看结果',
+              '任务完成',
+              {
+                agentId: agentId,
+                title: displayTitle,
+                alertKind: 'completed'
+              }
+            );
+          }
         }
       }
     } else if (eventType === 'permission_requested') {
@@ -5047,6 +5352,40 @@ export class PaseoNativeClient {
       resolvedPermId = JsonHelper.str(eventRec, 'requestId');
     } else if (eventType === 'turn_failed') {
       errorMessage = JsonHelper.str(eventRec, 'error', '执行失败');
+      const ag = this.agentsMap.get(agentId);
+      if (ag) {
+        const nextAg = ag.clone();
+        const statusChanged = nextAg.status === 'running' || nextAg.status === 'initializing';
+        nextAg.status = 'error';
+        nextAg.lastError = errorMessage;
+        if (ts.length > 0) {
+          nextAg.updatedAt = ts;
+        }
+        this.agentsMap.set(agentId, nextAg);
+        this.scheduleDirectoryChanged();
+        if (!nextAg.background && this.context) {
+          const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
+          const isViewingThisAgent = inForeground && this.activeSubscribedAgentId === agentId;
+          const now = Date.now();
+          const lastAlertAt = this.lastAgentAlertAt.get(agentId) ?? 0;
+          if (!isViewingThisAgent && (statusChanged || this.runningAgentIds.has(agentId)) && now - lastAlertAt >= 4000) {
+            this.lastAgentAlertAt.set(agentId, now);
+            this.runningAgentIds.delete(agentId);
+            const displayTitle = this.getAgentSessionDisplayName(nextAg);
+            NotificationService.publishAgentAlert(
+              this.context,
+              `${displayTitle} · 执行出错`,
+              errorMessage,
+              '执行出错',
+              {
+                agentId: agentId,
+                title: displayTitle,
+                alertKind: 'error'
+              }
+            );
+          }
+        }
+      }
     } else if (eventType === 'mode_changed') {
       newModeId = JsonHelper.str(eventRec, 'currentModeId');
       const rawModes = JsonHelper.asArray(eventRec['availableModes']);

@@ -14,6 +14,7 @@ import {
   APP_STORAGE_ISLAND_INSET_TOP,
   APP_STORAGE_QUICK_BOOKMARKS_JSON,
   BotDelegationTarget,
+  BotSummary,
   DefaultAgentPrefs,
   DraftOptionEntry,
   formatRelativeTime,
@@ -104,6 +105,8 @@ export struct NativeChatPage {
   @State currentAgentId: string = '';
   @State quickBookmarks: Array<QuickBookmarkItem> = [];
   @State agent: AgentSummary | null = null;
+  @State linkedBot: BotSummary | null = null;
+  @State streamTurnRunning: boolean = false;
   @State currentWorkspace: WorkspaceSummary | null = null;
   @State siblingAgents: Array<AgentSummary> = [];
   @State providers: Array<ProviderSnapshotItem> = [];
@@ -255,14 +258,20 @@ export struct NativeChatPage {
       onAgentsChanged: (agents: Array<AgentSummary>) => {
         for (let i = 0; i < agents.length; i++) {
           if (agents[i].id === this.currentAgentId) {
-            const wasRunning = this.agent !== null && this.agent.status === 'running';
+            const wasRunning = this.agent !== null && (this.agent.status === 'running' || this.agent.status === 'initializing');
+            const nextStatus = agents[i].status;
             this.agent = agents[i].clone();
+            if (nextStatus === 'running' || nextStatus === 'initializing') {
+              this.streamTurnRunning = true;
+            } else if (nextStatus === 'idle' || nextStatus === 'error' || nextStatus === 'closed') {
+              this.streamTurnRunning = false;
+            }
             this.pendingPermissions = this.clonePermissions(agents[i].pendingPermissions);
             this.syncUsageAndMetricsFromAgent(agents[i]);
-            if (wasRunning && agents[i].status !== 'running') {
+            if (wasRunning && nextStatus !== 'running' && nextStatus !== 'initializing') {
               this.refreshObservatoryLiveRate();
             }
-            if (agents[i].status !== 'idle') {
+            if (nextStatus !== 'idle') {
               this.clearPromptSuggestion();
             }
             const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;
@@ -273,7 +282,11 @@ export struct NativeChatPage {
             break;
           }
         }
+        this.syncLinkedBot();
         this.refreshWorkspaceAndSiblings();
+      },
+      onBotsChanged: () => {
+        this.syncLinkedBot();
       },
       onWorkspacesChanged: () => {
         this.refreshWorkspaceAndSiblings();
@@ -389,20 +402,32 @@ export struct NativeChatPage {
     if (agentId.length === 0) {
       return;
     }
+    this.client.markBotViewedForAgent(agentId);
     if (ag && (!ag.requiresAttention || ag.pendingPermissions.length > 0 || ag.attentionReason === 'permission')) {
       return;
     }
     this.client.clearAgentAttentionIfNeeded(agentId);
   }
 
+  private syncLinkedBot(): void {
+    const matched = this.client.findBotForAgent(this.agent) ?? this.client.findBotByAgentId(this.currentAgentId);
+    this.linkedBot = matched ? matched.clone() : null;
+  }
+
   private syncCurrentAgentFromCache(): void {
     const cached = this.client.getCachedAgentById(this.currentAgentId);
     if (cached) {
-      this.agent = cached;
+      this.agent = cached.clone();
+      if (cached.status === 'running' || cached.status === 'initializing') {
+        this.streamTurnRunning = true;
+      } else if (cached.status === 'idle' || cached.status === 'error' || cached.status === 'closed') {
+        this.streamTurnRunning = false;
+      }
       this.pendingPermissions = this.clonePermissions(cached.pendingPermissions);
       this.selectedProviderId = cached.provider;
       this.syncUsageAndMetricsFromAgent(cached);
     }
+    this.syncLinkedBot();
     const cachedRate = this.client.getCachedTokenRate(this.currentAgentId);
     if (cachedRate && cachedRate.tokensPerSecond > 0 && this.tokenSpeedValue <= 0) {
       this.tokenSpeedValue = cachedRate.tokensPerSecond;
@@ -1080,6 +1105,8 @@ export struct NativeChatPage {
     this.creationPhase = '';
     this.creationStatusLabel = '';
     this.creationErrorText = '';
+    this.streamTurnRunning = false;
+    this.linkedBot = null;
     this.currentAgentId = agentId;
     AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, agentId);
     this.timeline = [];
@@ -1676,13 +1703,17 @@ export struct NativeChatPage {
     this.client.fetchAgentTimeline(this.currentAgentId, 45)
       .then((res) => {
         if (res.agent) {
-          this.agent = res.agent;
+          this.agent = res.agent.clone();
+          this.streamTurnRunning = res.agent.status === 'running' || res.agent.status === 'initializing';
           this.pendingPermissions = this.clonePermissions(res.agent.pendingPermissions);
           this.selectedProviderId = res.agent.provider;
           this.syncUsageAndMetricsFromAgent(res.agent);
+          this.syncLinkedBot();
           this.refreshWorkspaceAndSiblings();
           this.clearCurrentAgentAttentionIfNeeded(res.agent);
           this.maybeAutoOpenPermissionSheet();
+        } else {
+          this.syncLinkedBot();
         }
         const effectiveStatus = res.agent
           ? res.agent.status
@@ -1745,6 +1776,12 @@ export struct NativeChatPage {
   private applyStreamUpdate(update: TimelineStreamUpdate): void {
     this.feedTurnSpeedFromStream(update);
     if (update.eventType === 'turn_started') {
+      this.streamTurnRunning = true;
+      if (this.agent && this.agent.status !== 'running') {
+        const nextAg = this.agent.clone();
+        nextAg.status = 'running';
+        this.agent = nextAg;
+      }
       this.clearPromptSuggestion();
       this.syncSpeedFromTurnMeter();
       return;
@@ -1755,6 +1792,12 @@ export struct NativeChatPage {
       return;
     }
     if (update.eventType === 'turn_completed') {
+      this.streamTurnRunning = false;
+      if (this.agent && (this.agent.status === 'running' || this.agent.status === 'initializing')) {
+        const nextAg = this.agent.clone();
+        nextAg.status = 'idle';
+        this.agent = nextAg;
+      }
       if (update.usage) {
         this.currentUsage = update.usage.clone();
       }
@@ -1762,9 +1805,16 @@ export struct NativeChatPage {
         this.currentMetrics = update.metrics;
       }
       this.syncSpeedFromTurnMeter();
+      this.refreshObservatoryLiveRate();
       return;
     }
     if (update.eventType === 'turn_canceled') {
+      this.streamTurnRunning = false;
+      if (this.agent && (this.agent.status === 'running' || this.agent.status === 'initializing')) {
+        const nextAg = this.agent.clone();
+        nextAg.status = 'idle';
+        this.agent = nextAg;
+      }
       this.clearPromptSuggestion();
       this.syncSpeedFromTurnMeter();
       return;
@@ -1809,6 +1859,12 @@ export struct NativeChatPage {
       return;
     }
     if (update.eventType === 'turn_failed' && update.errorMessage.length > 0) {
+      this.streamTurnRunning = false;
+      if (this.agent && (this.agent.status === 'running' || this.agent.status === 'initializing')) {
+        const nextAg = this.agent.clone();
+        nextAg.status = 'error';
+        this.agent = nextAg;
+      }
       this.clearPromptSuggestion();
       this.syncSpeedFromTurnMeter();
       const next = this.copyTimeline();
@@ -1843,6 +1899,14 @@ export struct NativeChatPage {
     }
 
     const incoming = update.item;
+    if (incoming.kind === 'tool' && incoming.status === 'running' && !this.streamTurnRunning) {
+      this.streamTurnRunning = true;
+      if (this.agent && this.agent.status !== 'running') {
+        const nextAg = this.agent.clone();
+        nextAg.status = 'running';
+        this.agent = nextAg;
+      }
+    }
     if (incoming.kind === 'prompt_suggestion') {
       this.handleIncomingPromptSuggestion(incoming);
       return;
@@ -2732,6 +2796,23 @@ export struct NativeChatPage {
   }
 
   private stopCurrentRun(): void {
+    const teamBot = this.linkedBot !== null && this.linkedBot.isTeam ? this.linkedBot : null;
+    if (teamBot) {
+      this.client.stopTeamSession(this.currentAgentId, teamBot.hostId)
+        .then(() => {
+          this.showToast('已发送停止指令');
+        })
+        .catch(() => {
+          this.client.cancelAgent(this.currentAgentId)
+            .then(() => {
+              this.showToast('已发送停止指令');
+            })
+            .catch((err: Error) => {
+              this.showToast(`停止失败：${err.message}`);
+            });
+        });
+      return;
+    }
     this.client.cancelAgent(this.currentAgentId)
       .then(() => {
         this.showToast('已发送停止指令');
@@ -3254,6 +3335,9 @@ export struct NativeChatPage {
   }
 
   private getSessionDisplayName(): string {
+    if (this.linkedBot && this.linkedBot.name.trim().length > 0) {
+      return this.linkedBot.name.trim();
+    }
     if (this.currentWorkspace && this.currentWorkspace.getDisplayName().length > 0) {
       return this.currentWorkspace.getDisplayName();
     }
@@ -3267,6 +3351,9 @@ export struct NativeChatPage {
   }
 
   private getSessionSubtitle(): string {
+    if (this.linkedBot) {
+      return this.linkedBot.isTeam ? 'Bot 团队' : '个人助手 Bot';
+    }
     if (this.currentWorkspace) {
       const parts: Array<string> = [];
       if (this.currentWorkspace.projectDisplayName.length > 0) {
@@ -3306,7 +3393,7 @@ export struct NativeChatPage {
     if (this.creationPhase === 'failed') {
       return 'failed';
     }
-    if (this.pendingCreationTaskId.length > 0) {
+    if (this.pendingCreationTaskId.length > 0 || this.isAgentRunning()) {
       return 'running';
     }
     if (!this.agent) {
@@ -3368,7 +3455,16 @@ export struct NativeChatPage {
   }
 
   private isAgentRunning(): boolean {
-    return this.agent !== null && this.agent.status === 'running';
+    if (this.agent !== null && (this.agent.status === 'running' || this.agent.status === 'initializing')) {
+      return true;
+    }
+    if (this.streamTurnRunning) {
+      return true;
+    }
+    if (this.agent === null && this.linkedBot !== null && !this.linkedBot.offline && this.linkedBot.running) {
+      return true;
+    }
+    return false;
   }
 
   private getStatusLabel(): string {
@@ -3381,11 +3477,11 @@ export struct NativeChatPage {
     if (this.pendingCreationTaskId.length > 0) {
       return this.creationStatusLabel.length > 0 ? this.creationStatusLabel : '初始化中';
     }
+    if (this.isAgentRunning()) {
+      return '运行中';
+    }
     if (!this.agent) {
       return '加载中';
-    }
-    if (this.agent.status === 'running') {
-      return '运行中';
     }
     if (this.agent.waitingOn > 0) {
       return '等待中';

@@ -1236,7 +1236,7 @@ export class AgentSummary {
     if (this.requiresAttention && this.attentionReason === 'error') {
       return 'failed';
     }
-    if (this.status === 'running') {
+    if (this.status === 'running' || this.status === 'initializing') {
       return 'running';
     }
     if (this.waitingOn > 0) {

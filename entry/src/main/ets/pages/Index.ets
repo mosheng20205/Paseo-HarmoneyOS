@@ -2081,7 +2081,7 @@ struct Index {
     const out: Array<AgentSummary> = [];
     for (let i = 0; i < this.agents.length; i++) {
       const ag = this.agents[i];
-      if (ag.status !== 'running') {
+      if (ag.status !== 'running' && ag.status !== 'initializing') {
         continue;
       }
       if (q.length > 0 && !this.matchesAgentQuery(ag, q)) {
@@ -2270,6 +2270,10 @@ struct Index {
   }
 
   private getAgentCardPrimaryTitle(ag: AgentSummary): string {
+    const bot = this.client.findBotForAgent(ag);
+    if (bot && bot.name.trim().length > 0) {
+      return bot.name.trim();
+    }
     const wsName = this.getAgentWorkspaceName(ag);
     if (wsName.length > 0) {
       return wsName;
@@ -2278,6 +2282,10 @@ struct Index {
   }
 
   private getAgentCardTabSubtitle(ag: AgentSummary): string {
+    const bot = this.client.findBotForAgent(ag);
+    if (bot) {
+      return '';
+    }
     const wsName = this.getAgentWorkspaceName(ag);
     const tabTitle = ag.getDisplayTitle().trim();
     if (wsName.length > 0 && tabTitle.length > 0 && tabTitle !== wsName) {
@@ -2287,6 +2295,10 @@ struct Index {
   }
 
   private getAgentProjectLabel(ag: AgentSummary): string {
+    const bot = this.client.findBotForAgent(ag);
+    if (bot) {
+      return bot.isTeam ? 'Bot 团队' : '个人助手 Bot';
+    }
     const ws = this.findWorkspaceById(ag.workspaceId);
     if (ws && ws.projectDisplayName.trim().length > 0) {
       return ws.projectDisplayName.trim();
@@ -7406,12 +7418,16 @@ struct Index {
     // 全应用可拖动贴边会话悬浮球（替代原顶部应用内灵动岛）
     FloatingSessionOrbOverlay({
       agents: this.agents,
+      bots: this.bots,
       workspaces: this.workspaces,
       currentViewingAgentId: this.currentViewingAgentId,
       orbEnabled: this.floatingOrbEnabled,
       expanded: $isFloatingOrbExpanded,
       onSelectAgent: (agentId: string, title: string, focusPermission: boolean) => {
         this.navigateFromDynamicIsland(agentId, title, focusPermission);
+      },
+      onSelectBot: (bot: BotSummary) => {
+        this.openBotItem(bot);
       },
       onPersistPosition: (pos: FloatingOrbPosition) => {
         if (this.abilityContext) {

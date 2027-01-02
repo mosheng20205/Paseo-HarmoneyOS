@@ -3,6 +3,7 @@ import {
   AgentSummary,
   APP_STORAGE_FLOATING_ORB_POS_JSON,
   APP_STORAGE_FLOATING_ORB_RESET_SEQ,
+  BotSummary,
   FloatingOrbEdge,
   FloatingOrbPosition,
   formatRelativeTime,
@@ -15,6 +16,21 @@ import { PaseoColors, PaseoRadius, PaseoType } from '../theme/DesignTokens';
 import { SessionStatusIndicator } from './SessionStatusIndicator';
 
 type OrbPanelFilterTab = 'all' | 'running' | 'unread';
+
+class OrbSessionEntry {
+  key: string = '';
+  agentId: string = '';
+  bucket: SessionStateBucket = 'done';
+  primaryTitle: string = '';
+  secondaryMeta: string = '';
+  provider: string = '';
+  updatedAt: string = '';
+  pendingPermissionCount: number = 0;
+  isBot: boolean = false;
+  isTeam: boolean = false;
+  botColor: string = '';
+  bot: BotSummary | null = null;
+}
 
 const ORB_VISUAL_SIZE_VP = 50;
 const ORB_BOX_SIZE_VP = 60;
@@ -34,6 +50,7 @@ const CLICK_SUPPRESS_AFTER_DRAG_MS = 220;
 @Component
 export struct FloatingSessionOrbOverlay {
   @Prop @Watch('syncSessionBuckets') agents: Array<AgentSummary> = [];
+  @Prop @Watch('syncSessionBuckets') bots: Array<BotSummary> = [];
   @Prop workspaces: Array<WorkspaceSummary> = [];
   @Prop currentViewingAgentId: string = '';
   @Prop orbEnabled: boolean = true;
@@ -56,8 +73,8 @@ export struct FloatingSessionOrbOverlay {
   @State private isPressed: boolean = false;
 
   // 由 @Watch('syncSessionBuckets') 派生维护的响应式分组，确保 ArkUI 实时刷新且拖动时零重复排序
-  @State private runningAgents: Array<AgentSummary> = [];
-  @State private unreadAgents: Array<AgentSummary> = [];
+  @State private runningEntries: Array<OrbSessionEntry> = [];
+  @State private unreadEntries: Array<OrbSessionEntry> = [];
   @State private runningCount: number = 0;
   @State private unreadCount: number = 0;
   @State private needsInputCount: number = 0;
@@ -74,6 +91,8 @@ export struct FloatingSessionOrbOverlay {
 
   onSelectAgent: (agentId: string, title: string, focusPermission: boolean) => void =
     (_agentId: string, _title: string, _focusPermission: boolean) => {};
+
+  onSelectBot: (bot: BotSummary) => void = (_bot: BotSummary) => {};
 
   onPersistPosition: (pos: FloatingOrbPosition) => void = (_pos: FloatingOrbPosition) => {};
 
@@ -249,74 +268,150 @@ export struct FloatingSessionOrbOverlay {
     return (Date.now() - this.lastDragEndTime) < CLICK_SUPPRESS_AFTER_DRAG_MS;
   }
 
-  // ==================== 会话分类（仅运行中 + 已完成未读） ====================
+  // ==================== 会话分类（仅运行中 + 已完成未读，融合普通会话与 Bot/Team） ====================
 
-  private isAgentRunning(ag: AgentSummary): boolean {
-    if (ag.archivedAt.length > 0 || ag.background) {
-      return false;
-    }
-    const b = ag.deriveStateBucket();
+  private isRunningBucket(b: SessionStateBucket): boolean {
     return b === 'needs_input' || b === 'running' || b === 'waiting';
   }
 
-  private isAgentUnreadCompleted(ag: AgentSummary): boolean {
-    if (ag.archivedAt.length > 0 || ag.background) {
-      return false;
-    }
-    const b = ag.deriveStateBucket();
+  private isUnreadBucket(b: SessionStateBucket): boolean {
     return b === 'failed' || b === 'attention';
   }
 
-  private getRunningAgents(): Array<AgentSummary> {
-    const out: Array<AgentSummary> = [];
-    for (let i = 0; i < this.agents.length; i++) {
-      if (this.isAgentRunning(this.agents[i])) {
-        out.push(this.agents[i]);
+  private findBotForAgent(ag: AgentSummary): BotSummary | null {
+    const ownerBotId = ag.getOwnerBotId();
+    for (let i = 0; i < this.bots.length; i++) {
+      const bot = this.bots[i];
+      if (bot.isArchived()) {
+        continue;
+      }
+      if (!bot.isTeam && ownerBotId.length > 0 && bot.id === ownerBotId) {
+        return bot;
+      }
+      if (bot.isTeam && ag.teamId.length > 0 && bot.id === ag.teamId) {
+        return bot;
+      }
+      if (ag.id.length > 0 && (bot.agentId === ag.id || bot.unreadAgentId === ag.id)) {
+        return bot;
       }
     }
-    out.sort((a: AgentSummary, b: AgentSummary) => {
-      const pa = getStateBucketPriority(a.deriveStateBucket());
-      const pb = getStateBucketPriority(b.deriveStateBucket());
-      if (pa !== pb) {
-        return pa - pb;
+    return null;
+  }
+
+  private findAgentForBot(bot: BotSummary): AgentSummary | null {
+    const targetId = bot.unreadAgentId.length > 0 ? bot.unreadAgentId : bot.agentId;
+    if (targetId.length > 0) {
+      for (let i = 0; i < this.agents.length; i++) {
+        if (this.agents[i].id === targetId && this.agents[i].archivedAt.length === 0 && !this.agents[i].background) {
+          return this.agents[i];
+        }
       }
-      return (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
-    });
+    }
+    for (let i = 0; i < this.agents.length; i++) {
+      const ag = this.agents[i];
+      if (ag.archivedAt.length > 0 || ag.background) {
+        continue;
+      }
+      if (!bot.isTeam && ag.getOwnerBotId() === bot.id) {
+        return ag;
+      }
+      if (bot.isTeam && ag.teamId === bot.id) {
+        return ag;
+      }
+    }
+    return null;
+  }
+
+  private buildSessionEntries(): Array<OrbSessionEntry> {
+    const out: Array<OrbSessionEntry> = [];
+    const coveredBotKeys = new Set<string>();
+
+    for (let i = 0; i < this.agents.length; i++) {
+      const ag = this.agents[i];
+      if (ag.archivedAt.length > 0 || ag.background) {
+        continue;
+      }
+      const matchedBot = this.findBotForAgent(ag);
+      let bucket = ag.deriveStateBucket();
+      if (matchedBot) {
+        coveredBotKeys.add(`${matchedBot.isTeam ? 'team' : 'bot'}:${matchedBot.hostId}:${matchedBot.id}`);
+        const botBucket = matchedBot.deriveStateBucket(ag);
+        if (getStateBucketPriority(botBucket) < getStateBucketPriority(bucket)) {
+          bucket = botBucket;
+        }
+      }
+      if (!this.isRunningBucket(bucket) && !this.isUnreadBucket(bucket)) {
+        continue;
+      }
+      const entry = new OrbSessionEntry();
+      entry.key = `ag_${ag.id}`;
+      entry.agentId = ag.id;
+      entry.bucket = bucket;
+      entry.primaryTitle = matchedBot && matchedBot.name.trim().length > 0
+        ? matchedBot.name.trim()
+        : this.getPrimaryTitle(ag);
+      entry.secondaryMeta = matchedBot
+        ? matchedBot.getRolePreview()
+        : this.getSecondaryMetaText(ag);
+      entry.provider = ag.provider;
+      entry.updatedAt = ag.updatedAt || ag.createdAt;
+      entry.pendingPermissionCount = ag.pendingPermissions.length;
+      if (matchedBot) {
+        entry.isBot = true;
+        entry.isTeam = matchedBot.isTeam;
+        entry.botColor = matchedBot.getAccentColor();
+        entry.bot = matchedBot;
+      }
+      out.push(entry);
+    }
+
+    for (let i = 0; i < this.bots.length; i++) {
+      const bot = this.bots[i];
+      if (bot.isArchived() || bot.offline) {
+        continue;
+      }
+      const botKey = `${bot.isTeam ? 'team' : 'bot'}:${bot.hostId}:${bot.id}`;
+      if (coveredBotKeys.has(botKey)) {
+        continue;
+      }
+      const linked = this.findAgentForBot(bot);
+      const bucket = bot.deriveStateBucket(linked);
+      if (!this.isRunningBucket(bucket) && !this.isUnreadBucket(bucket)) {
+        continue;
+      }
+      const targetAgentId = bot.unreadAgentId.length > 0 ? bot.unreadAgentId : bot.agentId;
+      const entry = new OrbSessionEntry();
+      entry.key = `bot_${botKey}`;
+      entry.agentId = targetAgentId;
+      entry.bucket = bucket;
+      entry.primaryTitle = bot.name.trim().length > 0 ? bot.name.trim() : (bot.isTeam ? 'Bot 团队' : 'Bot');
+      entry.secondaryMeta = bot.getRolePreview();
+      entry.provider = linked ? linked.provider : '';
+      entry.updatedAt = linked ? (linked.updatedAt || linked.createdAt) : '';
+      entry.pendingPermissionCount = linked ? linked.pendingPermissions.length : 0;
+      entry.isBot = true;
+      entry.isTeam = bot.isTeam;
+      entry.botColor = bot.getAccentColor();
+      entry.bot = bot;
+      out.push(entry);
+    }
     return out;
   }
 
-  private getUnreadCompletedAgents(): Array<AgentSummary> {
-    const out: Array<AgentSummary> = [];
-    for (let i = 0; i < this.agents.length; i++) {
-      if (this.isAgentUnreadCompleted(this.agents[i])) {
-        out.push(this.agents[i]);
-      }
-    }
-    out.sort((a: AgentSummary, b: AgentSummary) => {
-      const fa = a.deriveStateBucket() === 'failed' ? 0 : 1;
-      const fb = b.deriveStateBucket() === 'failed' ? 0 : 1;
-      if (fa !== fb) {
-        return fa - fb;
-      }
-      return (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
-    });
-    return out;
-  }
-
-  private countNeedsInput(runningList: Array<AgentSummary>): number {
+  private countNeedsInput(runningList: Array<OrbSessionEntry>): number {
     let count = 0;
     for (let i = 0; i < runningList.length; i++) {
-      if (runningList[i].deriveStateBucket() === 'needs_input') {
+      if (runningList[i].bucket === 'needs_input') {
         count += 1;
       }
     }
     return count;
   }
 
-  private countFailedUnread(unreadList: Array<AgentSummary>): number {
+  private countFailedUnread(unreadList: Array<OrbSessionEntry>): number {
     let count = 0;
     for (let i = 0; i < unreadList.length; i++) {
-      if (unreadList[i].deriveStateBucket() === 'failed') {
+      if (unreadList[i].bucket === 'failed') {
         count += 1;
       }
     }
@@ -324,10 +419,34 @@ export struct FloatingSessionOrbOverlay {
   }
 
   private syncSessionBuckets(): void {
-    const running = this.getRunningAgents();
-    const unread = this.getUnreadCompletedAgents();
-    this.runningAgents = running;
-    this.unreadAgents = unread;
+    const allEntries = this.buildSessionEntries();
+    const running: Array<OrbSessionEntry> = [];
+    const unread: Array<OrbSessionEntry> = [];
+    for (let i = 0; i < allEntries.length; i++) {
+      if (this.isRunningBucket(allEntries[i].bucket)) {
+        running.push(allEntries[i]);
+      } else if (this.isUnreadBucket(allEntries[i].bucket)) {
+        unread.push(allEntries[i]);
+      }
+    }
+    running.sort((a: OrbSessionEntry, b: OrbSessionEntry) => {
+      const pa = getStateBucketPriority(a.bucket);
+      const pb = getStateBucketPriority(b.bucket);
+      if (pa !== pb) {
+        return pa - pb;
+      }
+      return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+    });
+    unread.sort((a: OrbSessionEntry, b: OrbSessionEntry) => {
+      const fa = a.bucket === 'failed' ? 0 : 1;
+      const fb = b.bucket === 'failed' ? 0 : 1;
+      if (fa !== fb) {
+        return fa - fb;
+      }
+      return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+    });
+    this.runningEntries = running;
+    this.unreadEntries = unread;
     this.runningCount = running.length;
     this.unreadCount = unread.length;
     this.needsInputCount = this.countNeedsInput(running);
@@ -335,11 +454,11 @@ export struct FloatingSessionOrbOverlay {
     this.leadRunningBucket = this.getLeadRunningBucket(running);
   }
 
-  private getLeadRunningBucket(runningList: Array<AgentSummary>): SessionStateBucket {
+  private getLeadRunningBucket(runningList: Array<OrbSessionEntry>): SessionStateBucket {
     if (runningList.length === 0) {
       return 'done';
     }
-    return runningList[0].deriveStateBucket();
+    return runningList[0].bucket;
   }
 
   private formatBadgeNumber(count: number): string {
@@ -434,11 +553,15 @@ export struct FloatingSessionOrbOverlay {
     }
   }
 
-  private handleSelectSession(ag: AgentSummary): void {
-    const bucket = ag.deriveStateBucket();
-    const title = this.getPrimaryTitle(ag);
+  private handleSelectSession(entry: OrbSessionEntry): void {
     this.toggleExpanded(false);
-    this.onSelectAgent(ag.id, title, bucket === 'needs_input');
+    if (entry.agentId.length > 0) {
+      this.onSelectAgent(entry.agentId, entry.primaryTitle, entry.bucket === 'needs_input');
+      return;
+    }
+    if (entry.bot) {
+      this.onSelectBot(entry.bot);
+    }
   }
 
   // ==================== 悬浮球收起态视觉 ====================
@@ -624,16 +747,27 @@ export struct FloatingSessionOrbOverlay {
   // ==================== 展开态会话列表行与面板 ====================
 
   @Builder
-  private sessionRow(ag: AgentSummary) {
+  private sessionRow(entry: OrbSessionEntry) {
     Row({ space: 10 }) {
       SessionStatusIndicator({
-        bucket: ag.deriveStateBucket(),
+        bucket: entry.bucket,
         indicatorSize: 15
       })
 
       Column({ space: 5 }) {
         Row({ space: 6 }) {
-          Text(this.getPrimaryTitle(ag))
+          if (entry.isBot) {
+            Text(entry.isTeam ? '团队' : 'Bot')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+              .backgroundColor(entry.isTeam ? PaseoColors.INDIGO_BORDER : entry.botColor)
+              .borderRadius(5)
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .flexShrink(0)
+          }
+
+          Text(entry.primaryTitle)
             .fontSize(PaseoType.BODY_SM)
             .fontWeight(FontWeight.Medium)
             .fontColor(PaseoColors.TEXT_PRIMARY)
@@ -641,7 +775,7 @@ export struct FloatingSessionOrbOverlay {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
 
-          if (this.currentViewingAgentId.length > 0 && this.currentViewingAgentId === ag.id) {
+          if (this.currentViewingAgentId.length > 0 && entry.agentId.length > 0 && this.currentViewingAgentId === entry.agentId) {
             Text('当前')
               .fontSize(10)
               .fontWeight(FontWeight.Medium)
@@ -653,8 +787,8 @@ export struct FloatingSessionOrbOverlay {
               .flexShrink(0)
           }
 
-          if (ag.deriveStateBucket() === 'needs_input') {
-            Text(ag.pendingPermissions.length > 0 ? `待审批 ${ag.pendingPermissions.length}` : '待处理')
+          if (entry.bucket === 'needs_input') {
+            Text(entry.pendingPermissionCount > 0 ? `待审批 ${entry.pendingPermissionCount}` : '待处理')
               .fontSize(10)
               .fontWeight(FontWeight.Bold)
               .fontColor(PaseoColors.WARNING_CHIP_TEXT)
@@ -662,7 +796,7 @@ export struct FloatingSessionOrbOverlay {
               .borderRadius(6)
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .flexShrink(0)
-          } else if (ag.deriveStateBucket() === 'running') {
+          } else if (entry.bucket === 'running') {
             Text('运行中')
               .fontSize(10)
               .fontWeight(FontWeight.Medium)
@@ -671,7 +805,7 @@ export struct FloatingSessionOrbOverlay {
               .borderRadius(6)
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .flexShrink(0)
-          } else if (ag.deriveStateBucket() === 'waiting') {
+          } else if (entry.bucket === 'waiting') {
             Text('等待中')
               .fontSize(10)
               .fontWeight(FontWeight.Medium)
@@ -680,7 +814,7 @@ export struct FloatingSessionOrbOverlay {
               .borderRadius(6)
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .flexShrink(0)
-          } else if (ag.deriveStateBucket() === 'failed') {
+          } else if (entry.bucket === 'failed') {
             Text('出错未读')
               .fontSize(10)
               .fontWeight(FontWeight.Medium)
@@ -705,15 +839,15 @@ export struct FloatingSessionOrbOverlay {
         .width('100%')
 
         Row({ space: 6 }) {
-          Text(this.getSecondaryMetaText(ag))
+          Text(entry.secondaryMeta)
             .fontSize(11)
             .fontColor(PaseoColors.TEXT_MUTED)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
 
-          if (ag.provider.length > 0) {
-            Text(ag.provider)
+          if (entry.provider.length > 0) {
+            Text(entry.provider)
               .fontSize(10)
               .fontColor(PaseoColors.TEXT_SUBTLE)
               .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
@@ -722,10 +856,12 @@ export struct FloatingSessionOrbOverlay {
               .flexShrink(0)
           }
 
-          Text(formatRelativeTime(ag.updatedAt))
-            .fontSize(10)
-            .fontColor(PaseoColors.TEXT_SUBTLE)
-            .flexShrink(0)
+          if (entry.updatedAt.length > 0) {
+            Text(formatRelativeTime(entry.updatedAt))
+              .fontSize(10)
+              .fontColor(PaseoColors.TEXT_SUBTLE)
+              .flexShrink(0)
+          }
         }
         .width('100%')
       }
@@ -742,22 +878,22 @@ export struct FloatingSessionOrbOverlay {
     .padding({ left: 12, right: 10, top: 10, bottom: 10 })
     .borderRadius(PaseoRadius.MD)
     .backgroundColor(
-      ag.deriveStateBucket() === 'needs_input'
+      entry.bucket === 'needs_input'
         ? PaseoColors.WARNING_BG
-        : (ag.deriveStateBucket() === 'failed'
+        : (entry.bucket === 'failed'
           ? '#1E1114'
-          : (this.currentViewingAgentId === ag.id ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.BG_CARD))
+          : (entry.agentId.length > 0 && this.currentViewingAgentId === entry.agentId ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.BG_CARD))
     )
     .border({
       width: 1,
-      color: ag.deriveStateBucket() === 'needs_input'
+      color: entry.bucket === 'needs_input'
         ? PaseoColors.WARNING_BORDER
-        : (ag.deriveStateBucket() === 'failed'
+        : (entry.bucket === 'failed'
           ? PaseoColors.DANGER_BORDER
-          : (this.currentViewingAgentId === ag.id ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE))
+          : (entry.agentId.length > 0 && this.currentViewingAgentId === entry.agentId ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE))
     })
     .onClick(() => {
-      this.handleSelectSession(ag);
+      this.handleSelectSession(entry);
     })
   }
 
@@ -1003,11 +1139,11 @@ export struct FloatingSessionOrbOverlay {
                   .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
                 }
               } else {
-                ForEach(this.runningAgents, (ag: AgentSummary) => {
+                ForEach(this.runningEntries, (entry: OrbSessionEntry) => {
                   ListItem() {
-                    this.sessionRow(ag)
+                    this.sessionRow(entry)
                   }
-                }, (ag: AgentSummary) => `orb_run_${ag.id}_${ag.status}_${ag.pendingPermissions.length}_${ag.waitingOn}_${ag.updatedAt}_${this.currentViewingAgentId === ag.id}`)
+                }, (entry: OrbSessionEntry) => `orb_run_${entry.key}_${entry.bucket}_${entry.pendingPermissionCount}_${entry.updatedAt}_${this.currentViewingAgentId === entry.agentId}`)
               }
             }
 
@@ -1047,11 +1183,11 @@ export struct FloatingSessionOrbOverlay {
                   .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
                 }
               } else {
-                ForEach(this.unreadAgents, (ag: AgentSummary) => {
+                ForEach(this.unreadEntries, (entry: OrbSessionEntry) => {
                   ListItem() {
-                    this.sessionRow(ag)
+                    this.sessionRow(entry)
                   }
-                }, (ag: AgentSummary) => `orb_unr_${ag.id}_${ag.status}_${ag.requiresAttention}_${ag.attentionReason}_${ag.updatedAt}_${this.currentViewingAgentId === ag.id}`)
+                }, (entry: OrbSessionEntry) => `orb_unr_${entry.key}_${entry.bucket}_${entry.updatedAt}_${this.currentViewingAgentId === entry.agentId}`)
               }
             }
           }
