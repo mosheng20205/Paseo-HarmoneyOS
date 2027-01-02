@@ -190,6 +190,7 @@ export struct NativeChatPage {
   @State pendingCreationSubtitle: string = '';
   private queuedPromptText: string = '';
   private queuedAttachments: Array<PendingComposerAttachment> = [];
+  private queuedOptimisticKeys: Array<string> = [];
 
   // 统一单 bindSheet 控制器：'mode' | 'thinking' | 'option_select' | 'provider' | 'switcher' | 'new_tab' | 'new_session' | 'permissions' | 'chat_more'
   @State showActiveSheet: boolean = false;
@@ -960,6 +961,7 @@ export struct NativeChatPage {
     this.currentTimelineEpoch = '';
     this.queuedPromptText = '';
     this.queuedAttachments = [];
+    this.queuedOptimisticKeys = [];
     this.clearPromptSuggestion();
     this.resetRateTrackingForAgentSwitch();
 
@@ -1015,8 +1017,26 @@ export struct NativeChatPage {
       return;
     }
 
-    if (task.agentId.length > 0) {
+    if (task.isAgentReady()) {
       this.bindResolvedCreationTask(task);
+    }
+  }
+
+  private removeOptimisticTimelineItems(keys: Array<string>): void {
+    if (keys.length === 0 || this.timeline.length === 0) {
+      return;
+    }
+    const next: Array<TimelineMessageItem> = [];
+    let removed = false;
+    for (let i = 0; i < this.timeline.length; i++) {
+      if (keys.indexOf(this.timeline[i].key) >= 0) {
+        removed = true;
+        continue;
+      }
+      next.push(this.timeline[i]);
+    }
+    if (removed) {
+      this.timeline = next;
     }
   }
 
@@ -1032,6 +1052,7 @@ export struct NativeChatPage {
     this.creationErrorText = '';
     this.isCreatingItem = false;
     this.currentAgentId = resolvedAgentId;
+    AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, resolvedAgentId);
     this.isLoading = false;
     this.errorText = '';
     this.refreshPinState();
@@ -1081,8 +1102,10 @@ export struct NativeChatPage {
     if (this.queuedPromptText.length > 0 || this.queuedAttachments.length > 0) {
       const promptToSend = this.queuedPromptText;
       const filesToSend = this.queuedAttachments;
+      const optimisticKeysToClean = this.queuedOptimisticKeys;
       this.queuedPromptText = '';
       this.queuedAttachments = [];
+      this.queuedOptimisticKeys = [];
       this.isSending = true;
       this.client.sendAgentMessage(resolvedAgentId, promptToSend, filesToSend)
         .then(() => {
@@ -1090,6 +1113,7 @@ export struct NativeChatPage {
         })
         .catch((err: Error) => {
           this.isSending = false;
+          this.removeOptimisticTimelineItems(optimisticKeysToClean);
           this.inputText = promptToSend;
           this.pendingAttachments = filesToSend;
           this.showToast(`发送失败：${err.message}`);
@@ -1115,6 +1139,9 @@ export struct NativeChatPage {
     this.creationPhase = '';
     this.creationStatusLabel = '';
     this.creationErrorText = '';
+    this.queuedPromptText = '';
+    this.queuedAttachments = [];
+    this.queuedOptimisticKeys = [];
     this.streamTurnRunning = false;
     this.clearRevealedTimestamp();
     this.linkedBot = null;
@@ -2817,6 +2844,10 @@ export struct NativeChatPage {
       this.showToast('请输入要委派给 Bot 的任务内容');
       return;
     }
+    if (this.currentAgentId.length === 0 && this.pendingCreationTaskId.length > 0 && this.creationPhase === 'failed') {
+      this.showToast('会话创建失败，请先点击「重试创建」');
+      return;
+    }
     this.isSending = true;
     this.clearPromptSuggestion();
     const hasForkCtx = this.hasPendingForkAttachment();
@@ -2867,9 +2898,10 @@ export struct NativeChatPage {
       subParts.push(`附带 ${normalFileCount} 个文件/图片`);
     }
     const subtitle = subParts.join(' · ');
+    const optimisticKey = `opt_u_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const next = this.copyTimeline();
     next.push(new TimelineMessageItem(
-      `opt_u_${Date.now()}`,
+      optimisticKey,
       0,
       0,
       'user',
@@ -2893,6 +2925,7 @@ export struct NativeChatPage {
       for (let i = 0; i < filesToSend.length; i++) {
         this.queuedAttachments.push(filesToSend[i]);
       }
+      this.queuedOptimisticKeys.push(optimisticKey);
       this.isSending = false;
       this.showToast('已排队，会话就绪后将自动发送');
       return;
@@ -2905,6 +2938,7 @@ export struct NativeChatPage {
       })
       .catch((err: Error) => {
         this.isSending = false;
+        this.removeOptimisticTimelineItems([optimisticKey]);
         this.inputText = trimmed;
         this.pendingAttachments = filesToSend;
         this.showToast(`发送失败：${err.message}`);

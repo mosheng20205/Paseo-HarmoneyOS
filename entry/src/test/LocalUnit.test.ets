@@ -6,6 +6,11 @@ import {
   NetworkRouteSnapshot,
   shouldSkipLanOnNetwork
 } from '../main/ets/service/NetworkRouteHelper';
+import {
+  isAgentNotFoundErrorMessage,
+  isCreationTaskAgentReady,
+  resolveCreationProgressTransition
+} from '../main/ets/service/CreationProgressHelper';
 
 export default function localUnitTest() {
   describe('localUnitTest', () => {
@@ -69,6 +74,90 @@ export default function localUnitTest() {
       expect(shouldSkipLanOnNetwork('127.0.0.1:6767', cellularSnap)).assertFalse();
       expect(shouldSkipLanOnNetwork('192.168.1.10:6767', wifiSnap)).assertFalse();
       expect(shouldSkipLanOnNetwork('192.168.1.10:6767', cellularVpnSnap)).assertFalse();
+    });
+
+    it('creationProgressDoesNotTreatPreallocatedAgentIdAsReady', 0, () => {
+      const preallocatedId = 'f7bb1e9d-1e6c-4b3f-906e-97435556dbb9';
+
+      const accepted = resolveCreationProgressTransition({
+        rawPhase: 'accepted',
+        kind: 'workspace',
+        isolation: 'directory',
+        hasWorkspaceSnapshot: false,
+        hasAgentSnapshot: false,
+        workspaceId: 'ws_1',
+        agentId: preallocatedId,
+        errorMessage: ''
+      });
+      expect(accepted.phase).assertEqual('starting');
+      expect(accepted.agentReady).assertFalse();
+      expect(accepted.readyAgentId).assertEqual('');
+      expect(accepted.plannedAgentId).assertEqual(preallocatedId);
+
+      const wsReady = resolveCreationProgressTransition({
+        rawPhase: 'workspace_ready',
+        kind: 'workspace',
+        isolation: 'directory',
+        hasWorkspaceSnapshot: true,
+        hasAgentSnapshot: false,
+        workspaceId: 'ws_1',
+        agentId: preallocatedId,
+        errorMessage: ''
+      });
+      expect(wsReady.phase).assertEqual('workspace_ready');
+      expect(wsReady.agentReady).assertFalse();
+      expect(wsReady.readyAgentId).assertEqual('');
+      expect(wsReady.plannedAgentId).assertEqual(preallocatedId);
+
+      const agentReady = resolveCreationProgressTransition({
+        rawPhase: 'agent_ready',
+        kind: 'workspace',
+        isolation: 'directory',
+        hasWorkspaceSnapshot: true,
+        hasAgentSnapshot: true,
+        workspaceId: 'ws_1',
+        agentId: preallocatedId,
+        errorMessage: ''
+      });
+      expect(agentReady.phase).assertEqual('agent_ready');
+      expect(agentReady.agentReady).assertTrue();
+      expect(agentReady.readyAgentId).assertEqual(preallocatedId);
+
+      const promptStarted = resolveCreationProgressTransition({
+        rawPhase: 'prompt_started',
+        kind: 'workspace',
+        isolation: 'directory',
+        hasWorkspaceSnapshot: true,
+        hasAgentSnapshot: true,
+        workspaceId: 'ws_1',
+        agentId: preallocatedId,
+        errorMessage: ''
+      });
+      expect(promptStarted.phase).assertEqual('agent_ready');
+      expect(promptStarted.agentReady).assertTrue();
+      expect(promptStarted.readyAgentId).assertEqual(preallocatedId);
+
+      const completed = resolveCreationProgressTransition({
+        rawPhase: 'completed',
+        kind: 'workspace',
+        isolation: 'directory',
+        hasWorkspaceSnapshot: true,
+        hasAgentSnapshot: true,
+        workspaceId: 'ws_1',
+        agentId: preallocatedId,
+        errorMessage: ''
+      });
+      expect(completed.phase).assertEqual('completed');
+      expect(completed.agentReady).assertTrue();
+      expect(completed.readyAgentId).assertEqual(preallocatedId);
+
+      expect(isCreationTaskAgentReady('starting', preallocatedId)).assertFalse();
+      expect(isCreationTaskAgentReady('workspace_ready', preallocatedId)).assertFalse();
+      expect(isCreationTaskAgentReady('agent_ready', preallocatedId)).assertTrue();
+      expect(isCreationTaskAgentReady('completed', preallocatedId)).assertTrue();
+      expect(isCreationTaskAgentReady('agent_ready', '')).assertFalse();
+      expect(isAgentNotFoundErrorMessage(`Agent not found: ${preallocatedId}`)).assertTrue();
+      expect(isAgentNotFoundErrorMessage('Permission denied')).assertFalse();
     });
   });
 }

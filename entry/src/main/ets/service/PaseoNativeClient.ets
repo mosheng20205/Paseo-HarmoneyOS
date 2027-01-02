@@ -68,6 +68,14 @@ import {
   NetworkRouteSnapshot,
   shouldSkipLanOnNetwork
 } from './NetworkRouteHelper';
+import {
+  CreationTaskPhase,
+  isAgentNotFoundErrorMessage,
+  isCreationTaskAgentReady,
+  resolveCreationProgressTransition
+} from './CreationProgressHelper';
+
+export { CreationTaskPhase } from './CreationProgressHelper';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoNativeClient';
@@ -231,14 +239,6 @@ export interface CreateSessionResult {
   agentId: string;
 }
 
-export type CreationTaskPhase =
-  | 'starting'
-  | 'workspace_ready'
-  | 'creating_agent'
-  | 'agent_ready'
-  | 'completed'
-  | 'failed';
-
 export class CreationTaskSnapshot {
   taskId: string = '';
   kind: 'workspace' | 'agent' = 'workspace';
@@ -247,6 +247,7 @@ export class CreationTaskSnapshot {
   workspaceId: string = '';
   workspaceName: string = '';
   agentId: string = '';
+  plannedAgentId: string = '';
   projectId: string = '';
   projectRootPath: string = '';
   isolation: SessionIsolationMode = 'directory';
@@ -262,6 +263,10 @@ export class CreationTaskSnapshot {
   targetWorkspace: WorkspaceSummary | null = null;
   initialAttachments: Array<PendingComposerAttachment> = [];
 
+  public isAgentReady(): boolean {
+    return isCreationTaskAgentReady(this.phase, this.agentId);
+  }
+
   public clone(): CreationTaskSnapshot {
     const c = new CreationTaskSnapshot();
     c.taskId = this.taskId;
@@ -271,6 +276,7 @@ export class CreationTaskSnapshot {
     c.workspaceId = this.workspaceId;
     c.workspaceName = this.workspaceName;
     c.agentId = this.agentId;
+    c.plannedAgentId = this.plannedAgentId;
     c.projectId = this.projectId;
     c.projectRootPath = this.projectRootPath;
     c.isolation = this.isolation;
@@ -500,6 +506,8 @@ export class PaseoNativeClient {
   private providersCache: Array<ProviderSnapshotItem> = [];
   private creationTasks: Map<string, CreationTaskSnapshot> = new Map<string, CreationTaskSnapshot>();
   private creationKeyToTaskId: Map<string, string> = new Map<string, string>();
+  private creationReadyWaiters: Map<string, Array<() => void>> = new Map<string, Array<() => void>>();
+  private recentlyCreatedAgentAt: Map<string, number> = new Map<string, number>();
   private clearingAttentionIds: Set<string> = new Set<string>();
 
   private activeSubscribedAgentId: string = '';
@@ -4876,26 +4884,74 @@ export class PaseoNativeClient {
       }
     }
 
-    const reqId = this.nextRequestId('msg');
+    // 若目标 agentId 仍在后台创建初始化中，先等待其就绪后再发，避免服务端返回 Agent not found
+    const pendingTask = this.findActiveCreationTaskForAgentId(agentId);
+    if (pendingTask && !pendingTask.isAgentReady()) {
+      await this.waitForCreationAgentReady(pendingTask.taskId, 30000);
+      const afterWait = this.creationTasks.get(pendingTask.taskId);
+      if (afterWait && afterWait.phase === 'failed') {
+        throw new Error(afterWait.errorMessage.length > 0 ? afterWait.errorMessage : '会话创建失败');
+      }
+    }
+
     const clientMsgId = `ohos_msg_${Date.now()}_${this.seqCounter++}`;
-    const reqObj: Record<string, Object> = {
-      'type': 'send_agent_message_request',
-      'requestId': reqId,
-      'agentId': agentId,
-      'text': text,
-      'messageId': clientMsgId
-    };
-    if (inlineImages.length > 0) {
-      reqObj['images'] = inlineImages;
+    const maxAttempts = 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const reqId = this.nextRequestId('msg');
+      const reqObj: Record<string, Object> = {
+        'type': 'send_agent_message_request',
+        'requestId': reqId,
+        'agentId': agentId,
+        'text': text,
+        'messageId': clientMsgId
+      };
+      if (inlineImages.length > 0) {
+        reqObj['images'] = inlineImages;
+      }
+      if (uploadedAttachments.length > 0) {
+        reqObj['attachments'] = uploadedAttachments;
+      }
+      const payload = await this.sendRpc(reqId, 'send_agent_message_response', reqObj, 35000);
+      if (JsonHelper.bool(payload, 'accepted', true)) {
+        this.maybeAutoNameWorkspaceFromFirstMessage(agentId, text, attachments);
+        return;
+      }
+      const errMsg = JsonHelper.str(payload, 'error', '发送消息被拒绝');
+      if (attempt < maxAttempts - 1 && isAgentNotFoundErrorMessage(errMsg) && this.shouldRetryNotFoundForAgent(agentId)) {
+        const activeCreation = this.findActiveCreationTaskForAgentId(agentId);
+        if (activeCreation && !activeCreation.isAgentReady()) {
+          await this.waitForCreationAgentReady(activeCreation.taskId, 30000);
+          const refreshed = this.creationTasks.get(activeCreation.taskId);
+          if (refreshed && refreshed.phase === 'failed') {
+            throw new Error(refreshed.errorMessage.length > 0 ? refreshed.errorMessage : errMsg);
+          }
+        } else {
+          await this.delayMs(500 * (attempt + 1));
+        }
+        continue;
+      }
+      throw new Error(errMsg);
     }
-    if (uploadedAttachments.length > 0) {
-      reqObj['attachments'] = uploadedAttachments;
+  }
+
+  private delayMs(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      setTimeout(() => {
+        resolve();
+      }, ms);
+    });
+  }
+
+  private shouldRetryNotFoundForAgent(agentId: string): boolean {
+    if (agentId.length === 0) {
+      return false;
     }
-    const payload = await this.sendRpc(reqId, 'send_agent_message_response', reqObj, 35000);
-    if (!JsonHelper.bool(payload, 'accepted', true)) {
-      throw new Error(JsonHelper.str(payload, 'error', '发送消息被拒绝'));
+    const active = this.findActiveCreationTaskForAgentId(agentId);
+    if (active) {
+      return true;
     }
-    this.maybeAutoNameWorkspaceFromFirstMessage(agentId, text, attachments);
+    const createdAt = this.recentlyCreatedAgentAt.get(agentId) ?? 0;
+    return createdAt > 0 && (Date.now() - createdAt) < 15000;
   }
 
   private extractAutoTitleFromAttachments(
@@ -5055,6 +5111,77 @@ export class PaseoNativeClient {
     return t ? t.clone() : null;
   }
 
+  public findActiveCreationTaskForWorkspace(workspaceId: string): CreationTaskSnapshot | null {
+    if (workspaceId.length === 0) {
+      return null;
+    }
+    let matched: CreationTaskSnapshot | null = null;
+    this.creationTasks.forEach((task: CreationTaskSnapshot) => {
+      if (task.workspaceId === workspaceId && task.phase !== 'completed' && task.phase !== 'failed') {
+        matched = task.clone();
+      }
+    });
+    return matched;
+  }
+
+  private findActiveCreationTaskForAgentId(agentId: string): CreationTaskSnapshot | null {
+    if (agentId.length === 0) {
+      return null;
+    }
+    let matched: CreationTaskSnapshot | null = null;
+    this.creationTasks.forEach((task: CreationTaskSnapshot) => {
+      if (task.phase === 'failed' || task.phase === 'completed') {
+        return;
+      }
+      if (task.agentId === agentId || task.plannedAgentId === agentId) {
+        matched = task;
+      }
+    });
+    return matched;
+  }
+
+  private waitForCreationAgentReady(taskId: string, timeoutMs: number): Promise<void> {
+    const existing = this.creationTasks.get(taskId);
+    if (!existing || existing.isAgentReady() || existing.phase === 'failed') {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timerId);
+        resolve();
+      };
+      const timerId = setTimeout(() => {
+        done();
+      }, timeoutMs);
+      let list = this.creationReadyWaiters.get(taskId);
+      if (!list) {
+        list = [];
+        this.creationReadyWaiters.set(taskId, list);
+      }
+      list.push(done);
+    });
+  }
+
+  private flushCreationWaiters(taskId: string): void {
+    const list = this.creationReadyWaiters.get(taskId);
+    if (!list || list.length === 0) {
+      return;
+    }
+    this.creationReadyWaiters.delete(taskId);
+    for (let i = 0; i < list.length; i++) {
+      try {
+        list[i]();
+      } catch (_e) {
+        // ignore
+      }
+    }
+  }
+
   public startWorkspaceSessionCreation(
     projectId: string,
     projectRootPath: string,
@@ -5151,6 +5278,7 @@ export class PaseoNativeClient {
     }
     existing.errorMessage = '';
     existing.agentId = '';
+    existing.plannedAgentId = '';
     existing.idempotencyKey = `ohos_retry_${Date.now()}_${this.seqCounter++}`;
     this.creationKeyToTaskId.set(existing.idempotencyKey, existing.taskId);
     if (existing.kind === 'workspace') {
@@ -5282,7 +5410,7 @@ export class PaseoNativeClient {
       return;
     }
 
-    const rawPhase = JsonHelper.str(payload, 'phase').toLowerCase();
+    const rawPhase = JsonHelper.str(payload, 'phase');
     const wsId = JsonHelper.str(payload, 'workspaceId', parsedWs ? parsedWs.id : '');
     const agId = JsonHelper.str(payload, 'agentId', parsedAgent ? parsedAgent.id : '');
     const errText = JsonHelper.str(payload, 'error');
@@ -5293,28 +5421,37 @@ export class PaseoNativeClient {
     if (parsedWs && parsedWs.getDisplayName().length > 0) {
       task.workspaceName = parsedWs.getDisplayName();
     }
-    if (agId.length > 0) {
-      task.agentId = agId;
-    }
 
-    if (rawPhase === 'failed' || errText.length > 0) {
-      task.phase = 'failed';
-      task.errorMessage = errText.length > 0 ? errText : '创建失败';
-      task.statusLabel = '创建失败';
-    } else if (rawPhase === 'completed') {
-      task.phase = 'completed';
-      task.statusLabel = '会话已就绪';
-    } else if (rawPhase === 'agent_ready' || agId.length > 0) {
-      task.phase = 'agent_ready';
-      task.statusLabel = 'Agent 已启动，正在同步状态…';
-    } else if (rawPhase === 'creating_agent' || rawPhase === 'workspace_ready' || wsId.length > 0) {
-      task.phase = 'workspace_ready';
-      task.statusLabel = '工作区已就绪，正在启动 Agent…';
+    const transition = resolveCreationProgressTransition({
+      rawPhase: rawPhase,
+      kind: task.kind,
+      isolation: task.isolation,
+      hasWorkspaceSnapshot: parsedWs !== null,
+      hasAgentSnapshot: parsedAgent !== null,
+      workspaceId: wsId,
+      agentId: agId,
+      errorMessage: errText
+    });
+
+    if (transition.plannedAgentId.length > 0) {
+      task.plannedAgentId = transition.plannedAgentId;
     }
+    if (transition.agentReady && transition.readyAgentId.length > 0) {
+      task.agentId = transition.readyAgentId;
+    }
+    task.phase = transition.phase;
+    task.statusLabel = transition.statusLabel;
+    task.errorMessage = transition.errorMessage;
     this.emitCreationTaskUpdated(task);
   }
 
   private emitCreationTaskUpdated(task: CreationTaskSnapshot): void {
+    if (task.isAgentReady()) {
+      this.recentlyCreatedAgentAt.set(task.agentId, Date.now());
+      this.flushCreationWaiters(task.taskId);
+    } else if (task.phase === 'failed') {
+      this.flushCreationWaiters(task.taskId);
+    }
     const snap = task.clone();
     this.listeners.forEach((l: PaseoClientListener) => {
       if (l.onCreationTaskUpdated) {

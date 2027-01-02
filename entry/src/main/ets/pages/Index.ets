@@ -1184,6 +1184,14 @@ struct Index {
       );
       return;
     }
+    const pendingTask = this.client.findActiveCreationTaskForWorkspace(latest.id);
+    if (pendingTask) {
+      this.openPendingChat(
+        pendingTask.taskId,
+        latest.getDisplayName().length > 0 ? latest.getDisplayName() : pendingTask.workspaceName
+      );
+      return;
+    }
     this.openNewTabModal(latest);
   }
 
