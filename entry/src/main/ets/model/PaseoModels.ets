@@ -21,11 +21,16 @@ const KEY_ALWAYS_EXPAND_REASONING = 'always_expand_reasoning';
 const KEY_QUICK_BOOKMARKS = 'quick_bookmarks_json';
 const KEY_DEFAULT_AGENT_PREFS = 'default_agent_prefs_json';
 const KEY_DYNAMIC_ISLAND_ENABLED = 'dynamic_island_enabled';
+const KEY_FLOATING_ORB_ENABLED = 'floating_orb_enabled';
+const KEY_FLOATING_ORB_POS = 'floating_orb_pos_json';
 
 export const APP_STORAGE_ALWAYS_EXPAND_REASONING = 'paseo_always_expand_reasoning';
 export const APP_STORAGE_QUICK_BOOKMARKS_JSON = 'paseo_quick_bookmarks_json';
 export const APP_STORAGE_DEFAULT_AGENT_PREFS_JSON = 'paseo_default_agent_prefs_json';
 export const APP_STORAGE_DYNAMIC_ISLAND_ENABLED = 'paseo_dynamic_island_enabled';
+export const APP_STORAGE_FLOATING_ORB_ENABLED = 'paseo_floating_orb_enabled';
+export const APP_STORAGE_FLOATING_ORB_POS_JSON = 'paseo_floating_orb_pos_json';
+export const APP_STORAGE_FLOATING_ORB_RESET_SEQ = 'paseo_floating_orb_reset_seq';
 export const APP_STORAGE_ISLAND_INSET_TOP = 'paseo_island_inset_top';
 export const APP_STORAGE_OPEN_ISLAND_SEQ = 'paseo_open_island_seq';
 export const APP_STORAGE_CURRENT_VIEWING_AGENT_ID = 'paseo_current_viewing_agent_id';
@@ -44,6 +49,33 @@ export const DEFAULT_BOT_COLOR = '#83CBAC';
 export type TransportChannel = 'auto' | 'direct' | 'relay';
 export type SessionIsolationMode = 'directory' | 'worktree' | 'managed_directory';
 export type SessionStateBucket = 'needs_input' | 'failed' | 'running' | 'waiting' | 'attention' | 'done';
+export type FloatingOrbEdge = 'left' | 'right';
+
+export const DEFAULT_FLOATING_ORB_EDGE: FloatingOrbEdge = 'right';
+export const DEFAULT_FLOATING_ORB_Y_RATIO: number = 0.68;
+
+interface RawFloatingOrbPosJson {
+  side?: string;
+  yRatio?: number;
+}
+
+export class FloatingOrbPosition {
+  side: FloatingOrbEdge = DEFAULT_FLOATING_ORB_EDGE;
+  yRatio: number = DEFAULT_FLOATING_ORB_Y_RATIO;
+
+  constructor(side: FloatingOrbEdge = DEFAULT_FLOATING_ORB_EDGE, yRatio: number = DEFAULT_FLOATING_ORB_Y_RATIO) {
+    this.side = side === 'left' ? 'left' : 'right';
+    this.yRatio = Math.max(0, Math.min(1, Number.isFinite(yRatio) ? yRatio : DEFAULT_FLOATING_ORB_Y_RATIO));
+  }
+
+  public toJson(): string {
+    const payload: RawFloatingOrbPosJson = {
+      side: this.side,
+      yRatio: Math.round(this.yRatio * 1000) / 1000
+    };
+    return JSON.stringify(payload);
+  }
+}
 
 export function normalizeStateBucket(raw: string): SessionStateBucket {
   if (raw === 'needs_input') {
@@ -2000,6 +2032,78 @@ export class NativeProfileStore {
     } catch (_e) {
       // ignore
     }
+  }
+
+  public static loadFloatingOrbEnabled(context: common.Context): boolean {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      const val = pref.getSync(KEY_FLOATING_ORB_ENABLED, true) as boolean;
+      const enabled = val !== false;
+      AppStorage.setOrCreate<boolean>(APP_STORAGE_FLOATING_ORB_ENABLED, enabled);
+      return enabled;
+    } catch (_e) {
+      AppStorage.setOrCreate<boolean>(APP_STORAGE_FLOATING_ORB_ENABLED, true);
+      return true;
+    }
+  }
+
+  public static saveFloatingOrbEnabled(context: common.Context, enabled: boolean): void {
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_FLOATING_ORB_ENABLED, enabled);
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_FLOATING_ORB_ENABLED, enabled);
+      pref.flush().catch(() => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  public static parseFloatingOrbPositionJson(rawJson: string): FloatingOrbPosition {
+    if (!rawJson || rawJson.trim().length === 0) {
+      return new FloatingOrbPosition();
+    }
+    try {
+      const parsed = JSON.parse(rawJson) as RawFloatingOrbPosJson;
+      const side: FloatingOrbEdge = parsed && parsed.side === 'left' ? 'left' : 'right';
+      const ratio = parsed && typeof parsed.yRatio === 'number' ? parsed.yRatio : DEFAULT_FLOATING_ORB_Y_RATIO;
+      return new FloatingOrbPosition(side, ratio);
+    } catch (_e) {
+      return new FloatingOrbPosition();
+    }
+  }
+
+  public static loadFloatingOrbPosition(context: common.Context): FloatingOrbPosition {
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      const raw = pref.getSync(KEY_FLOATING_ORB_POS, '') as string;
+      const pos = NativeProfileStore.parseFloatingOrbPositionJson(typeof raw === 'string' ? raw : '');
+      AppStorage.setOrCreate<string>(APP_STORAGE_FLOATING_ORB_POS_JSON, pos.toJson());
+      return pos;
+    } catch (_e) {
+      const fallback = new FloatingOrbPosition();
+      AppStorage.setOrCreate<string>(APP_STORAGE_FLOATING_ORB_POS_JSON, fallback.toJson());
+      return fallback;
+    }
+  }
+
+  public static saveFloatingOrbPosition(context: common.Context, pos: FloatingOrbPosition): void {
+    const json = pos.toJson();
+    AppStorage.setOrCreate<string>(APP_STORAGE_FLOATING_ORB_POS_JSON, json);
+    try {
+      const pref = preferences.getPreferencesSync(context, { name: NATIVE_STORE_NAME });
+      pref.putSync(KEY_FLOATING_ORB_POS, json);
+      pref.flush().catch(() => {});
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  public static resetFloatingOrbPosition(context: common.Context): FloatingOrbPosition {
+    const def = new FloatingOrbPosition();
+    NativeProfileStore.saveFloatingOrbPosition(context, def);
+    const prevSeq = AppStorage.get<number>(APP_STORAGE_FLOATING_ORB_RESET_SEQ) ?? 0;
+    AppStorage.setOrCreate<number>(APP_STORAGE_FLOATING_ORB_RESET_SEQ, prevSeq + 1);
+    return def;
   }
 
   public static parseQuickBookmarksJson(rawJson: string): Array<QuickBookmarkItem> {

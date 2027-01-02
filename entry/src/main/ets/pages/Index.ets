@@ -12,7 +12,7 @@ import {
   APP_STORAGE_ALWAYS_EXPAND_REASONING,
   APP_STORAGE_CURRENT_VIEWING_AGENT_ID,
   APP_STORAGE_DEFAULT_AGENT_PREFS_JSON,
-  APP_STORAGE_DYNAMIC_ISLAND_ENABLED,
+  APP_STORAGE_FLOATING_ORB_ENABLED,
   APP_STORAGE_ISLAND_INSET_TOP,
   APP_STORAGE_OPEN_ISLAND_SEQ,
   APP_STORAGE_QUICK_BOOKMARKS_JSON,
@@ -21,6 +21,7 @@ import {
   BotSummary,
   DefaultAgentPrefs,
   DraftOptionEntry,
+  FloatingOrbPosition,
   formatRelativeTime,
   formatThinkingOptionIdLabel,
   getStandardThinkingPresets,
@@ -40,7 +41,7 @@ import {
   WorkspaceSummary
 } from '../model/PaseoModels';
 import { AgyAccountsTabPanel } from '../components/AgyAccountsTabPanel';
-import { DynamicIslandOverlay } from '../components/DynamicIslandOverlay';
+import { FloatingSessionOrbOverlay } from '../components/FloatingSessionOrbOverlay';
 import { SessionStatusIndicator } from '../components/SessionStatusIndicator';
 import { WorkspaceSwipeArchiveRow } from '../components/WorkspaceSwipeArchiveRow';
 import { OFFLINE_VIRTUAL_ORIGIN } from '../service/OfflineAssetService';
@@ -84,13 +85,13 @@ struct Index {
   @StorageProp('paseo_network_change_seq') @Watch('onNetworkChanged') networkChangeSeq: number = 0;
   @StorageProp('paseo_nav_target_seq') @Watch('onNotificationDeepLink') navTargetSeq: number = 0;
   @StorageProp(APP_STORAGE_OPEN_ISLAND_SEQ) @Watch('onSystemIslandOpenRequest') openIslandSeq: number = 0;
-  @StorageProp(APP_STORAGE_DYNAMIC_ISLAND_ENABLED) dynamicIslandEnabled: boolean = true;
+  @StorageProp(APP_STORAGE_FLOATING_ORB_ENABLED) floatingOrbEnabled: boolean = true;
   @StorageProp(APP_STORAGE_CURRENT_VIEWING_AGENT_ID) currentViewingAgentId: string = '';
   @StorageProp(APP_STORAGE_KEEP_ALIVE_ENABLED) keepAliveEnabled: boolean = true;
   @StorageProp(APP_STORAGE_ALWAYS_EXPAND_REASONING) alwaysExpandReasoning: boolean = false;
   @StorageProp(APP_STORAGE_DEFAULT_AGENT_PREFS_JSON) defaultAgentPrefsJson: string = '';
 
-  @State isDynamicIslandExpanded: boolean = false;
+  @State isFloatingOrbExpanded: boolean = false;
 
   @State notificationEnabled: boolean = true;
   @State showChannelBar: boolean = false;
@@ -226,6 +227,8 @@ struct Index {
     );
     NativeProfileStore.loadAlwaysExpandReasoning(ctx);
     NativeProfileStore.loadDynamicIslandEnabled(ctx);
+    NativeProfileStore.loadFloatingOrbEnabled(ctx);
+    NativeProfileStore.loadFloatingOrbPosition(ctx);
     this.quickBookmarks = NativeProfileStore.loadQuickBookmarks(ctx);
     NativeProfileStore.loadDefaultAgentPrefs(ctx);
 
@@ -388,7 +391,7 @@ struct Index {
   private onSystemIslandOpenRequest(): void {
     if (this.openIslandSeq > 0) {
       this.closeHomeSheet();
-      this.isDynamicIslandExpanded = true;
+      this.isFloatingOrbExpanded = true;
     }
   }
 
@@ -4531,49 +4534,57 @@ struct Index {
         .backgroundColor(PaseoColors.BG_CARD)
         .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
 
-        // 暂注释灵动岛设置入口（随系统实况窗与应用内灵动岛一并暂停）：
-        // Row({ space: 10 }) {
-        //   Column({ space: 3 }) {
-        //     Text('应用内灵动岛')
-        //       .fontSize(PaseoType.BODY_SM)
-        //       .fontWeight(FontWeight.Medium)
-        //       .fontColor(PaseoColors.TEXT_PRIMARY)
-        //     Text('仅显示进行中会话，点击灵动岛查看进行中与已完成列表并直达')
-        //       .fontSize(PaseoType.MICRO)
-        //       .fontColor(PaseoColors.TEXT_MUTED)
-        //   }
-        //   .alignItems(HorizontalAlign.Start)
-        //   .layoutWeight(1)
-        //
-        //   Button('面板')
-        //     .height(30)
-        //     .fontSize(11)
-        //     .fontColor(PaseoColors.ACCENT_TEXT)
-        //     .backgroundColor(PaseoColors.ACCENT_SOFT)
-        //     .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-        //     .borderRadius(PaseoRadius.SM)
-        //     .padding({ left: 9, right: 9 })
-        //     .onClick(() => {
-        //       this.closeHomeSheet();
-        //       this.isDynamicIslandExpanded = true;
-        //     })
-        //
-        //   Toggle({ type: ToggleType.Switch, isOn: this.dynamicIslandEnabled })
-        //     .selectedColor(PaseoColors.SUCCESS)
-        //     .onChange((isOn: boolean) => {
-        //       if (this.abilityContext) {
-        //         NativeProfileStore.saveDynamicIslandEnabled(this.abilityContext, isOn);
-        //       } else {
-        //         AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, isOn);
-        //       }
-        //       this.client.syncDynamicIslandLiveView();
-        //     })
-        // }
-        // .width('100%')
-        // .padding(14)
-        // .borderRadius(PaseoRadius.MD)
-        // .backgroundColor(PaseoColors.BG_CARD)
-        // .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+        // 会话悬浮球设置（替代原顶部应用内灵动岛，支持开关与位置复位）
+        Row({ space: 10 }) {
+          Column({ space: 3 }) {
+            Text('会话悬浮球')
+              .fontSize(PaseoType.BODY_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+            Text('全应用拖动贴边常驻，点击查看运行中与已完成未读会话')
+              .fontSize(PaseoType.MICRO)
+              .fontColor(PaseoColors.TEXT_MUTED)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Button('复位位置')
+            .height(30)
+            .fontSize(11)
+            .fontColor(this.floatingOrbEnabled ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SUBTLE)
+            .backgroundColor(this.floatingOrbEnabled ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD_ELEVATED)
+            .border({
+              width: 1,
+              color: this.floatingOrbEnabled ? PaseoColors.ACCENT_BORDER : PaseoColors.BORDER_SUBTLE
+            })
+            .borderRadius(PaseoRadius.SM)
+            .padding({ left: 9, right: 9 })
+            .enabled(this.floatingOrbEnabled)
+            .onClick(() => {
+              if (this.abilityContext) {
+                NativeProfileStore.resetFloatingOrbPosition(this.abilityContext);
+              }
+              this.showToast('悬浮球位置已复位');
+            })
+
+          Toggle({ type: ToggleType.Switch, isOn: this.floatingOrbEnabled })
+            .selectedColor(PaseoColors.SUCCESS)
+            .onChange((isOn: boolean) => {
+              if (!isOn && this.isFloatingOrbExpanded) {
+                this.isFloatingOrbExpanded = false;
+              }
+              if (this.abilityContext) {
+                NativeProfileStore.saveFloatingOrbEnabled(this.abilityContext, isOn);
+              } else {
+                AppStorage.setOrCreate<boolean>(APP_STORAGE_FLOATING_ORB_ENABLED, isOn);
+              }
+            })
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.BG_CARD)
+        .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
 
         Column({ space: 8 }) {
           Text('已配置主机')
@@ -7390,22 +7401,27 @@ struct Index {
       .shadow({ radius: 18, color: 'rgba(0,0,0,0.45)', offsetY: 6 })
     }
 
-    // 暂注释全局应用内灵动岛悬浮窗，待后续需要时取消注释恢复：
-    // DynamicIslandOverlay({
-    //   agents: this.agents,
-    //   workspaces: this.workspaces,
-    //   currentViewingAgentId: this.currentViewingAgentId,
-    //   islandEnabled: this.dynamicIslandEnabled,
-    //   expanded: $isDynamicIslandExpanded,
-    //   onSelectAgent: (agentId: string, title: string, focusPermission: boolean) => {
-    //     this.navigateFromDynamicIsland(agentId, title, focusPermission);
-    //   }
-    // })
-    //   .position({ x: 0, y: 0 })
-    //   .width('100%')
-    //   .height(this.isDynamicIslandExpanded ? '100%' : 'auto')
-    //   .hitTestBehavior(this.isDynamicIslandExpanded ? HitTestMode.Default : HitTestMode.Transparent)
-    //   .zIndex(950)
+    // 全应用可拖动贴边会话悬浮球（替代原顶部应用内灵动岛）
+    FloatingSessionOrbOverlay({
+      agents: this.agents,
+      workspaces: this.workspaces,
+      currentViewingAgentId: this.currentViewingAgentId,
+      orbEnabled: this.floatingOrbEnabled,
+      expanded: $isFloatingOrbExpanded,
+      onSelectAgent: (agentId: string, title: string, focusPermission: boolean) => {
+        this.navigateFromDynamicIsland(agentId, title, focusPermission);
+      },
+      onPersistPosition: (pos: FloatingOrbPosition) => {
+        if (this.abilityContext) {
+          NativeProfileStore.saveFloatingOrbPosition(this.abilityContext, pos);
+        }
+      }
+    })
+      .position({ x: 0, y: 0 })
+      .width('100%')
+      .height('100%')
+      .hitTestBehavior(this.isFloatingOrbExpanded ? HitTestMode.Default : HitTestMode.None)
+      .zIndex(950)
     }
     .width('100%')
     .height('100%')

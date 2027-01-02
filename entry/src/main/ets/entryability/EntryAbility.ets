@@ -12,8 +12,12 @@ import {
 import {
   APP_STORAGE_CURRENT_VIEWING_AGENT_ID,
   APP_STORAGE_DYNAMIC_ISLAND_ENABLED,
+  APP_STORAGE_FLOATING_ORB_ENABLED,
+  APP_STORAGE_FLOATING_ORB_POS_JSON,
+  APP_STORAGE_FLOATING_ORB_RESET_SEQ,
   APP_STORAGE_ISLAND_INSET_TOP,
-  APP_STORAGE_OPEN_ISLAND_SEQ
+  APP_STORAGE_OPEN_ISLAND_SEQ,
+  FloatingOrbPosition
 } from '../model/PaseoModels';
 import { DynamicIslandLiveSync } from '../service/LiveViewService';
 import { BackgroundKeepAliveService } from '../service/BackgroundKeepAliveService';
@@ -51,6 +55,9 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<string>('paseo_nav_target_kind', '');
     AppStorage.setOrCreate<number>('paseo_nav_target_seq', 0);
     AppStorage.setOrCreate<boolean>(APP_STORAGE_DYNAMIC_ISLAND_ENABLED, true);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_FLOATING_ORB_ENABLED, true);
+    AppStorage.setOrCreate<string>(APP_STORAGE_FLOATING_ORB_POS_JSON, new FloatingOrbPosition().toJson());
+    AppStorage.setOrCreate<number>(APP_STORAGE_FLOATING_ORB_RESET_SEQ, 0);
     AppStorage.setOrCreate<number>(APP_STORAGE_ISLAND_INSET_TOP, 0);
     AppStorage.setOrCreate<number>(APP_STORAGE_OPEN_ISLAND_SEQ, 0);
     AppStorage.setOrCreate<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID, '');
