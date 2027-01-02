@@ -31,6 +31,7 @@ export struct DynamicIslandOverlay {
 
   @StorageProp('paseo_safe_top') safeTop: number = 36;
   @StorageProp('paseo_safe_bottom') safeBottom: number = 28;
+  @StorageProp('paseo_window_height') windowHeight: number = 780;
   @StorageProp('paseo_breakpoint') breakpoint: string = 'sm';
 
   @State private filterTab: IslandFilterTab = 'all';
@@ -592,14 +593,20 @@ export struct DynamicIslandOverlay {
             }
           }
           .width('100%')
-          .constraintSize({ maxHeight: '64%' })
+          .flexShrink(1)
+          .constraintSize({
+            maxHeight: Math.max(160, Math.floor((this.windowHeight > 0 ? this.windowHeight : 780) - this.safeTop - this.safeBottom - 200))
+          })
           .padding({ left: 16, right: 16, bottom: 16 })
           .cachedCount(6)
           .scrollBar(BarState.Auto)
           .edgeEffect(EdgeEffect.Spring)
         }
         .width(this.breakpoint === 'sm' ? '94%' : '82%')
-        .constraintSize({ maxWidth: 520 })
+        .constraintSize({
+          maxWidth: 520,
+          maxHeight: Math.max(240, Math.floor((this.windowHeight > 0 ? this.windowHeight : 780) - this.safeTop - this.safeBottom - 24))
+        })
         .margin({ top: this.safeTop + 6 })
         .borderRadius(24)
         .backgroundColor('#0A101D')

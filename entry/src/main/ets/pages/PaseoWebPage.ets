@@ -251,93 +251,99 @@ struct DraggableQuickTools {
 
   @Builder
   private quickMenuCard() {
-    Column({ space: 6 }) {
-      Button('扫码配对')
-        .width(QUICK_MENU_BUTTON_WIDTH)
-        .fontSize(13)
-        .height(34)
-        .backgroundColor('#2563EB')
-        .onClick(() => {
-          if (this.shouldIgnoreClick()) {
-            return;
-          }
-          this.showQuickTools = false;
-          this.onScan();
-        })
-      Button('粘贴配对')
-        .width(QUICK_MENU_BUTTON_WIDTH)
-        .fontSize(13)
-        .height(34)
-        .backgroundColor('#1D4ED8')
-        .onClick(() => {
-          if (this.shouldIgnoreClick()) {
-            return;
-          }
-          this.showQuickTools = false;
-          this.onPastePair();
-        })
-      Button(this.transportMode === 'direct' ? '● 局域网' : '局域网直连')
-        .width(QUICK_MENU_BUTTON_WIDTH)
-        .fontSize(12)
-        .height(32)
-        .backgroundColor(this.transportMode === 'direct' ? '#0F766E' : '#1E293B')
-        .onClick(() => {
-          if (this.shouldIgnoreClick()) {
-            return;
-          }
-          this.showQuickTools = false;
-          this.onSelectTransport('direct');
-        })
-      Button(this.transportMode === 'relay' ? '● 自建中继' : '自建中继')
-        .width(QUICK_MENU_BUTTON_WIDTH)
-        .fontSize(12)
-        .height(32)
-        .backgroundColor(this.transportMode === 'relay' ? '#0F766E' : '#1E293B')
-        .onClick(() => {
-          if (this.shouldIgnoreClick()) {
-            return;
-          }
-          this.showQuickTools = false;
-          this.onSelectTransport('relay');
-        })
-      Button(this.keepAliveEnabled ? '● 后台保活' : '后台保活:关')
-        .width(QUICK_MENU_BUTTON_WIDTH)
-        .fontSize(12)
-        .height(32)
-        .backgroundColor(this.keepAliveEnabled ? '#059669' : '#475569')
-        .onClick(() => {
-          if (this.shouldIgnoreClick()) {
-            return;
-          }
-          this.showQuickTools = false;
-          this.onToggleKeepAlive();
-        })
-      Button('刷新页面')
-        .width(QUICK_MENU_BUTTON_WIDTH)
-        .fontSize(13)
-        .height(34)
-        .backgroundColor('#334155')
-        .onClick(() => {
-          if (this.shouldIgnoreClick()) {
-            return;
-          }
-          this.showQuickTools = false;
-          this.onRefresh();
-        })
-      Button('返回原生')
-        .width(QUICK_MENU_BUTTON_WIDTH)
-        .fontSize(13)
-        .height(34)
-        .backgroundColor('#334155')
-        .onClick(() => {
-          if (this.shouldIgnoreClick()) {
-            return;
-          }
-          this.showQuickTools = false;
-          this.onSwitchHost();
-        })
+    Scroll() {
+      Column({ space: 6 }) {
+        Button('扫码配对')
+          .width(QUICK_MENU_BUTTON_WIDTH)
+          .fontSize(13)
+          .height(34)
+          .backgroundColor('#2563EB')
+          .onClick(() => {
+            if (this.shouldIgnoreClick()) {
+              return;
+            }
+            this.showQuickTools = false;
+            this.onScan();
+          })
+        Button('粘贴配对')
+          .width(QUICK_MENU_BUTTON_WIDTH)
+          .fontSize(13)
+          .height(34)
+          .backgroundColor('#1D4ED8')
+          .onClick(() => {
+            if (this.shouldIgnoreClick()) {
+              return;
+            }
+            this.showQuickTools = false;
+            this.onPastePair();
+          })
+        Button(this.transportMode === 'direct' ? '● 局域网' : '局域网直连')
+          .width(QUICK_MENU_BUTTON_WIDTH)
+          .fontSize(12)
+          .height(32)
+          .backgroundColor(this.transportMode === 'direct' ? '#0F766E' : '#1E293B')
+          .onClick(() => {
+            if (this.shouldIgnoreClick()) {
+              return;
+            }
+            this.showQuickTools = false;
+            this.onSelectTransport('direct');
+          })
+        Button(this.transportMode === 'relay' ? '● 自建中继' : '自建中继')
+          .width(QUICK_MENU_BUTTON_WIDTH)
+          .fontSize(12)
+          .height(32)
+          .backgroundColor(this.transportMode === 'relay' ? '#0F766E' : '#1E293B')
+          .onClick(() => {
+            if (this.shouldIgnoreClick()) {
+              return;
+            }
+            this.showQuickTools = false;
+            this.onSelectTransport('relay');
+          })
+        Button(this.keepAliveEnabled ? '● 后台保活' : '后台保活:关')
+          .width(QUICK_MENU_BUTTON_WIDTH)
+          .fontSize(12)
+          .height(32)
+          .backgroundColor(this.keepAliveEnabled ? '#059669' : '#475569')
+          .onClick(() => {
+            if (this.shouldIgnoreClick()) {
+              return;
+            }
+            this.showQuickTools = false;
+            this.onToggleKeepAlive();
+          })
+        Button('刷新页面')
+          .width(QUICK_MENU_BUTTON_WIDTH)
+          .fontSize(13)
+          .height(34)
+          .backgroundColor('#334155')
+          .onClick(() => {
+            if (this.shouldIgnoreClick()) {
+              return;
+            }
+            this.showQuickTools = false;
+            this.onRefresh();
+          })
+        Button('返回原生')
+          .width(QUICK_MENU_BUTTON_WIDTH)
+          .fontSize(13)
+          .height(34)
+          .backgroundColor('#334155')
+          .onClick(() => {
+            if (this.shouldIgnoreClick()) {
+              return;
+            }
+            this.showQuickTools = false;
+            this.onSwitchHost();
+          })
+      }
+      .padding(10)
     }
-    .padding(10)
+    .scrollable(ScrollDirection.Vertical)
+    .scrollBar(BarState.Off)
+    .align(Alignment.Top)
+    .constraintSize({ maxHeight: '55%' })
     .borderRadius(14)
     .backgroundColor('#CC1E293B')
     .border({ width: 1, color: '#475569' })
@@ -625,58 +631,71 @@ export struct PaseoWebPage {
 
   @Builder
   private pairSheetBuilder() {
-    Column({ space: 14 }) {
+    Column() {
       Text('粘贴配对链接')
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
         .fontColor('#F8FAFC')
         .width('100%')
+        .padding({ left: 20, right: 20, top: 20, bottom: 12 })
 
-      Text('支持自建中继配对链接（#offer=...）或 relay://relay.lingbuilder.com:443/... 连接串，导入后将自动合并到同一主机。')
-        .fontSize(12)
-        .fontColor('#94A3B8')
+      Scroll() {
+        Column({ space: 14 }) {
+          Text('支持自建中继配对链接（#offer=...）或 relay://relay.lingbuilder.com:443/... 连接串，导入后将自动合并到同一主机。')
+            .fontSize(12)
+            .fontColor('#94A3B8')
+            .width('100%')
+
+          TextArea({ placeholder: '长按此处粘贴配对链接或 relay:// URI', text: this.pairInputText })
+            .placeholderColor('#64748B')
+            .fontColor('#F8FAFC')
+            .backgroundColor('#1E293B')
+            .borderRadius(10)
+            .height(108)
+            .width('100%')
+            .onChange((val: string) => {
+              this.pairInputText = val;
+            })
+
+          Row({ space: 10 }) {
+            Button('取消')
+              .layoutWeight(1)
+              .height(42)
+              .fontSize(15)
+              .backgroundColor('#334155')
+              .fontColor('#E2E8F0')
+              .onClick(() => {
+                this.showPairSheet = false;
+              })
+
+            Button('立即配对')
+              .layoutWeight(1)
+              .height(42)
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .backgroundColor('#2563EB')
+              .fontColor('#FFFFFF')
+              .onClick(() => {
+                if (this.importPairingPayload(this.pairInputText)) {
+                  this.pairInputText = '';
+                  this.showPairSheet = false;
+                }
+              })
+          }
+          .width('100%')
+        }
         .width('100%')
-
-      TextArea({ placeholder: '长按此处粘贴配对链接或 relay:// URI', text: this.pairInputText })
-        .placeholderColor('#64748B')
-        .fontColor('#F8FAFC')
-        .backgroundColor('#1E293B')
-        .borderRadius(10)
-        .height(108)
-        .width('100%')
-        .onChange((val: string) => {
-          this.pairInputText = val;
-        })
-
-      Row({ space: 10 }) {
-        Button('取消')
-          .layoutWeight(1)
-          .height(42)
-          .fontSize(15)
-          .backgroundColor('#334155')
-          .fontColor('#E2E8F0')
-          .onClick(() => {
-            this.showPairSheet = false;
-          })
-
-        Button('立即配对')
-          .layoutWeight(1)
-          .height(42)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor('#2563EB')
-          .fontColor('#FFFFFF')
-          .onClick(() => {
-            if (this.importPairingPayload(this.pairInputText)) {
-              this.pairInputText = '';
-              this.showPairSheet = false;
-            }
-          })
+        .padding({ left: 20, right: 20, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
     }
     .width('100%')
-    .padding({ left: 20, right: 20, top: 20, bottom: this.safeBottom + 24 })
+    .height('100%')
     .backgroundColor('#0F172A')
   }
 
@@ -897,6 +916,7 @@ export struct PaseoWebPage {
       .bindSheet($$this.showPairSheet, this.pairSheetBuilder(), {
         detents: [SheetSize.MEDIUM],
         preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
+        scrollSizeMode: ScrollSizeMode.CONTINUOUS,
         backgroundColor: '#0F172A',
         dragBar: true
       })

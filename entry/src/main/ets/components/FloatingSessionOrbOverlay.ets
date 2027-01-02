@@ -1192,7 +1192,10 @@ export struct FloatingSessionOrbOverlay {
             }
           }
           .width('100%')
-          .constraintSize({ maxHeight: '64%' })
+          .flexShrink(1)
+          .constraintSize({
+            maxHeight: Math.max(160, Math.floor(this.getAvailHeight() - this.safeTop - this.safeBottom - 200))
+          })
           .padding({ left: 16, right: 16, bottom: 16 })
           .cachedCount(6)
           .scrollBar(BarState.Auto)
@@ -1200,7 +1203,10 @@ export struct FloatingSessionOrbOverlay {
         }
       }
       .width(this.breakpoint === 'sm' ? '94%' : '80%')
-      .constraintSize({ maxWidth: 500 })
+      .constraintSize({
+        maxWidth: 500,
+        maxHeight: Math.max(240, Math.floor(this.getAvailHeight() - this.safeTop - this.safeBottom - 24))
+      })
       .margin(
         this.breakpoint === 'sm'
           ? { bottom: Math.max(12, this.safeBottom) + 12 }

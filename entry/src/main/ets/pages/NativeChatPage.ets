@@ -3774,36 +3774,39 @@ export struct NativeChatPage {
 
   @Builder
   private modePickerSheetBuilder() {
-    Scroll() {
-      Column({ space: 12 }) {
-        Row({ space: 10 }) {
-          Column({ space: 2 }) {
-            Text('修改权限模式')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('控制当前标签页执行工具和编辑文件时的审批策略')
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeBottomSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('修改权限模式')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text('控制当前标签页执行工具和编辑文件时的审批策略')
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
         }
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeBottomSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 12 }) {
 
         if (this.getAutoAcceptControl()) {
           Row({ space: 12 }) {
@@ -3911,49 +3914,61 @@ export struct NativeChatPage {
             })
           }, (m: AgentModeItem) => m.id)
         }
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
   @Builder
   private thinkingPickerSheetBuilder() {
-    Scroll() {
-      Column({ space: 12 }) {
-        Row({ space: 10 }) {
-          Column({ space: 2 }) {
-            Text('思考模式')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text(
-              this.getCurrentAgentModelInfo()
-                ? `${this.getCurrentAgentModelInfo()!.label} · 调整推理深度与思考强度`
-                : '调整当前模型的推理深度与思考强度'
-            )
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeBottomSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('思考模式')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(
+            this.getCurrentAgentModelInfo()
+              ? `${this.getCurrentAgentModelInfo()!.label} · 调整推理深度与思考强度`
+              : '调整当前模型的推理深度与思考强度'
+          )
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
         }
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeBottomSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 12 }) {
 
         if (this.getEffectiveThinkingOptions().length === 0) {
           Text('当前模型没有可切换的思考模式选项')
@@ -4011,47 +4026,59 @@ export struct NativeChatPage {
             })
           }, (opt: ThinkingOptionItem) => `${opt.id}_${this.getResolvedThinkingOptionIdForCurrentAgent()}`)
         }
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
   @Builder
   private optionSelectSheetBuilder() {
-    Scroll() {
-      Column({ space: 12 }) {
-        Row({ space: 10 }) {
-          Column({ space: 2 }) {
-            Text(this.getActiveOptionSelectControl() ? this.getActiveOptionSelectControl()!.getFriendlyLabel() : '选项配置')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            if (this.getActiveOptionSelectControl() && this.getActiveOptionSelectControl()!.getFriendlySubtitle().length > 0) {
-              Text(this.getActiveOptionSelectControl()!.getFriendlySubtitle())
-                .fontSize(PaseoType.CAPTION)
-                .fontColor(PaseoColors.TEXT_MUTED)
-            }
+    Column() {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text(this.getActiveOptionSelectControl() ? this.getActiveOptionSelectControl()!.getFriendlyLabel() : '选项配置')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          if (this.getActiveOptionSelectControl() && this.getActiveOptionSelectControl()!.getFriendlySubtitle().length > 0) {
+            Text(this.getActiveOptionSelectControl()!.getFriendlySubtitle())
+              .fontSize(PaseoType.CAPTION)
+              .fontColor(PaseoColors.TEXT_MUTED)
           }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeBottomSheet();
-          })
         }
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeBottomSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 12 }) {
 
         if (this.getActiveOptionSelectControl()) {
           ForEach(this.getActiveOptionSelectControl()!.choices, (ch: AgentOptionChoiceItem) => {
@@ -4100,10 +4127,19 @@ export struct NativeChatPage {
             })
           }, (ch: AgentOptionChoiceItem) => ch.value)
         }
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -4230,6 +4266,7 @@ export struct NativeChatPage {
         .scrollable(ScrollDirection.Vertical)
         .scrollBar(BarState.Auto)
         .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring)
         .layoutWeight(1)
         .width('100%')
       }
@@ -4242,38 +4279,41 @@ export struct NativeChatPage {
 
   @Builder
   private agentSwitcherSheetBuilder() {
-    Scroll() {
-      Column({ space: 12 }) {
-        Row({ space: 10 }) {
-          Column({ space: 2 }) {
-            Text(`当前会话标签 (${this.siblingAgents.length})`)
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text(this.getSessionDisplayName())
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeBottomSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text(`当前会话标签 (${this.siblingAgents.length})`)
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(this.getSessionDisplayName())
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeBottomSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 12 }) {
 
         // 双操作按钮：在原会话新建标签 vs 新建独立会话
         Row({ space: 10 }) {
@@ -4359,10 +4399,19 @@ export struct NativeChatPage {
             this.switchToSiblingAgent(ag);
           })
         }, (ag: AgentSummary) => `${ag.id}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.updatedAt}`)
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -4759,74 +4808,85 @@ export struct NativeChatPage {
    */
   @Builder
   private permissionsSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.exclamationmark_shield_fill'))
-              .fontSize(20)
-              .fontColor([PaseoColors.WARNING_CHIP_TEXT])
-          }
-          .width(40)
-          .height(40)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.WARNING_CHIP_BG)
-
-          Column({ space: 2 }) {
-            Text(`权限审批授权 (${this.pendingPermissions.length})`)
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text(this.getSessionDisplayName())
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeBottomSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.exclamationmark_shield_fill'))
+            .fontSize(20)
+            .fontColor([PaseoColors.WARNING_CHIP_TEXT])
         }
-        .width('100%')
+        .width(40)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.WARNING_CHIP_BG)
 
-        if (this.pendingPermissions.length === 0) {
-          Column({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-              .fontSize(30)
-              .fontColor([PaseoColors.SUCCESS])
-            Text('当前没有待审批请求')
-              .fontSize(PaseoType.BODY)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('所有权限请求均已处理完毕')
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .width('100%')
-          .padding({ top: 32, bottom: 32 })
-        } else {
-          ForEach(this.pendingPermissions, (perm: PermissionRequestItem) => {
-            this.permissionCard(perm)
-          }, (perm: PermissionRequestItem) => `sheet_perm_${perm.id}`)
+        Column({ space: 2 }) {
+          Text(`权限审批授权 (${this.pendingPermissions.length})`)
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(this.getSessionDisplayName())
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeBottomSheet();
+        })
       }
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
+          if (this.pendingPermissions.length === 0) {
+            Column({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                .fontSize(30)
+                .fontColor([PaseoColors.SUCCESS])
+              Text('当前没有待审批请求')
+                .fontSize(PaseoType.BODY)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+              Text('所有权限请求均已处理完毕')
+                .fontSize(PaseoType.CAPTION)
+                .fontColor(PaseoColors.TEXT_MUTED)
+            }
+            .width('100%')
+            .padding({ top: 32, bottom: 32 })
+          } else {
+            ForEach(this.pendingPermissions, (perm: PermissionRequestItem) => {
+              this.permissionCard(perm)
+            }, (perm: PermissionRequestItem) => `sheet_perm_${perm.id}`)
+          }
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
+      }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
+      .width('100%')
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -4835,50 +4895,53 @@ export struct NativeChatPage {
    */
   @Builder
   private chatMoreSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.square_and_pencil'))
-              .fontSize(20)
-              .fontColor([PaseoColors.ACCENT_TEXT])
-          }
-          .width(40)
-          .height(40)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.ACCENT_SOFT)
-          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-
-          Column({ space: 2 }) {
-            Text('会话操作与显示')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text(this.getSessionDisplayName())
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeBottomSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.square_and_pencil'))
+            .fontSize(20)
+            .fontColor([PaseoColors.ACCENT_TEXT])
         }
-        .width('100%')
+        .width(40)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.ACCENT_SOFT)
+        .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+
+        Column({ space: 2 }) {
+          Text('会话操作与显示')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(this.getSessionDisplayName())
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeBottomSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
 
         // 1. 重命名当前会话（Workspace）
         if (this.currentWorkspace) {
@@ -5255,10 +5318,19 @@ export struct NativeChatPage {
           })
         }
         .width('100%')
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -6195,6 +6267,9 @@ export struct NativeChatPage {
             .width('100%')
             .padding({ left: 12, right: 12, top: 4, bottom: 10 })
           }
+          .scrollable(ScrollDirection.Vertical)
+          .align(Alignment.Top)
+          .edgeEffect(EdgeEffect.Spring)
           .constraintSize({ maxHeight: 220 })
           .scrollBar(BarState.Auto)
           .width('100%')
@@ -6227,7 +6302,8 @@ export struct NativeChatPage {
         .width('100%')
         .padding({ left: 12, right: 8, top: 10, bottom: 2 })
 
-        Column({ space: 10 }) {
+        Scroll() {
+          Column({ space: 10 }) {
           Row({ space: 10 }) {
             Column({ space: 3 }) {
               Text('输出速率')
@@ -6364,9 +6440,16 @@ export struct NativeChatPage {
             .width('100%')
             .padding({ top: 4 })
           }
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 4, bottom: 12 })
         }
+        .scrollable(ScrollDirection.Vertical)
+        .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring)
+        .constraintSize({ maxHeight: 240 })
+        .scrollBar(BarState.Auto)
         .width('100%')
-        .padding({ left: 12, right: 12, top: 4, bottom: 12 })
       } else if (this.composerPopupMode === 'bookmarks') {
         // 快捷书签列表浮层（点击书签直接原样拼接到聊天输入框末尾）
         Row({ space: 8 }) {
@@ -6437,6 +6520,9 @@ export struct NativeChatPage {
             .width('100%')
             .padding({ left: 10, right: 10, top: 4, bottom: 10 })
           }
+          .scrollable(ScrollDirection.Vertical)
+          .align(Alignment.Top)
+          .edgeEffect(EdgeEffect.Spring)
           .constraintSize({ maxHeight: 220 })
           .scrollBar(BarState.Auto)
           .width('100%')
@@ -7349,15 +7435,23 @@ export struct NativeChatPage {
           .backgroundColor(PaseoColors.BG_SURFACE)
           .border({ width: { bottom: 1 }, color: PaseoColors.BORDER_SUBTLE })
 
-          // 粘性权限审批区
+          // 粘性权限审批区（多条并发审批时限高滚动，避免挤出时间线与输入框）
           if (this.pendingPermissions.length > 0) {
-            Column({ space: 8 }) {
-              ForEach(this.pendingPermissions, (perm: PermissionRequestItem) => {
-                this.permissionCard(perm)
-              }, (perm: PermissionRequestItem) => perm.id)
+            Scroll() {
+              Column({ space: 8 }) {
+                ForEach(this.pendingPermissions, (perm: PermissionRequestItem) => {
+                  this.permissionCard(perm)
+                }, (perm: PermissionRequestItem) => perm.id)
+              }
+              .width('100%')
+              .padding({ left: 12, right: 12, top: 10, bottom: 6 })
             }
+            .scrollable(ScrollDirection.Vertical)
+            .scrollBar(BarState.Auto)
+            .align(Alignment.Top)
+            .edgeEffect(EdgeEffect.Spring)
+            .constraintSize({ maxHeight: '42%' })
             .width('100%')
-            .padding({ left: 12, right: 12, top: 10, bottom: 6 })
             .backgroundColor(PaseoColors.BG_CANVAS)
           }
 
@@ -8172,6 +8266,7 @@ export struct NativeChatPage {
         .bindSheet($$this.showActiveSheet, this.activeSheetBuilder(), {
           detents: [SheetSize.LARGE, SheetSize.MEDIUM],
           preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
+          scrollSizeMode: ScrollSizeMode.CONTINUOUS,
           backgroundColor: PaseoColors.BG_SURFACE,
           dragBar: true,
           showClose: false,

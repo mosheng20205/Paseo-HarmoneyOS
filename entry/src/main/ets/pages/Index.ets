@@ -4115,37 +4115,40 @@ struct Index {
 
   @Builder
   private hostManageSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row() {
-          Column({ space: 2 }) {
-            Text('设置与主机连接')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('显示偏好、通知提醒与 Daemon 节点管理')
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-
-          Blank()
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeHomeSheet();
-          })
+    Column() {
+      Row() {
+        Column({ space: 2 }) {
+          Text('设置与主机连接')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text('显示偏好、通知提醒与 Daemon 节点管理')
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
         }
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Blank()
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeHomeSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
 
         // 快捷操作行：扫码配对 & Web 完整版（折叠收纳不常用入口，解放首页顶栏空间）
         Row({ space: 10 }) {
@@ -4783,10 +4786,19 @@ struct Index {
           }
           .width('100%')
         }
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -5257,56 +5269,59 @@ struct Index {
    */
   @Builder
   private sessionActionsSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.square_and_pencil'))
-              .fontSize(20)
-              .fontColor([PaseoColors.ACCENT_TEXT])
-          }
-          .width(40)
-          .height(40)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.ACCENT_SOFT)
-          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-
-          Column({ space: 2 }) {
-            Text(this.actionAgent ? '管理会话标签' : '管理会话')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text(
-              this.actionWorkspace
-                ? (this.actionWorkspace.branch.length > 0
-                  ? `${this.actionWorkspace.projectDisplayName} · ${this.actionWorkspace.branch}`
-                  : this.actionWorkspace.projectDisplayName)
-                : (this.actionAgent ? this.actionAgent.getShortPath() : '')
-            )
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeHomeSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.square_and_pencil'))
+            .fontSize(20)
+            .fontColor([PaseoColors.ACCENT_TEXT])
         }
-        .width('100%')
+        .width(40)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.ACCENT_SOFT)
+        .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
+
+        Column({ space: 2 }) {
+          Text(this.actionAgent ? '管理会话标签' : '管理会话')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(
+            this.actionWorkspace
+              ? (this.actionWorkspace.branch.length > 0
+                ? `${this.actionWorkspace.projectDisplayName} · ${this.actionWorkspace.branch}`
+                : this.actionWorkspace.projectDisplayName)
+              : (this.actionAgent ? this.actionAgent.getShortPath() : '')
+          )
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeHomeSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
 
         // 重命名输入区
         Column({ space: 8 }) {
@@ -5551,61 +5566,73 @@ struct Index {
           }
         }
         .width('100%')
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
   @Builder
   private bookmarksManageSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.chevron_left'))
-              .fontSize(16)
-              .fontColor([PaseoColors.TEXT_PRIMARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.cancelEditQuickBookmark();
-            this.activeSheetType = 'host';
-          })
-
-          Column({ space: 2 }) {
-            Text('快捷书签')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text(`已保存 ${this.quickBookmarks.length} 条 · 点击书签将直接追加到聊天输入框末尾`)
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.cancelEditQuickBookmark();
-            this.closeHomeSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.chevron_left'))
+            .fontSize(16)
+            .fontColor([PaseoColors.TEXT_PRIMARY])
         }
-        .width('100%')
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.cancelEditQuickBookmark();
+          this.activeSheetType = 'host';
+        })
+
+        Column({ space: 2 }) {
+          Text('快捷书签')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(`已保存 ${this.quickBookmarks.length} 条 · 点击书签将直接追加到聊天输入框末尾`)
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.cancelEditQuickBookmark();
+          this.closeHomeSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
 
         // 添加快捷书签表单
         Column({ space: 10 }) {
@@ -5866,10 +5893,19 @@ struct Index {
           }
         }
         .width('100%')
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
       }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -7309,6 +7345,7 @@ struct Index {
       .bindSheet($$this.showActiveSheet, this.activeHomeSheetBuilder(), {
         detents: [SheetSize.LARGE],
         preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
+        scrollSizeMode: ScrollSizeMode.CONTINUOUS,
         backgroundColor: PaseoColors.BG_SURFACE,
         dragBar: true,
         showClose: false,
