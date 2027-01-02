@@ -8199,68 +8199,10 @@ export struct NativeChatPage {
               .width('100%')
             }
 
-            // 轻量遥测、思考模式、Auto Accept 与任务状态条
+            // 轻量遥测与任务状态条
             if (this.hasTopComposerStatusStrip()) {
               Scroll() {
                 Row({ space: 6 }) {
-                  if (this.hasThinkingControls()) {
-                    Row({ space: 4 }) {
-                      SymbolGlyph($r('sys.symbol.wand_and_stars'))
-                        .fontSize(11)
-                        .fontColor([this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_MUTED])
-                      Text(`思考 ${this.getCurrentThinkingLabel()}`)
-                        .fontSize(11)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_SECONDARY)
-                      SymbolGlyph($r('sys.symbol.chevron_down'))
-                        .fontSize(9)
-                        .fontColor([this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_TEXT : PaseoColors.TEXT_MUTED])
-                    }
-                    .height(26)
-                    .padding({ left: 9, right: 9 })
-                    .borderRadius(PaseoRadius.PILL)
-                    .backgroundColor(this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_BG : PaseoColors.BG_SURFACE)
-                    .border({
-                      width: 1,
-                      color: this.isCurrentThinkingEnabled() ? PaseoColors.INDIGO_BORDER : PaseoColors.BORDER_SUBTLE
-                    })
-                    .onClick(() => {
-                      this.openBottomSheet('thinking');
-                    })
-                  }
-
-                  ForEach(this.getCurrentAgentControls(), (ctrl: AgentOptionControlItem) => {
-                    Row({ space: 4 }) {
-                      SymbolGlyph(
-                        ctrl.isAutoAccept()
-                          ? (ctrl.getEffectiveBool()
-                            ? $r('sys.symbol.checkmark_circle_fill')
-                            : $r('sys.symbol.ohos_lock'))
-                          : $r('sys.symbol.bolt_fill')
-                      )
-                        .fontSize(11)
-                        .fontColor([this.getOptionChipText(ctrl)])
-                      Text(ctrl.getShortChipLabel())
-                        .fontSize(11)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.getOptionChipText(ctrl))
-                    }
-                    .height(26)
-                    .padding({ left: 9, right: 10 })
-                    .borderRadius(PaseoRadius.PILL)
-                    .backgroundColor(this.getOptionChipBg(ctrl))
-                    .border({ width: 1, color: this.getOptionChipBorder(ctrl) })
-                    .opacity(this.updatingOptionKey === ctrl.key ? 0.6 : 1)
-                    .onClick(() => {
-                      if (ctrl.isToggle()) {
-                        this.toggleAgentOptionControl(ctrl);
-                      } else {
-                        this.activeOptionSelectKey = ctrl.key;
-                        this.openBottomSheet('option_select');
-                      }
-                    })
-                  }, (ctrl: AgentOptionControlItem) => `strip_${ctrl.key}_${ctrl.getEffectiveBool()}_${ctrl.getEffectiveStr()}_${this.updatingOptionKey === ctrl.key}`)
-
                   if (this.latestPlanSteps.length > 0) {
                     Row({ space: 5 }) {
                       SymbolGlyph($r('sys.symbol.list_checkmark'))
