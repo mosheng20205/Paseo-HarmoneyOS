@@ -22,11 +22,13 @@ import {
 import { DynamicIslandLiveSync } from '../service/LiveViewService';
 import { BackgroundKeepAliveService } from '../service/BackgroundKeepAliveService';
 import { SystemBarService } from '../service/SystemBarService';
+import { PaseoNativeClient } from '../service/PaseoNativeClient';
+import { detectNetworkRoute } from '../service/NetworkRouteHelper';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoEntryAbility';
-const NET_CHANGE_IGNORE_BOOT_MS = 2000;
-const NET_CHANGE_DEBOUNCE_MS = 800;
+const NET_CHANGE_IGNORE_BOOT_MS = 800;
+const NET_CHANGE_DEBOUNCE_MS = 250;
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | null = null;
@@ -35,6 +37,7 @@ export default class EntryAbility extends UIAbility {
   private backgroundEnteredAt: number = 0;
   private hasEnteredBackgroundOnce: boolean = false;
   private lastNetworkNotifyAt: number = 0;
+  private lastNetSignature: string = '';
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
@@ -64,6 +67,9 @@ export default class EntryAbility extends UIAbility {
 
     this.handleNotificationWant(want);
     BackgroundKeepAliveService.init(this.context);
+    this.lastNetSignature = detectNetworkRoute().signature;
+    // 冷启动阶段立即预连接，与 ArkUI 窗口及首帧加载并行执行，实现打开 App 秒连
+    PaseoNativeClient.getInstance().preconnectFromAbility(this.context);
     this.registerNetworkObserver();
   }
 
@@ -119,6 +125,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<number>('paseo_last_bg_duration_ms', bgDurationMs);
 
     if (this.hasEnteredBackgroundOnce) {
+      PaseoNativeClient.getInstance().handleForegroundResume(bgDurationMs);
       const prevSeq = AppStorage.get<number>('paseo_foreground_seq') ?? 0;
       AppStorage.setOrCreate<number>('paseo_foreground_seq', prevSeq + 1);
     }
@@ -149,27 +156,38 @@ export default class EntryAbility extends UIAbility {
       const netConn = connection.createNetConnection();
       this.netConn = netConn;
 
-      const triggerNetworkRefresh = () => {
+      const triggerNetworkRefresh = (forceCheck: boolean) => {
         const now = Date.now();
         if (now - this.bootTimestamp < NET_CHANGE_IGNORE_BOOT_MS) {
           return;
         }
-        if (now - this.lastNetworkNotifyAt < NET_CHANGE_DEBOUNCE_MS) {
+        const nextSnap = detectNetworkRoute();
+        if (!forceCheck && nextSnap.signature === this.lastNetSignature) {
           return;
         }
+        if (nextSnap.signature === this.lastNetSignature && (now - this.lastNetworkNotifyAt) < NET_CHANGE_DEBOUNCE_MS) {
+          return;
+        }
+        this.lastNetSignature = nextSnap.signature;
         this.lastNetworkNotifyAt = now;
+        PaseoNativeClient.getInstance().handleNetworkChanged(nextSnap);
         const prevSeq = AppStorage.get<number>('paseo_network_change_seq') ?? 0;
         AppStorage.setOrCreate<number>('paseo_network_change_seq', prevSeq + 1);
       };
 
       netConn.on('netAvailable', () => {
         hilog.info(DOMAIN, TAG, 'Network available event received');
-        triggerNetworkRefresh();
+        triggerNetworkRefresh(false);
       });
 
       netConn.on('netCapabilitiesChange', () => {
         hilog.info(DOMAIN, TAG, 'Network capabilities changed');
-        triggerNetworkRefresh();
+        triggerNetworkRefresh(false);
+      });
+
+      netConn.on('netLost', () => {
+        hilog.info(DOMAIN, TAG, 'Network lost event received');
+        triggerNetworkRefresh(true);
       });
 
       netConn.register((err: BusinessError) => {

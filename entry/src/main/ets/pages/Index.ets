@@ -243,6 +243,19 @@ struct Index {
     this.relayLatencyMs = initialLatency.relayMs;
     this.isProbingLatency = initialLatency.probing;
 
+    const initialConn = this.client.getConnectionState();
+    this.connStatus = initialConn.status;
+    this.activeChannel = initialConn.activeChannel;
+    this.endpointLabel = initialConn.endpointLabel;
+    this.connError = initialConn.errorMessage;
+    this.serverVersion = initialConn.serverVersion;
+    this.agents = this.client.getCachedAgents();
+    this.workspaces = this.client.getCachedWorkspaces();
+    this.providers = this.client.getCachedProviders();
+    if (this.workspaces.length > 0 || this.agents.length > 0) {
+      this.syncProjectGroups();
+    }
+
     this.listener = {
       onConnectionStateChanged: (state: NativeConnectionState) => {
         this.connStatus = state.status;
@@ -310,7 +323,7 @@ struct Index {
     this.client.addListener(this.listener);
 
     if (active) {
-      this.client.connect(active);
+      this.client.ensureConnected(active);
     }
     this.refreshNotificationStatus();
     this.consumePendingDeepLinkIfNeeded();
@@ -1130,7 +1143,7 @@ struct Index {
     this.client.switchChannel(channel);
     const label = channel === 'relay'
       ? '自建 E2EE 中继'
-      : (channel === 'direct' ? '局域网直连' : '自动（局域网优先）');
+      : (channel === 'direct' ? '局域网直连' : '自动（智能竞速）');
     this.showToast(`已切换通道：${label}`);
   }
 

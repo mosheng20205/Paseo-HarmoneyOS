@@ -28,9 +28,74 @@ export class LanTcpWebSocket {
   private fragChunks: Array<Uint8Array> = [];
   private fragTotalBytes: number = 0;
   private sendChain: Promise<void> = Promise.resolve();
+  private connectTimer: number = -1;
 
   constructor(callbacks: LanTcpWebSocketCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  public static probeTcp(endpoint: string, timeoutMs: number = 750): Promise<number> {
+    const parsed = LanTcpWebSocket.parseHostPortStatic(endpoint, 6767);
+    if (!parsed) {
+      return Promise.resolve(-2);
+    }
+    return new Promise<number>((resolve) => {
+      let settled = false;
+      let sock: socket.TCPSocket | null = null;
+      const startedAt = Date.now();
+      const finish = (ms: number) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timerId >= 0) {
+          clearTimeout(timerId);
+          timerId = -1;
+        }
+        if (sock) {
+          const target = sock;
+          sock = null;
+          try {
+            target.close().catch(() => {});
+          } catch (_e) {
+            // ignore
+          }
+        }
+        resolve(ms);
+      };
+
+      let timerId = setTimeout(() => {
+        finish(-2);
+      }, timeoutMs);
+
+      LanTcpWebSocket.resolveHostIpStatic(parsed.host)
+        .then((resolvedIp: string) => {
+          if (settled) {
+            return;
+          }
+          const tcp = socket.constructTCPSocketInstance();
+          sock = tcp;
+          const isIpv6 = resolvedIp.indexOf(':') >= 0;
+          const connectOpts: socket.TCPConnectOptions = {
+            address: {
+              address: resolvedIp,
+              port: parsed.port,
+              family: isIpv6 ? 2 : 1
+            },
+            timeout: timeoutMs
+          };
+          tcp.connect(connectOpts)
+            .then(() => {
+              finish(Math.max(1, Date.now() - startedAt));
+            })
+            .catch(() => {
+              finish(-2);
+            });
+        })
+        .catch(() => {
+          finish(-2);
+        });
+    });
   }
 
   public isOpen(): boolean {
@@ -46,6 +111,16 @@ export class LanTcpWebSocket {
     const host = parsed.host;
     const port = parsed.port;
     const hostHeader = `${host}:${port}`;
+
+    this.clearConnectTimer();
+    if (timeoutMs > 0) {
+      this.connectTimer = setTimeout(() => {
+        this.connectTimer = -1;
+        if (!this.closed && !this.handshakeDone) {
+          this.emitError(-2, `局域网连接超时 (${timeoutMs}ms)`);
+        }
+      }, timeoutMs);
+    }
 
     this.resolveHostIp(host)
       .then((resolvedIp: string) => {
@@ -94,6 +169,11 @@ export class LanTcpWebSocket {
           .then(() => {
             if (this.closed) {
               return;
+            }
+            try {
+              sock.setExtraOptions({ TCPNoDelay: true, keepAlive: true }).catch(() => {});
+            } catch (_optErr) {
+              // ignore
             }
             const keyBytes = this.randomBytes(16);
             const wsKey = encodeBase64(keyBytes);
@@ -145,6 +225,7 @@ export class LanTcpWebSocket {
       return;
     }
     this.closed = true;
+    this.clearConnectTimer();
     const sock = this.tcp;
     this.tcp = null;
     if (sock) {
@@ -207,6 +288,7 @@ export class LanTcpWebSocket {
         return;
       }
       this.handshakeDone = true;
+      this.clearConnectTimer();
       this.callbacks.onOpen();
     }
 
@@ -419,6 +501,10 @@ export class LanTcpWebSocket {
   }
 
   private parseHostPort(endpoint: string, defaultPort: number): HostPortPair | null {
+    return LanTcpWebSocket.parseHostPortStatic(endpoint, defaultPort);
+  }
+
+  private static parseHostPortStatic(endpoint: string, defaultPort: number): HostPortPair | null {
     const cleaned = endpoint.trim().replace(/^wss?:\/\//i, '').replace(/\/.*$/, '');
     if (cleaned.length === 0) {
       return null;
@@ -449,6 +535,10 @@ export class LanTcpWebSocket {
   }
 
   private async resolveHostIp(host: string): Promise<string> {
+    return LanTcpWebSocket.resolveHostIpStatic(host);
+  }
+
+  private static async resolveHostIpStatic(host: string): Promise<string> {
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.indexOf(':') >= 0) {
       return host;
     }
@@ -459,16 +549,25 @@ export class LanTcpWebSocket {
     return host;
   }
 
+  private clearConnectTimer(): void {
+    if (this.connectTimer >= 0) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = -1;
+    }
+  }
+
   private emitError(code: number, message: string): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    this.clearConnectTimer();
     this.cleanupTcp();
     this.callbacks.onError(code, message);
   }
 
   private cleanupTcp(): void {
+    this.clearConnectTimer();
     const sock = this.tcp;
     this.tcp = null;
     if (sock) {

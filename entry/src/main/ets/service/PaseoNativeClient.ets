@@ -40,6 +40,7 @@ import {
   DraftOptionEntry,
   getStateBucketPriority,
   NativeHostProfile,
+  NativeProfileStore,
   normalizeStateBucket,
   PendingComposerAttachment,
   PermissionActionOption,
@@ -62,15 +63,27 @@ import {
 import { NotificationAlertKind, NotificationService } from './NotificationService';
 import { DynamicIslandLiveSync, IslandLiveSessionItem } from './LiveViewService';
 import { LanTcpWebSocket } from './LanTcpWebSocket';
+import {
+  detectNetworkRoute,
+  NetworkRouteSnapshot,
+  shouldSkipLanOnNetwork
+} from './NetworkRouteHelper';
 
 const DOMAIN = 0x0000;
 const TAG = 'PaseoNativeClient';
 const APP_VERSION = '0.23.0-ohos-native';
-const LAN_FALLBACK_TIMEOUT_MS = 3200;
-const LATENCY_PROBE_TIMEOUT_MS = 2200;
+const LAN_DIRECT_TIMEOUT_MS = 2800;
+const LAN_AUTO_RACE_TIMEOUT_MS = 1200;
+const AUTO_LAN_HEADSTART_MS = 180;
+const RELAY_CONNECT_TIMEOUT_MS = 6500;
+const LAN_PROBE_TIMEOUT_MS = 750;
+const RELAY_PROBE_TIMEOUT_MS = 1800;
 const HEARTBEAT_INTERVAL_MS = 10000;
-const AUTO_SWITCH_COOLDOWN_MS = 25000;
-const CHANNEL_WS_FAIL_BACKOFF_MS = 60000;
+const AUTO_SWITCH_COOLDOWN_MS = 18000;
+const CHANNEL_WS_FAIL_BACKOFF_MS = 45000;
+const FOREGROUND_PING_THRESHOLD_MS = 1500;
+const FOREGROUND_PING_TIMEOUT_MS = 1000;
+const NETWORK_LIVENESS_TIMEOUT_MS = 900;
 const RPC_TIMEOUT_MS = 25000;
 const FILE_UPLOAD_CHUNK_BYTES = 48 * 1024;
 const OPCODE_FILE_BEGIN = 0x10;
@@ -308,6 +321,79 @@ interface ActiveBinaryFileDownload {
   receivedBytes: number;
 }
 
+class RaceAttempt {
+  channel: 'direct' | 'relay';
+  endpointLabel: string;
+  wsUrl: string;
+  lanTcpWs: LanTcpWebSocket | null = null;
+  ws: webSocket.WebSocket | null = null;
+  noiseSession: NoiseNkClientSession | null = null;
+  relayHelloRetryTimer: number = -1;
+  connectTimeoutTimer: number = -1;
+  startedAt: number = 0;
+  helloSentAt: number = 0;
+  promoted: boolean = false;
+  closed: boolean = false;
+  failed: boolean = false;
+  errorMessage: string = '';
+
+  constructor(channel: 'direct' | 'relay', endpointLabel: string, wsUrl: string) {
+    this.channel = channel;
+    this.endpointLabel = endpointLabel;
+    this.wsUrl = wsUrl;
+    this.startedAt = Date.now();
+  }
+
+  public clearTimers(): void {
+    if (this.relayHelloRetryTimer >= 0) {
+      clearInterval(this.relayHelloRetryTimer);
+      this.relayHelloRetryTimer = -1;
+    }
+    if (this.connectTimeoutTimer >= 0) {
+      clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = -1;
+    }
+  }
+
+  public closeTransport(): void {
+    this.closed = true;
+    this.clearTimers();
+    if (this.promoted) {
+      return;
+    }
+    if (this.noiseSession) {
+      try {
+        this.noiseSession.close();
+      } catch (_e) {
+        // ignore
+      }
+      this.noiseSession = null;
+    }
+    if (this.lanTcpWs) {
+      const targetLan = this.lanTcpWs;
+      this.lanTcpWs = null;
+      try {
+        targetLan.close();
+      } catch (_e) {
+        // ignore
+      }
+    }
+    if (this.ws) {
+      const targetWs = this.ws;
+      this.ws = null;
+      try {
+        targetWs.off('open');
+        targetWs.off('message');
+        targetWs.off('close');
+        targetWs.off('error');
+        targetWs.close().catch(() => {});
+      } catch (_e) {
+        // ignore
+      }
+    }
+  }
+}
+
 class JsonHelper {
   public static asRecord(val: Object | undefined | null): Record<string, Object> | null {
     if (val !== null && val !== undefined && typeof val === 'object' && !Array.isArray(val)) {
@@ -418,9 +504,17 @@ export class PaseoNativeClient {
   private activeSubscribedAgentId: string = '';
   private heartbeatTimer: number = -1;
   private reconnectTimer: number = -1;
-  private lanFallbackTimer: number = -1;
-  private relayHelloRetryTimer: number = -1;
+  private raceRelayTimer: number = -1;
+  private livenessCheckTimer: number = -1;
   private directoryEmitTimer: number = -1;
+  private raceAttempts: Array<RaceAttempt> = [];
+  private raceHasPendingRelayLaunch: boolean = false;
+  private raceWinnerPromoted: boolean = false;
+  private connectedNetSignature: string = '';
+  private lastKnownNetSignature: string = '';
+  private lastNetworkEventAt: number = 0;
+  private lastForegroundResumeAt: number = 0;
+  private lastWinningChannelByNetSig: Map<string, string> = new Map<string, string>();
   private reconnectAttempt: number = 0;
   private manualDisconnect: boolean = false;
   private lastInboundAt: number = 0;
@@ -807,6 +901,61 @@ export class PaseoNativeClient {
     return out;
   }
 
+  public preconnectFromAbility(ctx: common.UIAbilityContext): void {
+    this.attachContext(ctx);
+    try {
+      const profiles = NativeProfileStore.loadProfiles(ctx);
+      const activeId = NativeProfileStore.loadActiveProfileId(ctx);
+      let active: NativeHostProfile | null = null;
+      for (let i = 0; i < profiles.length; i++) {
+        if (profiles[i].id === activeId) {
+          active = profiles[i];
+          break;
+        }
+      }
+      if (!active && profiles.length > 0) {
+        active = profiles[0];
+      }
+      if (active) {
+        hilog.info(DOMAIN, TAG, 'Cold-start preconnect triggered for profile: %{public}s', active.name);
+        this.ensureConnected(active);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      hilog.warn(DOMAIN, TAG, 'preconnectFromAbility warning: %{public}s', msg);
+    }
+  }
+
+  public ensureConnected(profile: NativeHostProfile): void {
+    if (
+      !this.manualDisconnect &&
+      this.profile !== null &&
+      this.isSameConnectionTarget(this.profile, profile) &&
+      (
+        this.connState.status === 'connected' ||
+        this.connState.status === 'connecting' ||
+        this.connState.status === 'handshaking'
+      )
+    ) {
+      return;
+    }
+    this.connect(profile);
+  }
+
+  private isSameConnectionTarget(a: NativeHostProfile, b: NativeHostProfile): boolean {
+    return (
+      a.id === b.id &&
+      a.lanEndpoint === b.lanEndpoint &&
+      a.lanUseTls === b.lanUseTls &&
+      a.relayEndpoint === b.relayEndpoint &&
+      a.relayUseTls === b.relayUseTls &&
+      a.serverId === b.serverId &&
+      a.daemonPublicKeyB64 === b.daemonPublicKeyB64 &&
+      a.password === b.password &&
+      a.preferChannel === b.preferChannel
+    );
+  }
+
   public connect(profile: NativeHostProfile): void {
     const sameProfile = this.profile !== null && this.profile.id === profile.id;
     this.profile = profile.clone();
@@ -824,6 +973,7 @@ export class PaseoNativeClient {
       this.lastAutoSwitchAt = 0;
       this.lastDirectWsFailAt = 0;
       this.lastRelayWsFailAt = 0;
+      this.lastWinningChannelByNetSig.clear();
       this.botsCache = [];
       this.botsPluginAvailable = true;
       this.hasHydratedBotsOnce = false;
@@ -859,8 +1009,7 @@ export class PaseoNativeClient {
     this.emitLatencyChanged();
     this.clearReconnectTimer();
 
-    const useRelayFirst = this.shouldUseRelayFirst(this.profile);
-    this.openSocket(useRelayFirst, this.profile.preferChannel === 'auto' && !useRelayFirst);
+    this.startConnectionAttempt();
   }
 
   public disconnect(): void {
@@ -872,6 +1021,7 @@ export class PaseoNativeClient {
     this.isProbingLatency = false;
     this.emitLatencyChanged();
     this.clearAllTimers();
+    this.closeAllRaceAttempts();
     this.closeCurrentSocket();
     this.rejectAllPendingRpcs('连接已断开');
     this.updateState('disconnected', '', '', '', '', '');
@@ -882,6 +1032,8 @@ export class PaseoNativeClient {
       return;
     }
     this.profile.preferChannel = mode;
+    this.lastDirectWsFailAt = 0;
+    this.lastRelayWsFailAt = 0;
     this.connect(this.profile);
   }
 
@@ -889,45 +1041,141 @@ export class PaseoNativeClient {
     if (this.manualDisconnect || !this.profile) {
       return;
     }
-    if (this.connState.status !== 'connected') {
-      this.connect(this.profile);
+    const now = Date.now();
+    if (now - this.lastForegroundResumeAt < 400) {
       return;
     }
-    if (bgDurationMs >= 4000) {
-      const probeAt = Date.now();
-      this.sendPingProbe(true);
-      setTimeout(() => {
-        if (!this.manualDisconnect && this.connState.status === 'connected' && this.lastInboundAt < probeAt) {
-          hilog.warn(DOMAIN, TAG, 'Foreground ping probe timed out, reconnecting...');
-          if (this.profile) {
-            this.connect(this.profile);
-          }
+    this.lastForegroundResumeAt = now;
+
+    const netSnap = detectNetworkRoute();
+    const netChanged = netSnap.netId > 0 &&
+      this.connectedNetSignature.length > 0 &&
+      netSnap.signature !== this.connectedNetSignature;
+
+    if (this.connState.status !== 'connected') {
+      if (this.connState.status === 'connecting' || this.connState.status === 'handshaking') {
+        if (netChanged) {
+          hilog.info(DOMAIN, TAG, 'Foreground resume detected net change during connecting -> restarting');
+          this.handleNetworkChanged(netSnap);
         }
-      }, 2000);
+        return;
+      }
+      this.startConnectionAttempt();
+      return;
+    }
+
+    if (netChanged) {
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'Foreground resume detected network change (%{public}s -> %{public}s)',
+        this.connectedNetSignature,
+        netSnap.signature
+      );
+      this.handleNetworkChanged(netSnap);
+      return;
+    }
+
+    if (bgDurationMs >= FOREGROUND_PING_THRESHOLD_MS) {
+      this.scheduleLivenessCheck(FOREGROUND_PING_TIMEOUT_MS, 'Foreground ping probe timed out');
     }
   }
 
-  public handleNetworkChanged(): void {
+  public handleNetworkChanged(explicitSnap?: NetworkRouteSnapshot): void {
     if (this.manualDisconnect || !this.profile) {
       return;
     }
-    hilog.info(DOMAIN, TAG, 'Network changed, re-establishing native connection...');
-    this.connect(this.profile);
+    const netSnap = explicitSnap ? explicitSnap : detectNetworkRoute();
+    const now = Date.now();
+    if (netSnap.signature === this.lastKnownNetSignature && (now - this.lastNetworkEventAt) < 350) {
+      return;
+    }
+    const signatureChanged = netSnap.signature !== this.lastKnownNetSignature;
+    this.lastKnownNetSignature = netSnap.signature;
+    this.lastNetworkEventAt = now;
+
+    if (signatureChanged) {
+      // 网络发生实质切换，清零之前网络的失败退避，让新网络立即进入最佳通道
+      this.lastDirectWsFailAt = 0;
+      this.lastRelayWsFailAt = 0;
+    }
+
+    const lanEndpoint = this.profile.lanEndpoint.trim();
+    const hasRelay = this.hasRelayConfig(this.profile);
+    const skipLan = shouldSkipLanOnNetwork(lanEndpoint, netSnap);
+
+    hilog.info(
+      DOMAIN,
+      TAG,
+      'Network changed (sig=%{public}s, status=%{public}s, usingRelay=%{public}s, skipLan=%{public}s)',
+      netSnap.signature,
+      this.connState.status,
+      String(this.usingRelay),
+      String(skipLan)
+    );
+
+    if (netSnap.netId === 0) {
+      // Wi-Fi 断开与蜂窝接管之间常存在数百毫秒的无默认网络空窗（sig=0:unknown），
+      // 不在空窗期盲目发起注定失败的局域网竞速，等待紧随其后的 netAvailable（127:cell）立即建连。
+      if (this.connState.status === 'connected' && !this.usingRelay) {
+        this.scheduleLivenessCheck(NETWORK_LIVENESS_TIMEOUT_MS, 'LAN lost default route');
+      }
+      return;
+    }
+
+    if (this.connState.status !== 'connected') {
+      this.startConnectionAttempt();
+      return;
+    }
+
+    // 场景 1：当前在局域网直连，切换到纯蜂窝（5G） -> 0ms 立即直切中继，不等旧 socket 超时
+    if (!this.usingRelay) {
+      if (skipLan && hasRelay && this.profile.preferChannel === 'auto') {
+        hilog.info(DOMAIN, TAG, 'Switched Wi-Fi -> Cellular while on LAN; switching to Relay immediately');
+        this.directLatencyMs = -2;
+        this.latencyUpdatedAt = now;
+        this.emitLatencyChanged();
+        this.startConnectionAttempt('relay');
+        return;
+      }
+      // Wi-Fi 间切换：快速探活，不通则立即走 Happy Eyeballs 重连
+      this.scheduleLivenessCheck(NETWORK_LIVENESS_TIMEOUT_MS, 'LAN liveness check failed after network change');
+      return;
+    }
+
+    // 场景 2：当前在中继连接，切回 Wi-Fi / 有线 / VPN（自动模式）
+    // 保持现有中继不断开的同时，立即并行做 750ms LAN TCP 快速探测 + 中继 900ms 探活：
+    // - 回到家 Wi-Fi：LAN 15~40ms 探测成功 -> 立刻无缝切回局域网
+    // - 外部 Wi-Fi 且原中继连接存活：零断流继续使用中继
+    // - 外部 Wi-Fi 且底层路由变化导致原中继断流：900ms 内触发重连
+    if (this.profile.preferChannel === 'auto' && !skipLan && lanEndpoint.length > 0) {
+      this.connectedNetSignature = netSnap.signature;
+      this.scheduleLivenessCheck(NETWORK_LIVENESS_TIMEOUT_MS, 'Relay liveness check failed after network change');
+      this.probeInactiveChannels(this.profile);
+      return;
+    }
+
+    // 场景 3：在中继下蜂窝基站/网络句柄变化 -> 快速探活，无损则保持
+    this.connectedNetSignature = netSnap.signature;
+    this.scheduleLivenessCheck(NETWORK_LIVENESS_TIMEOUT_MS, 'Relay liveness check failed after network change');
   }
 
-  private shouldUseRelayFirst(profile: NativeHostProfile): boolean {
-    const hasLan = profile.lanEndpoint.trim().length > 0;
-    const hasRelay = this.hasRelayConfig(profile);
-    if (profile.preferChannel === 'relay' && hasRelay) {
-      return true;
-    }
-    if (profile.preferChannel === 'direct' && hasLan) {
-      return false;
-    }
-    if (hasLan) {
-      return false;
-    }
-    return hasRelay;
+  private scheduleLivenessCheck(timeoutMs: number, reason: string): void {
+    this.clearLivenessCheckTimer();
+    const probeAt = Date.now();
+    this.sendPingProbe(true);
+    this.livenessCheckTimer = setTimeout(() => {
+      this.livenessCheckTimer = -1;
+      if (
+        !this.manualDisconnect &&
+        this.connState.status === 'connected' &&
+        this.lastInboundAt < probeAt &&
+        this.profile
+      ) {
+        hilog.warn(DOMAIN, TAG, '%{public}s, reconnecting...', reason);
+        this.startConnectionAttempt();
+      }
+    }, timeoutMs);
   }
 
   private hasRelayConfig(profile: NativeHostProfile): boolean {
@@ -938,21 +1186,139 @@ export class PaseoNativeClient {
     );
   }
 
-  private openSocket(useRelay: boolean, allowFallbackToRelay: boolean): void {
+  private startConnectionAttempt(forceChannel?: 'direct' | 'relay'): void {
     if (!this.profile) {
       return;
     }
     this.clearAllTimers();
+    this.closeAllRaceAttempts();
     this.closeCurrentSocket();
+    if (this.pendingRpcs.size > 0 || this.pendingFileReads.size > 0) {
+      this.rejectAllPendingRpcs('正在切换通道');
+    }
     this.generation += 1;
     const myGen = this.generation;
-    this.usingRelay = useRelay;
+    this.raceWinnerPromoted = false;
+    this.raceHasPendingRelayLaunch = false;
 
+    const netSnap = detectNetworkRoute();
+    this.lastKnownNetSignature = netSnap.signature;
+
+    const lanEndpoint = this.profile.lanEndpoint.trim();
+    const hasLan = lanEndpoint.length > 0;
+    const hasRelay = this.hasRelayConfig(this.profile);
+    const skipLanOnNet = shouldSkipLanOnNetwork(lanEndpoint, netSnap);
+    const effectiveMode = forceChannel ? forceChannel : this.profile.preferChannel;
+
+    if (effectiveMode === 'relay') {
+      if (!hasRelay) {
+        this.updateState('error', 'relay', '', '', '', '未配置自建中继地址或 Daemon 公钥');
+        return;
+      }
+      this.launchRaceAttempt(myGen, 'relay', RELAY_CONNECT_TIMEOUT_MS, true);
+      return;
+    }
+
+    if (effectiveMode === 'direct') {
+      if (!hasLan) {
+        this.updateState('error', 'direct', '', '', '', '未配置直连地址');
+        return;
+      }
+      this.launchRaceAttempt(myGen, 'direct', LAN_DIRECT_TIMEOUT_MS, true);
+      return;
+    }
+
+    // auto 模式：智能网络感知 + Happy Eyeballs 并行竞速
+    if (!hasLan && !hasRelay) {
+      this.updateState('error', 'direct', '', '', '', '未配置局域网或自建中继地址');
+      return;
+    }
+    if (!hasRelay) {
+      this.launchRaceAttempt(myGen, 'direct', LAN_DIRECT_TIMEOUT_MS, true);
+      return;
+    }
+    if (!hasLan || skipLanOnNet) {
+      if (hasLan && skipLanOnNet) {
+        hilog.info(
+          DOMAIN,
+          TAG,
+          'Cellular-only route (%{public}s): skipping private LAN %{public}s -> direct Relay 0ms',
+          netSnap.signature,
+          lanEndpoint
+        );
+        this.directLatencyMs = -2;
+        this.latencyUpdatedAt = Date.now();
+        this.emitLatencyChanged();
+      }
+      this.launchRaceAttempt(myGen, 'relay', RELAY_CONNECT_TIMEOUT_MS, true);
+      return;
+    }
+
+    // Wi-Fi / 以太网 / VPN / 未知网络，且同时配置了局域网与中继
+    const cachedWinner = this.lastWinningChannelByNetSig.get(netSnap.signature) ?? '';
+    const lanInBackoff = this.lastDirectWsFailAt > 0 &&
+      (Date.now() - this.lastDirectWsFailAt) < CHANNEL_WS_FAIL_BACKOFF_MS;
+
+    if (cachedWinner === 'relay' || lanInBackoff) {
+      // 该 Wi-Fi 已知外部网络或局域网刚失败：0ms 同时并行拉起中继 + 局域网竞速，谁先握手成功用谁
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'Auto simultaneous race (net=%{public}s, cachedWinner=%{public}s, lanInBackoff=%{public}s)',
+        netSnap.signature,
+        cachedWinner,
+        String(lanInBackoff)
+      );
+      this.launchRaceAttempt(myGen, 'relay', RELAY_CONNECT_TIMEOUT_MS, true);
+      this.launchRaceAttempt(myGen, 'direct', LAN_AUTO_RACE_TIMEOUT_MS, false);
+      return;
+    }
+
+    // 默认 Wi-Fi Happy Eyeballs：
+    // t=0ms 立即发起局域网连接（家中局域网通常 15~60ms 内完成 server_info，不会惊动中继）；
+    // 若 180ms 内未完成（或局域网提前报错），立即并行拉起自建中继竞速！
+    hilog.info(
+      DOMAIN,
+      TAG,
+      'Auto Happy-Eyeballs race (net=%{public}s, headstart=%{public}dms)',
+      netSnap.signature,
+      AUTO_LAN_HEADSTART_MS
+    );
+    this.launchRaceAttempt(myGen, 'direct', LAN_AUTO_RACE_TIMEOUT_MS, true);
+    this.raceHasPendingRelayLaunch = true;
+    this.raceRelayTimer = setTimeout(() => {
+      this.raceRelayTimer = -1;
+      if (this.generation !== myGen || this.raceWinnerPromoted || this.manualDisconnect || !this.profile) {
+        return;
+      }
+      this.raceHasPendingRelayLaunch = false;
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'LAN did not finish within %{public}dms; starting Relay in parallel (gen=%{public}d)',
+        AUTO_LAN_HEADSTART_MS,
+        myGen
+      );
+      this.launchRaceAttempt(myGen, 'relay', RELAY_CONNECT_TIMEOUT_MS, false);
+    }, AUTO_LAN_HEADSTART_MS);
+  }
+
+  private launchRaceAttempt(
+    myGen: number,
+    channel: 'direct' | 'relay',
+    timeoutMs: number,
+    updateUiState: boolean
+  ): void {
+    if (!this.profile || this.generation !== myGen || this.raceWinnerPromoted) {
+      return;
+    }
+    const useRelay = channel === 'relay';
     let wsUrl = '';
     let endpointLabel = '';
+    let noise: NoiseNkClientSession | null = null;
+
     if (useRelay) {
       if (!this.hasRelayConfig(this.profile)) {
-        this.updateState('error', 'relay', '', '', '', '未配置自建中继地址或 Daemon 公钥');
         return;
       }
       const scheme = this.profile.relayUseTls ? 'wss' : 'ws';
@@ -960,71 +1326,79 @@ export class PaseoNativeClient {
       wsUrl = `${scheme}://${this.profile.relayEndpoint.trim()}/ws?serverId=${sid}&role=client&v=2`;
       endpointLabel = this.profile.relayEndpoint.trim();
       try {
-        this.noiseSession = new NoiseNkClientSession(this.profile.daemonPublicKeyB64);
+        noise = new NoiseNkClientSession(this.profile.daemonPublicKeyB64);
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'E2EE 公钥初始化失败';
-        this.updateState('error', 'relay', endpointLabel, '', '', msg);
+        const failedAttempt = new RaceAttempt('relay', endpointLabel, wsUrl);
+        this.raceAttempts.push(failedAttempt);
+        this.handleRaceAttemptFailure(myGen, failedAttempt, msg);
         return;
       }
     } else {
-      if (this.profile.lanEndpoint.trim().length === 0) {
-        if (this.hasRelayConfig(this.profile)) {
-          this.openSocket(true, false);
-          return;
-        }
-        this.updateState('error', 'direct', '', '', '', '未配置直连地址');
+      const lanEp = this.profile.lanEndpoint.trim();
+      if (lanEp.length === 0) {
         return;
       }
       const scheme = this.profile.lanUseTls ? 'wss' : 'ws';
-      wsUrl = `${scheme}://${this.profile.lanEndpoint.trim()}/ws`;
-      endpointLabel = this.profile.lanEndpoint.trim();
-      this.noiseSession = null;
+      wsUrl = `${scheme}://${lanEp}/ws`;
+      endpointLabel = lanEp;
     }
 
-    this.updateState('connecting', useRelay ? 'relay' : 'direct', endpointLabel, '', '', '');
-    hilog.info(DOMAIN, TAG, 'Connecting native WS (gen=%{public}d, relay=%{public}s): %{public}s',
-      myGen, String(useRelay), wsUrl);
+    const attempt = new RaceAttempt(channel, endpointLabel, wsUrl);
+    attempt.noiseSession = noise;
+    this.raceAttempts.push(attempt);
 
-    if (allowFallbackToRelay && this.hasRelayConfig(this.profile)) {
-      this.lanFallbackTimer = setTimeout(() => {
-        if (this.generation !== myGen || this.connState.status === 'connected') {
-          return;
-        }
-        hilog.info(DOMAIN, TAG, 'LAN connect timed out, falling back to self-hosted E2EE relay');
-        this.directLatencyMs = -2;
-        this.latencyUpdatedAt = Date.now();
-        this.emitLatencyChanged();
-        this.openSocket(true, false);
-      }, LAN_FALLBACK_TIMEOUT_MS);
+    if (updateUiState) {
+      this.usingRelay = useRelay;
+      this.updateState('connecting', channel, endpointLabel, '', '', '');
     }
+    hilog.info(DOMAIN, TAG, 'Launching attempt (gen=%{public}d, ch=%{public}s, timeout=%{public}dms): %{public}s',
+      myGen, channel, timeoutMs, wsUrl);
+
+    attempt.connectTimeoutTimer = setTimeout(() => {
+      attempt.connectTimeoutTimer = -1;
+      if (this.generation !== myGen || attempt.promoted || attempt.closed || this.raceWinnerPromoted) {
+        return;
+      }
+      const timeoutMsg = useRelay
+        ? `自建中继连接超时 (${timeoutMs}ms)`
+        : `局域网直连超时 (${timeoutMs}ms)`;
+      this.handleRaceAttemptFailure(myGen, attempt, timeoutMsg);
+    }, timeoutMs);
 
     if (!useRelay && !this.profile.lanUseTls) {
       const lanWs = new LanTcpWebSocket({
         onOpen: () => {
-          if (this.generation !== myGen) {
+          if (this.generation !== myGen || attempt.closed) {
             return;
           }
           this.lastInboundAt = Date.now();
-          this.clearLanFallbackTimer();
-          this.updateState('handshaking', 'direct', endpointLabel, '', '', '');
-          this.sendDaemonHello();
+          if (!this.raceWinnerPromoted && this.connState.status === 'connecting') {
+            this.updateState('handshaking', 'direct', endpointLabel, '', '', '');
+          }
+          this.sendAttemptDaemonHello(attempt);
         },
         onMessage: (value: string | ArrayBuffer) => {
           if (this.generation !== myGen) {
             return;
           }
           this.lastInboundAt = Date.now();
-          this.handleRawInbound(myGen, value);
+          if (attempt.promoted) {
+            this.handleRawInbound(myGen, value);
+          } else if (!attempt.closed && !this.raceWinnerPromoted) {
+            this.handleRaceAttemptInbound(myGen, attempt, value);
+          }
         },
         onClose: (code: number, reason: string) => {
           if (this.generation !== myGen) {
             return;
           }
-          this.handleSocketFailure(
-            myGen,
-            allowFallbackToRelay && this.connState.status !== 'connected',
-            reason.length > 0 ? reason : `连接已关闭 (${code})`
-          );
+          const msg = reason.length > 0 ? reason : `连接已关闭 (${code})`;
+          if (attempt.promoted) {
+            this.handleSocketFailure(myGen, msg);
+          } else if (!attempt.closed) {
+            this.handleRaceAttemptFailure(myGen, attempt, msg);
+          }
         },
         onError: (code: number, message: string) => {
           if (this.generation !== myGen) {
@@ -1033,33 +1407,39 @@ export class PaseoNativeClient {
           const msg = message.length > 0
             ? message
             : `局域网直连失败 (${code})，请检查同局域网或防火墙放行 6767`;
-          hilog.warn(DOMAIN, TAG, 'LAN TCP WS error (gen=%{public}d, code=%{public}d): %{public}s', myGen, code, msg);
-          this.handleSocketFailure(myGen, allowFallbackToRelay && this.connState.status !== 'connected', msg);
+          if (attempt.promoted) {
+            hilog.warn(DOMAIN, TAG, 'Active LAN TCP WS error (gen=%{public}d, code=%{public}d): %{public}s', myGen, code, msg);
+            this.handleSocketFailure(myGen, msg);
+          } else if (!attempt.closed) {
+            hilog.info(DOMAIN, TAG, 'Race LAN TCP WS failed (gen=%{public}d, code=%{public}d): %{public}s', myGen, code, msg);
+            this.handleRaceAttemptFailure(myGen, attempt, msg);
+          }
         }
       });
-      this.lanTcpWs = lanWs;
-      lanWs.connect(endpointLabel, '/ws', LAN_FALLBACK_TIMEOUT_MS);
+      attempt.lanTcpWs = lanWs;
+      lanWs.connect(endpointLabel, '/ws', timeoutMs);
       return;
     }
 
     const sock = webSocket.createWebSocket();
-    this.ws = sock;
+    attempt.ws = sock;
 
     sock.on('open', (err: BusinessError, _value: Object) => {
-      if (this.generation !== myGen) {
+      if (this.generation !== myGen || attempt.closed) {
         return;
       }
       if (err) {
-        this.handleSocketFailure(myGen, allowFallbackToRelay, err.message);
+        this.handleRaceAttemptFailure(myGen, attempt, err.message);
         return;
       }
       this.lastInboundAt = Date.now();
-      this.clearLanFallbackTimer();
-      this.updateState('handshaking', useRelay ? 'relay' : 'direct', endpointLabel, '', '', '');
+      if (!this.raceWinnerPromoted && this.connState.status === 'connecting') {
+        this.updateState('handshaking', channel, endpointLabel, '', '', '');
+      }
       if (useRelay) {
-        this.startRelayNoiseHandshake(myGen);
+        this.startAttemptRelayNoiseHandshake(myGen, attempt);
       } else {
-        this.sendDaemonHello();
+        this.sendAttemptDaemonHello(attempt);
       }
     });
 
@@ -1068,7 +1448,11 @@ export class PaseoNativeClient {
         return;
       }
       this.lastInboundAt = Date.now();
-      this.handleRawInbound(myGen, value);
+      if (attempt.promoted) {
+        this.handleRawInbound(myGen, value);
+      } else if (!attempt.closed && !this.raceWinnerPromoted) {
+        this.handleRaceAttemptInbound(myGen, attempt, value);
+      }
     });
 
     sock.on('close', (err: BusinessError, closeResult: webSocket.CloseResult) => {
@@ -1077,11 +1461,12 @@ export class PaseoNativeClient {
       }
       const code = closeResult ? closeResult.code : 0;
       const reason = closeResult && closeResult.reason ? closeResult.reason : (err ? err.message : '');
-      this.handleSocketFailure(
-        myGen,
-        allowFallbackToRelay && this.connState.status !== 'connected',
-        reason.length > 0 ? reason : `连接已关闭 (${code})`
-      );
+      const msg = reason.length > 0 ? reason : `连接已关闭 (${code})`;
+      if (attempt.promoted) {
+        this.handleSocketFailure(myGen, msg);
+      } else if (!attempt.closed) {
+        this.handleRaceAttemptFailure(myGen, attempt, msg);
+      }
     });
 
     sock.on('error', (err: BusinessError) => {
@@ -1092,8 +1477,14 @@ export class PaseoNativeClient {
       const msg = err && err.message && err.message.length > 0
         ? err.message
         : (useRelay ? `中继连接失败 (${codeStr})` : `局域网直连失败 (${codeStr})，请检查同局域网或防火墙放行 6767`);
-      hilog.warn(DOMAIN, TAG, 'WS error (gen=%{public}d, code=%{public}s): %{public}s', myGen, codeStr, msg);
-      this.handleSocketFailure(myGen, allowFallbackToRelay && this.connState.status !== 'connected', msg);
+      if (attempt.promoted) {
+        hilog.warn(DOMAIN, TAG, 'Active WS error (gen=%{public}d, code=%{public}s): %{public}s', myGen, codeStr, msg);
+        this.handleSocketFailure(myGen, msg);
+      } else if (!attempt.closed) {
+        hilog.info(DOMAIN, TAG, 'Race WS failed (gen=%{public}d, ch=%{public}s, code=%{public}s): %{public}s',
+          myGen, channel, codeStr, msg);
+        this.handleRaceAttemptFailure(myGen, attempt, msg);
+      }
     });
 
     let opts: webSocket.WebSocketRequestOptions;
@@ -1105,53 +1496,103 @@ export class PaseoNativeClient {
         ? { header: relayHeaders, skipServerCertVerification: true }
         : { header: relayHeaders };
     } else {
-      // 局域网直连不手动追加 Origin：OpenHarmony libwebsockets 默认自带 Origin，
-      // 重复追加会导致服务端收到双 Origin 被判定为 403 Origin not allowed
       opts = wsUrl.startsWith('wss://')
         ? { skipServerCertVerification: true, proxy: 'no-proxy' }
         : { proxy: 'no-proxy' };
     }
     sock.connect(wsUrl, opts, (err: BusinessError, _ok: boolean) => {
-      if (this.generation !== myGen) {
+      if (this.generation !== myGen || attempt.closed) {
         return;
       }
       if (err) {
-        this.handleSocketFailure(myGen, allowFallbackToRelay, err.message);
+        this.handleRaceAttemptFailure(myGen, attempt, err.message);
       }
     });
   }
 
-  private startRelayNoiseHandshake(myGen: number): void {
-    if (!this.noiseSession || !this.ws) {
+  private startAttemptRelayNoiseHandshake(myGen: number, attempt: RaceAttempt): void {
+    if (!attempt.noiseSession || !attempt.ws || attempt.closed) {
       return;
     }
     const sendHello = () => {
-      if (this.generation !== myGen || !this.noiseSession || this.noiseSession.isReady() || !this.ws) {
-        this.clearRelayHelloRetryTimer();
+      if (
+        this.generation !== myGen ||
+        attempt.closed ||
+        this.raceWinnerPromoted ||
+        !attempt.noiseSession ||
+        attempt.noiseSession.isReady() ||
+        !attempt.ws
+      ) {
+        if (attempt.relayHelloRetryTimer >= 0) {
+          clearInterval(attempt.relayHelloRetryTimer);
+          attempt.relayHelloRetryTimer = -1;
+        }
         return;
       }
       try {
-        const helloText = this.noiseSession.getOrBuildHelloJson();
-        this.ws.send(helloText).catch((err: BusinessError) => {
+        const helloText = attempt.noiseSession.getOrBuildHelloJson();
+        attempt.ws.send(helloText).catch((err: BusinessError) => {
           hilog.warn(DOMAIN, TAG, 'send e2ee_hello failed: %{public}s', err.message);
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'Noise 握手初始化失败';
-        this.handleSocketFailure(myGen, false, msg);
+        this.handleRaceAttemptFailure(myGen, attempt, msg);
       }
     };
     sendHello();
-    this.relayHelloRetryTimer = setInterval(() => {
+    attempt.relayHelloRetryTimer = setInterval(() => {
       sendHello();
-    }, 1000);
+    }, 700);
   }
 
-  private handleRawInbound(myGen: number, value: string | ArrayBuffer): void {
-    if (this.usingRelay) {
-      if (!this.noiseSession) {
+  private sendAttemptDaemonHello(attempt: RaceAttempt): void {
+    if (attempt.closed) {
+      return;
+    }
+    const helloJson = this.buildDaemonHelloJson();
+    attempt.helloSentAt = Date.now();
+    this.helloSentAt = attempt.helloSentAt;
+
+    if (attempt.channel === 'direct' && attempt.lanTcpWs) {
+      attempt.lanTcpWs.sendText(helloJson).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'send LAN attempt hello failed: %{public}s', err.message);
+      });
+      return;
+    }
+    if (!attempt.ws) {
+      return;
+    }
+    if (attempt.channel === 'relay') {
+      if (!attempt.noiseSession || !attempt.noiseSession.isReady()) {
         return;
       }
-      if (!this.noiseSession.isReady()) {
+      const record = attempt.noiseSession.encryptTextFrame(helloJson);
+      if (attempt.noiseSession.usesBinaryCiphertext()) {
+        const buf: ArrayBuffer = record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength);
+        attempt.ws.send(buf).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'send encrypted attempt hello failed: %{public}s', err.message);
+        });
+      } else {
+        attempt.ws.send(encodeBase64(record)).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'send encrypted b64 attempt hello failed: %{public}s', err.message);
+        });
+      }
+      return;
+    }
+    attempt.ws.send(helloJson).catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, 'send plain attempt hello failed: %{public}s', err.message);
+    });
+  }
+
+  private handleRaceAttemptInbound(myGen: number, attempt: RaceAttempt, value: string | ArrayBuffer): void {
+    if (this.generation !== myGen || attempt.closed || this.raceWinnerPromoted) {
+      return;
+    }
+    if (attempt.channel === 'relay') {
+      if (!attempt.noiseSession) {
+        return;
+      }
+      if (!attempt.noiseSession.isReady()) {
         if (typeof value !== 'string') {
           return;
         }
@@ -1162,21 +1603,250 @@ export class PaseoNativeClient {
           }
           const prot = JsonHelper.asRecord(obj['protected']);
           if (!prot) {
-            this.handleSocketFailure(myGen, false, '服务端仅支持旧版非保护中继协议');
+            this.handleRaceAttemptFailure(myGen, attempt, '服务端仅支持旧版非保护中继协议');
             return;
           }
           const msg2B64 = JsonHelper.str(prot, 'message');
           if (msg2B64.length === 0) {
-            this.handleSocketFailure(myGen, false, '中继握手响应缺少 protected.message');
+            this.handleRaceAttemptFailure(myGen, attempt, '中继握手响应缺少 protected.message');
             return;
           }
-          this.noiseSession.acceptReadyMessageB64(msg2B64);
-          this.clearRelayHelloRetryTimer();
-          this.sendDaemonHello();
+          attempt.noiseSession.acceptReadyMessageB64(msg2B64);
+          if (attempt.relayHelloRetryTimer >= 0) {
+            clearInterval(attempt.relayHelloRetryTimer);
+            attempt.relayHelloRetryTimer = -1;
+          }
+          this.sendAttemptDaemonHello(attempt);
         } catch (e) {
           const msg = e instanceof Error ? e.message : 'E2EE 握手失败';
-          this.handleSocketFailure(myGen, false, msg);
+          this.handleRaceAttemptFailure(myGen, attempt, msg);
         }
+        return;
+      }
+
+      try {
+        let recordBytes: Uint8Array;
+        if (typeof value === 'string') {
+          recordBytes = decodeBase64(value);
+        } else {
+          recordBytes = new Uint8Array(value);
+        }
+        const decoded = attempt.noiseSession.decryptRecord(recordBytes);
+        if (!decoded.isBinary && decoded.text.length > 0) {
+          this.handleRaceAttemptJson(myGen, attempt, decoded.text);
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'E2EE 记录解密失败';
+        this.handleRaceAttemptFailure(myGen, attempt, msg);
+      }
+      return;
+    }
+
+    if (typeof value === 'string') {
+      this.handleRaceAttemptJson(myGen, attempt, value);
+    } else {
+      const bytes = new Uint8Array(value);
+      if (bytes.byteLength > 0 && bytes[0] === 0x7b) {
+        this.handleRaceAttemptJson(myGen, attempt, utf8Decode(bytes));
+      }
+    }
+  }
+
+  private handleRaceAttemptJson(myGen: number, attempt: RaceAttempt, text: string): void {
+    if (this.generation !== myGen || attempt.closed || this.raceWinnerPromoted) {
+      return;
+    }
+    let root: Record<string, Object> | null = null;
+    try {
+      root = JsonHelper.asRecord(JSON.parse(text) as Object);
+    } catch (_e) {
+      return;
+    }
+    if (!root) {
+      return;
+    }
+    const envType = JsonHelper.str(root, 'type');
+    if (envType === 'hello.rejected') {
+      this.authRejected = true;
+      const reason = JsonHelper.str(root, 'reason', 'connection_refused');
+      const detail = JsonHelper.str(root, 'message', reason === 'incorrect_password' ? '访问密码错误' : reason);
+      this.clearAllTimers();
+      this.closeAllRaceAttempts();
+      this.closeCurrentSocket();
+      this.rejectAllPendingRpcs(detail);
+      this.updateState('error', attempt.channel, attempt.endpointLabel, '', '', detail);
+      return;
+    }
+    if (envType !== 'session') {
+      return;
+    }
+    const msg = JsonHelper.asRecord(root['message']);
+    if (!msg) {
+      return;
+    }
+    const msgType = JsonHelper.str(msg, 'type');
+    const payload = JsonHelper.asRecord(msg['payload']);
+    if (msgType === 'status' && payload && JsonHelper.str(payload, 'status') === 'server_info') {
+      this.promoteWinningAttempt(myGen, attempt, payload);
+    }
+  }
+
+  private promoteWinningAttempt(myGen: number, winner: RaceAttempt, serverInfoPayload: Record<string, Object>): void {
+    if (this.generation !== myGen || this.raceWinnerPromoted || winner.closed) {
+      return;
+    }
+    this.raceWinnerPromoted = true;
+    winner.promoted = true;
+    winner.clearTimers();
+    this.clearRaceRelayTimer();
+    this.raceHasPendingRelayLaunch = false;
+
+    for (let i = 0; i < this.raceAttempts.length; i++) {
+      const item = this.raceAttempts[i];
+      if (item !== winner) {
+        item.closeTransport();
+      }
+    }
+    this.raceAttempts = [];
+
+    this.usingRelay = winner.channel === 'relay';
+    this.lanTcpWs = winner.lanTcpWs;
+    this.ws = winner.ws;
+    this.noiseSession = winner.noiseSession;
+    winner.lanTcpWs = null;
+    winner.ws = null;
+    winner.noiseSession = null;
+
+    const now = Date.now();
+    this.lastInboundAt = now;
+    const totalMs = Math.max(1, now - winner.startedAt);
+    const helloRttMs = winner.helloSentAt > 0 ? Math.max(1, now - winner.helloSentAt) : -1;
+
+    const netSnap = detectNetworkRoute();
+    this.connectedNetSignature = netSnap.signature;
+    this.lastKnownNetSignature = netSnap.signature;
+    if (netSnap.signature.length > 0 && !netSnap.signature.endsWith(':unknown')) {
+      this.lastWinningChannelByNetSig.set(netSnap.signature, winner.channel);
+    }
+
+    if (this.usingRelay) {
+      this.lastRelayWsFailAt = 0;
+      if (helloRttMs > 0) {
+        this.activeLatencyMs = helloRttMs;
+        this.relayLatencyMs = helloRttMs;
+        this.latencyUpdatedAt = now;
+        this.emitLatencyChanged();
+      }
+    } else {
+      this.lastDirectWsFailAt = 0;
+      if (helloRttMs > 0) {
+        this.activeLatencyMs = helloRttMs;
+        this.directLatencyMs = helloRttMs;
+        this.latencyUpdatedAt = now;
+        this.emitLatencyChanged();
+      }
+    }
+
+    hilog.info(
+      DOMAIN,
+      TAG,
+      'Connected via %{public}s (%{public}s) in %{public}dms (hello=%{public}dms, net=%{public}s)',
+      winner.channel,
+      winner.endpointLabel,
+      totalMs,
+      helloRttMs,
+      netSnap.signature
+    );
+
+    this.onConnectedServerInfo(winner.endpointLabel, serverInfoPayload);
+  }
+
+  private onConnectedServerInfo(endpointLabel: string, payload: Record<string, Object>): void {
+    const serverId = JsonHelper.str(payload, 'serverId');
+    const version = JsonHelper.str(payload, 'version');
+    const featuresRec = JsonHelper.asRecord(payload['features']);
+    this.serverSupportsProviderOptionControls = JsonHelper.bool(featuresRec, 'providerOptionControls', false);
+    this.serverSupportsAgentConfigApply = JsonHelper.bool(featuresRec, 'agentConfigApply', false);
+    this.serverSupportsBackgroundWorkspaces = JsonHelper.bool(featuresRec, 'backgroundWorkspaces', false);
+    this.reconnectAttempt = 0;
+    this.helloSentAt = 0;
+    this.startHeartbeat();
+    this.updateState(
+      'connected',
+      this.usingRelay ? 'relay' : 'direct',
+      endpointLabel,
+      serverId,
+      version,
+      ''
+    );
+    this.lanSlowerStreak = 0;
+    this.sendPingProbe(true);
+    this.bootstrapSubscriptions();
+    if (this.profile) {
+      this.probeInactiveChannels(this.profile);
+    }
+  }
+
+  private handleRaceAttemptFailure(myGen: number, attempt: RaceAttempt, errorMsg: string): void {
+    if (this.generation !== myGen || attempt.closed || attempt.promoted || this.raceWinnerPromoted) {
+      return;
+    }
+    attempt.failed = true;
+    attempt.errorMessage = errorMsg;
+    attempt.closeTransport();
+
+    const now = Date.now();
+    if (attempt.channel === 'relay') {
+      this.lastRelayWsFailAt = now;
+      this.relayLatencyMs = -2;
+    } else {
+      this.lastDirectWsFailAt = now;
+      this.directLatencyMs = -2;
+    }
+    this.latencyUpdatedAt = now;
+    this.emitLatencyChanged();
+
+    if (this.manualDisconnect || this.authRejected) {
+      return;
+    }
+
+    // 局域网提前失败且中继尚未启动 -> 立刻取消领先窗口等待，0ms 拉起中继！
+    if (attempt.channel === 'direct' && this.raceHasPendingRelayLaunch && this.profile && this.hasRelayConfig(this.profile)) {
+      this.clearRaceRelayTimer();
+      this.raceHasPendingRelayLaunch = false;
+      hilog.info(DOMAIN, TAG, 'LAN failed early (%{public}s); launching Relay immediately', errorMsg);
+      this.launchRaceAttempt(myGen, 'relay', RELAY_CONNECT_TIMEOUT_MS, true);
+      return;
+    }
+
+    // 检查是否还有仍在竞速中的其他通道
+    let hasSurvivingAttempt = false;
+    for (let i = 0; i < this.raceAttempts.length; i++) {
+      const other = this.raceAttempts[i];
+      if (!other.closed && !other.failed) {
+        hasSurvivingAttempt = true;
+        if (this.connState.status === 'connecting' && this.connState.activeChannel === attempt.channel) {
+          this.usingRelay = other.channel === 'relay';
+          this.updateState('connecting', other.channel, other.endpointLabel, '', '', '');
+        }
+        break;
+      }
+    }
+    if (hasSurvivingAttempt || this.raceHasPendingRelayLaunch) {
+      return;
+    }
+
+    // 所有候选通道均已失败
+    this.clearAllTimers();
+    this.closeAllRaceAttempts();
+    this.rejectAllPendingRpcs(errorMsg);
+    this.updateState('error', attempt.channel, attempt.endpointLabel, '', '', errorMsg);
+    this.scheduleReconnect();
+  }
+
+  private handleRawInbound(myGen: number, value: string | ArrayBuffer): void {
+    if (this.usingRelay) {
+      if (!this.noiseSession || !this.noiseSession.isReady()) {
         return;
       }
 
@@ -1195,7 +1865,7 @@ export class PaseoNativeClient {
         }
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'E2EE 记录解密失败';
-        this.handleSocketFailure(myGen, false, msg);
+        this.handleSocketFailure(myGen, msg);
       }
       return;
     }
@@ -1318,7 +1988,7 @@ export class PaseoNativeClient {
     });
   }
 
-  private sendDaemonHello(): void {
+  private buildDaemonHelloJson(): string {
     const pwd = this.profile ? this.profile.password.trim() : '';
     const clientInfoObj: Record<string, Object> = {
       'name': 'Paseo HarmonyOS Native',
@@ -1349,8 +2019,7 @@ export class PaseoNativeClient {
       };
       helloObj['auth'] = authObj;
     }
-    this.helloSentAt = Date.now();
-    this.sendRawJson(JSON.stringify(helloObj));
+    return JSON.stringify(helloObj);
   }
 
   private sendRawJson(jsonText: string): void {
@@ -1507,31 +2176,7 @@ export class PaseoNativeClient {
     const payload = JsonHelper.asRecord(msg['payload']);
 
     if (msgType === 'status' && payload && JsonHelper.str(payload, 'status') === 'server_info') {
-      const serverId = JsonHelper.str(payload, 'serverId');
-      const version = JsonHelper.str(payload, 'version');
-      const featuresRec = JsonHelper.asRecord(payload['features']);
-      this.serverSupportsProviderOptionControls = JsonHelper.bool(featuresRec, 'providerOptionControls', false);
-      this.serverSupportsAgentConfigApply = JsonHelper.bool(featuresRec, 'agentConfigApply', false);
-      this.serverSupportsBackgroundWorkspaces = JsonHelper.bool(featuresRec, 'backgroundWorkspaces', false);
-      this.reconnectAttempt = 0;
-      if (this.helloSentAt > 0) {
-        this.helloSentAt = 0;
-      }
-      this.startHeartbeat();
-      this.updateState(
-        'connected',
-        this.usingRelay ? 'relay' : 'direct',
-        this.connState.endpointLabel,
-        serverId,
-        version,
-        ''
-      );
-      this.lanSlowerStreak = 0;
-      this.sendPingProbe(true);
-      this.bootstrapSubscriptions();
-      if (this.profile) {
-        this.probeInactiveChannels(this.profile);
-      }
+      this.onConnectedServerInfo(this.connState.endpointLabel, payload);
       return;
     }
 
@@ -6501,11 +7146,12 @@ export class PaseoNativeClient {
     return list;
   }
 
-  private handleSocketFailure(myGen: number, canFallbackToRelay: boolean, errorMsg: string): void {
+  private handleSocketFailure(myGen: number, errorMsg: string): void {
     if (this.generation !== myGen) {
       return;
     }
     this.clearAllTimers();
+    this.closeAllRaceAttempts();
     this.closeCurrentSocket();
     this.rejectAllPendingRpcs(errorMsg);
 
@@ -6516,28 +7162,37 @@ export class PaseoNativeClient {
     this.pendingPingSentAt = 0;
     this.helloSentAt = 0;
     this.activeLatencyMs = -1;
-    if (this.usingRelay) {
+    const wasRelay = this.usingRelay;
+    if (wasRelay) {
       this.lastRelayWsFailAt = now;
-    } else {
-      this.lastDirectWsFailAt = now;
-    }
-    if (canFallbackToRelay && this.profile && this.hasRelayConfig(this.profile)) {
-      if (!this.usingRelay) {
-        this.directLatencyMs = -2;
-      }
-      this.latencyUpdatedAt = now;
-      this.emitLatencyChanged();
-      this.openSocket(true, false);
-      return;
-    }
-    if (this.usingRelay) {
       this.relayLatencyMs = -2;
     } else {
+      this.lastDirectWsFailAt = now;
       this.directLatencyMs = -2;
     }
     this.latencyUpdatedAt = now;
     this.emitLatencyChanged();
-    this.updateState('error', this.usingRelay ? 'relay' : 'direct', this.connState.endpointLabel, '', '', errorMsg);
+
+    // 自动模式下已建立连接意外断开 -> 若另一通道可用，0ms 立即快速切换（不等待重连退避）
+    if (this.profile && this.profile.preferChannel === 'auto') {
+      const netSnap = detectNetworkRoute();
+      if (!wasRelay && this.hasRelayConfig(this.profile)) {
+        hilog.info(DOMAIN, TAG, 'Active LAN dropped (%{public}s) -> immediate failover to Relay', errorMsg);
+        this.startConnectionAttempt('relay');
+        return;
+      }
+      if (
+        wasRelay &&
+        !shouldSkipLanOnNetwork(this.profile.lanEndpoint, netSnap) &&
+        (now - this.lastDirectWsFailAt) >= CHANNEL_WS_FAIL_BACKOFF_MS
+      ) {
+        hilog.info(DOMAIN, TAG, 'Active Relay dropped (%{public}s) -> immediate failover race', errorMsg);
+        this.startConnectionAttempt();
+        return;
+      }
+    }
+
+    this.updateState('error', wasRelay ? 'relay' : 'direct', this.connState.endpointLabel, '', '', errorMsg);
     this.scheduleReconnect();
   }
 
@@ -6546,15 +7201,14 @@ export class PaseoNativeClient {
       return;
     }
     this.clearReconnectTimer();
-    const delayMs = Math.min(15000, 1200 * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
+    const delayMs = Math.min(12000, 800 * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = -1;
       if (this.manualDisconnect || !this.profile) {
         return;
       }
-      const useRelayFirst = this.shouldUseRelayFirst(this.profile);
-      this.openSocket(useRelayFirst, this.profile.preferChannel === 'auto' && !useRelayFirst);
+      this.startConnectionAttempt();
     }, delayMs);
   }
 
@@ -6565,7 +7219,7 @@ export class PaseoNativeClient {
       if (this.connState.status === 'connected') {
         this.sendPingProbe(false);
         this.heartbeatTickCount += 1;
-        // 自动优先模式下每 30 秒后台探测一次备用通道（例如从 5G 回到 Wi-Fi 时自动切回更低延迟的局域网）
+        // 自动优先模式下每 30 秒后台探测一次备用通道（纯蜂窝下会自动跳过内网探测，0 开销）
         if (this.profile && this.profile.preferChannel === 'auto' && this.heartbeatTickCount % 3 === 0 && !this.isProbingLatency) {
           this.probeInactiveChannels(this.profile);
         }
@@ -6623,6 +7277,10 @@ export class PaseoNativeClient {
     }
 
     if (this.usingRelay) {
+      const netSnap = detectNetworkRoute();
+      if (shouldSkipLanOnNetwork(this.profile.lanEndpoint, netSnap)) {
+        return;
+      }
       const hasLan = this.profile.lanEndpoint.trim().length > 0;
       const lanReady = hasLan && this.directLatencyMs > 0;
       const lanNotCoolingDown = (now - this.lastDirectWsFailAt) >= CHANNEL_WS_FAIL_BACKOFF_MS;
@@ -6637,12 +7295,13 @@ export class PaseoNativeClient {
           this.directLatencyMs
         );
         this.lastAutoSwitchAt = now;
-        this.openSocket(false, true);
+        // 切回局域网仍走 Happy Eyeballs 竞速，避免偶发局域网抖动卡死
+        this.startConnectionAttempt();
       }
       return;
     }
 
-    // 当前在局域网直连：仅当自建中继连续 2 次探测均显著更快（至少快 30ms 且低于当前 65%）才切至中继，避免首包突发抖动误切
+    // 当前在局域网直连：仅当自建中继连续 2 次探测均显著更快（至少快 30ms 且低于当前 65%）才切至中继
     const hasRelay = this.hasRelayConfig(this.profile);
     const relayReady = hasRelay && this.relayLatencyMs > 0 && this.activeLatencyMs > 0;
     const relayNotCoolingDown = (now - this.lastRelayWsFailAt) >= CHANNEL_WS_FAIL_BACKOFF_MS;
@@ -6660,7 +7319,7 @@ export class PaseoNativeClient {
         );
         this.lanSlowerStreak = 0;
         this.lastAutoSwitchAt = now;
-        this.openSocket(true, false);
+        this.startConnectionAttempt('relay');
       }
     } else {
       this.lanSlowerStreak = 0;
@@ -6673,12 +7332,16 @@ export class PaseoNativeClient {
     const lanEndpoint = profile.lanEndpoint.trim();
     const relayEndpoint = profile.relayEndpoint.trim();
     const isConnected = this.connState.status === 'connected';
+    const netSnap = detectNetworkRoute();
+    const skipLan = shouldSkipLanOnNetwork(lanEndpoint, netSnap);
 
-    const shouldProbeDirect = lanEndpoint.length > 0 && !(isConnected && !this.usingRelay);
+    const shouldProbeDirect = lanEndpoint.length > 0 && !skipLan && !(isConnected && !this.usingRelay);
     const shouldProbeRelay = this.hasRelayConfig(profile) && relayEndpoint.length > 0 && !(isConnected && this.usingRelay);
 
     if (lanEndpoint.length === 0) {
       this.directLatencyMs = -1;
+    } else if (skipLan && !(isConnected && !this.usingRelay)) {
+      this.directLatencyMs = -2;
     }
     if (!this.hasRelayConfig(profile) || relayEndpoint.length === 0) {
       this.relayLatencyMs = -1;
@@ -6686,6 +7349,7 @@ export class PaseoNativeClient {
 
     if (!shouldProbeDirect && !shouldProbeRelay) {
       this.isProbingLatency = false;
+      this.latencyUpdatedAt = Date.now();
       this.emitLatencyChanged();
       return;
     }
@@ -6694,8 +7358,9 @@ export class PaseoNativeClient {
     this.emitLatencyChanged();
 
     if (shouldProbeDirect) {
+      // 局域网改用 750ms 超时的原生 TCP 探测（1 RTT，家中局域网 ~2~20ms 即可返回，不受代理干扰）
       tasks.push(
-        this.probeHttpEndpoint(lanEndpoint, profile.lanUseTls, true).then((ms: number) => {
+        LanTcpWebSocket.probeTcp(lanEndpoint, LAN_PROBE_TIMEOUT_MS).then((ms: number) => {
           if (this.probeSeq !== mySeq) {
             return;
           }
@@ -6710,7 +7375,7 @@ export class PaseoNativeClient {
 
     if (shouldProbeRelay) {
       tasks.push(
-        this.probeHttpEndpoint(relayEndpoint, profile.relayUseTls, false).then((ms: number) => {
+        this.probeHttpEndpoint(relayEndpoint, profile.relayUseTls, false, RELAY_PROBE_TIMEOUT_MS).then((ms: number) => {
           if (this.probeSeq !== mySeq) {
             return;
           }
@@ -6740,7 +7405,12 @@ export class PaseoNativeClient {
     });
   }
 
-  private async probeHttpEndpoint(endpoint: string, useTls: boolean, isLan: boolean): Promise<number> {
+  private async probeHttpEndpoint(
+    endpoint: string,
+    useTls: boolean,
+    isLan: boolean,
+    timeoutMs: number = RELAY_PROBE_TIMEOUT_MS
+  ): Promise<number> {
     const scheme = useTls ? 'https' : 'http';
     const url = `${scheme}://${endpoint}/`;
     const req = http.createHttp();
@@ -6748,8 +7418,8 @@ export class PaseoNativeClient {
     try {
       const opts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
-        connectTimeout: LATENCY_PROBE_TIMEOUT_MS,
-        readTimeout: LATENCY_PROBE_TIMEOUT_MS,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
         usingCache: false,
         usingProxy: isLan ? false : true,
         remoteValidation: useTls ? 'skip' : 'system'
@@ -6789,6 +7459,16 @@ export class PaseoNativeClient {
         l.onLatencyChanged(snapshot);
       }
     });
+  }
+
+  private closeAllRaceAttempts(): void {
+    this.clearRaceRelayTimer();
+    this.raceHasPendingRelayLaunch = false;
+    const list = this.raceAttempts;
+    this.raceAttempts = [];
+    for (let i = 0; i < list.length; i++) {
+      list[i].closeTransport();
+    }
   }
 
   private closeCurrentSocket(): void {
@@ -6850,17 +7530,17 @@ export class PaseoNativeClient {
     }
   }
 
-  private clearLanFallbackTimer(): void {
-    if (this.lanFallbackTimer >= 0) {
-      clearTimeout(this.lanFallbackTimer);
-      this.lanFallbackTimer = -1;
+  private clearRaceRelayTimer(): void {
+    if (this.raceRelayTimer >= 0) {
+      clearTimeout(this.raceRelayTimer);
+      this.raceRelayTimer = -1;
     }
   }
 
-  private clearRelayHelloRetryTimer(): void {
-    if (this.relayHelloRetryTimer >= 0) {
-      clearInterval(this.relayHelloRetryTimer);
-      this.relayHelloRetryTimer = -1;
+  private clearLivenessCheckTimer(): void {
+    if (this.livenessCheckTimer >= 0) {
+      clearTimeout(this.livenessCheckTimer);
+      this.livenessCheckTimer = -1;
     }
   }
 
@@ -6881,8 +7561,8 @@ export class PaseoNativeClient {
   private clearAllTimers(): void {
     this.clearHeartbeatTimer();
     this.clearReconnectTimer();
-    this.clearLanFallbackTimer();
-    this.clearRelayHelloRetryTimer();
+    this.clearRaceRelayTimer();
+    this.clearLivenessCheckTimer();
     this.clearDirectoryEmitTimer();
     this.clearBotRefreshTimer();
   }

@@ -1,33 +1,74 @@
 import { describe, beforeAll, beforeEach, afterEach, afterAll, it, expect } from '@ohos/hypium';
+import {
+  extractEndpointHost,
+  isCellularOnlyRoute,
+  isPrivateLanEndpoint,
+  NetworkRouteSnapshot,
+  shouldSkipLanOnNetwork
+} from '../main/ets/service/NetworkRouteHelper';
 
 export default function localUnitTest() {
   describe('localUnitTest', () => {
-    // Defines a test suite. Two parameters are supported: test suite name and test suite function.
     beforeAll(() => {
-      // Presets an action, which is performed only once before all test cases of the test suite start.
-      // This API supports only one parameter: preset action function.
     });
     beforeEach(() => {
-      // Presets an action, which is performed before each unit test case starts.
-      // The number of execution times is the same as the number of test cases defined by **it**.
-      // This API supports only one parameter: preset action function.
     });
     afterEach(() => {
-      // Presets a clear action, which is performed after each unit test case ends.
-      // The number of execution times is the same as the number of test cases defined by **it**.
-      // This API supports only one parameter: clear action function.
     });
     afterAll(() => {
-      // Presets a clear action, which is performed after all test cases of the test suite end.
-      // This API supports only one parameter: clear action function.
     });
     it('assertContain', 0, () => {
-      // Defines a test case. This API supports three parameters: test case name, filter parameter, and test case function.
       let a = 'abc';
       let b = 'b';
-      // Defines a variety of assertion methods, which are used to declare expected boolean conditions.
       expect(a).assertContain(b);
       expect(a).assertEqual(a);
+    });
+    it('networkRouteHelperPrivateLanDetection', 0, () => {
+      expect(extractEndpointHost('192.168.1.10:6767')).assertEqual('192.168.1.10');
+      expect(extractEndpointHost('ws://10.0.0.5:6767/ws')).assertEqual('10.0.0.5');
+      expect(extractEndpointHost('[fe80::1]:6767')).assertEqual('fe80::1');
+
+      expect(isPrivateLanEndpoint('192.168.31.100:6767')).assertTrue();
+      expect(isPrivateLanEndpoint('10.0.0.8:6767')).assertTrue();
+      expect(isPrivateLanEndpoint('172.16.0.2:6767')).assertTrue();
+      expect(isPrivateLanEndpoint('desktop-host.local:6767')).assertTrue();
+      expect(isPrivateLanEndpoint('127.0.0.1:6767')).assertFalse();
+      expect(isPrivateLanEndpoint('localhost:6767')).assertFalse();
+      expect(isPrivateLanEndpoint('relay.lingbuilder.com:443')).assertFalse();
+
+      const cellularSnap: NetworkRouteSnapshot = {
+        netId: 102,
+        hasWifi: false,
+        hasCellular: true,
+        hasEthernet: false,
+        hasVpn: false,
+        signature: '102:cell'
+      };
+      const wifiSnap: NetworkRouteSnapshot = {
+        netId: 103,
+        hasWifi: true,
+        hasCellular: false,
+        hasEthernet: false,
+        hasVpn: false,
+        signature: '103:wifi'
+      };
+      const cellularVpnSnap: NetworkRouteSnapshot = {
+        netId: 104,
+        hasWifi: false,
+        hasCellular: true,
+        hasEthernet: false,
+        hasVpn: true,
+        signature: '104:cell+vpn'
+      };
+
+      expect(isCellularOnlyRoute(cellularSnap)).assertTrue();
+      expect(isCellularOnlyRoute(wifiSnap)).assertFalse();
+      expect(isCellularOnlyRoute(cellularVpnSnap)).assertFalse();
+
+      expect(shouldSkipLanOnNetwork('192.168.1.10:6767', cellularSnap)).assertTrue();
+      expect(shouldSkipLanOnNetwork('127.0.0.1:6767', cellularSnap)).assertFalse();
+      expect(shouldSkipLanOnNetwork('192.168.1.10:6767', wifiSnap)).assertFalse();
+      expect(shouldSkipLanOnNetwork('192.168.1.10:6767', cellularVpnSnap)).assertFalse();
     });
   });
 }
