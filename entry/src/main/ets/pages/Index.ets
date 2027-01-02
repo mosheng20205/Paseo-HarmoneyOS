@@ -3703,162 +3703,396 @@ struct Index {
   }
 
   @Builder
-  private workspaceCard(ws: WorkspaceSummary) {
-    Column({ space: 10 }) {
-      Row({ space: 8 }) {
+  private pinnedWorkspaceItem(ws: WorkspaceSummary, isFirst: boolean, isLast: boolean, isGrouped: boolean) {
+    Column({ space: 0 }) {
+      Row({ space: 10 }) {
         SessionStatusIndicator({
           bucket: ws.getStateBucket(),
-          indicatorSize: 14
+          indicatorSize: 13
         })
 
-        if (ws.isPinned()) {
-          Text('置顶')
-            .fontSize(10)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(PaseoColors.WARNING_TEXT)
-            .backgroundColor(PaseoColors.WARNING_BG)
-            .border({ width: 1, color: PaseoColors.WARNING_BORDER })
-            .borderRadius(5)
-            .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Text(ws.getDisplayName())
+              .fontSize(PaseoType.BODY_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .lineHeight(19)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            if (ws.getStateBucket() === 'needs_input') {
+              Text(ws.pendingPermissionCount > 0 ? `待审批 ${ws.pendingPermissionCount}` : '待处理')
+                .fontSize(10)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+                .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .flexShrink(0)
+            } else if (ws.getStateBucket() === 'running') {
+              Text(`${Math.max(1, ws.runningCount)} 运行`)
+                .fontSize(10)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+                .backgroundColor(PaseoColors.ACCENT_SOFT)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .flexShrink(0)
+            } else if (ws.getStateBucket() === 'waiting') {
+              Text('等待中')
+                .fontSize(10)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+                .backgroundColor(PaseoColors.ACCENT_SOFT)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .flexShrink(0)
+            } else if (ws.getStateBucket() === 'failed') {
+              Text('出错')
+                .fontSize(10)
+                .fontColor(PaseoColors.DANGER_TEXT)
+                .backgroundColor(PaseoColors.DANGER_BG)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .flexShrink(0)
+            } else if (ws.getStateBucket() === 'attention') {
+              Text('已完成')
+                .fontSize(10)
+                .fontColor(PaseoColors.SUCCESS_TEXT)
+                .backgroundColor(PaseoColors.SUCCESS_BG)
+                .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 0.5, bottom: 0.5 })
+                .flexShrink(0)
+            }
+          }
+          .width('100%')
+
+          if (ws.primaryAgentTitle.length > 0 && ws.primaryAgentTitle !== ws.getDisplayName()) {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.rectangle_stack'))
+                .fontSize(10)
+                .fontColor([PaseoColors.TEXT_SUBTLE])
+              Text(ws.primaryAgentTitle)
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_SECONDARY)
+                .lineHeight(15)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+            .width('100%')
+          }
+
+          Row({ space: 6 }) {
+            Text(ws.projectDisplayName.length > 0 ? ws.projectDisplayName : ws.workspaceDirectory)
+              .fontSize(PaseoType.MICRO)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: 112 })
+
+            if (ws.branch.length > 0) {
+              Text(ws.branch)
+                .fontSize(10)
+                .fontColor(PaseoColors.TEAL_TEXT)
+                .backgroundColor(PaseoColors.TEAL_BG)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 0.5, bottom: 0.5 })
+                .maxLines(1)
+                .constraintSize({ maxWidth: 84 })
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+
+            if (ws.agentCount > 1) {
+              Text(`${ws.agentCount}标签`)
+                .fontSize(10)
+                .fontColor(PaseoColors.TEXT_SUBTLE)
+                .flexShrink(0)
+            }
+
+            Text(formatRelativeTime(ws.activityAt))
+              .fontSize(10)
+              .fontColor(PaseoColors.TEXT_SUBTLE)
+              .flexShrink(0)
+          }
+          .width('100%')
         }
-
-        Text(ws.getDisplayName())
-          .fontSize(PaseoType.BODY)
-          .fontWeight(ws.getStateBucket() !== 'done' ? FontWeight.Medium : FontWeight.Normal)
-          .fontColor(PaseoColors.TEXT_PRIMARY)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-
-        if (ws.getStateBucket() === 'needs_input') {
-          Text(ws.pendingPermissionCount > 0 ? `待审批 ${ws.pendingPermissionCount}` : '待处理')
-            .fontSize(10)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(PaseoColors.WARNING_CHIP_TEXT)
-            .backgroundColor(PaseoColors.WARNING_CHIP_BG)
-            .borderRadius(6)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-        } else if (ws.getStateBucket() === 'running') {
-          Text(`${Math.max(1, ws.runningCount)} 运行中`)
-            .fontSize(10)
-            .fontColor(PaseoColors.ACCENT_TEXT)
-            .backgroundColor(PaseoColors.ACCENT_SOFT)
-            .borderRadius(6)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-        } else if (ws.getStateBucket() === 'waiting') {
-          Text('等待中')
-            .fontSize(10)
-            .fontColor(PaseoColors.ACCENT_TEXT)
-            .backgroundColor(PaseoColors.ACCENT_SOFT)
-            .borderRadius(6)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-        } else if (ws.getStateBucket() === 'failed') {
-          Text('出错')
-            .fontSize(10)
-            .fontColor(PaseoColors.DANGER_TEXT)
-            .backgroundColor(PaseoColors.DANGER_BG)
-            .borderRadius(6)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-        } else if (ws.getStateBucket() === 'attention') {
-          Text('已完成')
-            .fontSize(10)
-            .fontColor(PaseoColors.SUCCESS_TEXT)
-            .backgroundColor(PaseoColors.SUCCESS_BG)
-            .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
-            .borderRadius(6)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-        }
-
-        Row() {
-          SymbolGlyph($r('sys.symbol.more'))
-            .fontSize(16)
-            .fontColor([PaseoColors.TEXT_MUTED])
-        }
-        .width(34)
-        .height(34)
-        .justifyContent(FlexAlign.Center)
-        .borderRadius(PaseoRadius.SM)
-        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-        .onClick(() => {
-          this.openWorkspaceActions(ws);
-        })
-      }
-      .width('100%')
-
-      Row({ space: 6 }) {
-        Text(ws.projectDisplayName.length > 0 ? ws.projectDisplayName : ws.workspaceDirectory)
-          .fontSize(PaseoType.CAPTION)
-          .fontColor(PaseoColors.TEXT_MUTED)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-
-        if (ws.branch.length > 0) {
-          Text(ws.branch)
-            .fontSize(10)
-            .fontColor(PaseoColors.TEAL_TEXT)
-            .backgroundColor(PaseoColors.TEAL_BG)
-            .borderRadius(5)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .maxLines(1)
-        }
-
-        Text(formatRelativeTime(ws.activityAt))
-          .fontSize(PaseoType.MICRO)
-          .fontColor(PaseoColors.TEXT_SUBTLE)
-      }
-      .width('100%')
-
-      Row({ space: 8 }) {
-        Row({ space: 5 }) {
-          SymbolGlyph($r('sys.symbol.rectangle_stack'))
-            .fontSize(12)
-            .fontColor([PaseoColors.TEXT_SUBTLE])
-          Text(
-            ws.primaryAgentTitle.length > 0
-              ? (ws.agentCount > 1 ? `${ws.primaryAgentTitle}（共 ${ws.agentCount} 个标签）` : ws.primaryAgentTitle)
-              : '暂无活跃标签'
-          )
-            .fontSize(PaseoType.CAPTION)
-            .fontColor(PaseoColors.TEXT_SECONDARY)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-        }
+        .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.plus_square_on_square'))
-            .fontSize(12)
-            .fontColor([PaseoColors.TEXT_PRIMARY])
-          Text('新标签')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PaseoColors.TEXT_PRIMARY)
+        Row({ space: 8 }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.plus_square_on_square'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_SECONDARY])
+          }
+          .width(32)
+          .height(32)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .accessibilityText('在当前会话中新建标签')
+          .responseRegion({ x: -3, y: -6, width: 38, height: 44 })
+          .onClick(() => {
+            this.openNewTabModal(ws);
+          })
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.more'))
+              .fontSize(15)
+              .fontColor([PaseoColors.TEXT_MUTED])
+          }
+          .width(32)
+          .height(32)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(PaseoRadius.SM)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .accessibilityText('更多会话操作')
+          .responseRegion({ x: -3, y: -6, width: 38, height: 44 })
+          .onClick(() => {
+            this.openWorkspaceActions(ws);
+          })
         }
-        .height(30)
-        .padding({ left: 9, right: 9 })
-        .borderRadius(PaseoRadius.SM)
-        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-        .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-        .onClick(() => {
-          this.openNewTabModal(ws);
-        })
+        .flexShrink(0)
       }
       .width('100%')
+      .constraintSize({ minHeight: 54 })
+      .padding({ left: 12, right: 8, top: 8, bottom: 8 })
+      .alignItems(VerticalAlign.Center)
+
+      if (isGrouped && !isLast) {
+        Divider()
+          .color(PaseoColors.BORDER_SUBTLE)
+          .strokeWidth(0.5)
+          .margin({ left: 35 })
+      }
     }
     .width('100%')
-    .padding(14)
-    .borderRadius(PaseoRadius.LG)
+    .borderRadius(isGrouped ? {
+      topLeft: isFirst ? PaseoRadius.MD : 0,
+      topRight: isFirst ? PaseoRadius.MD : 0,
+      bottomLeft: isLast ? PaseoRadius.MD : 0,
+      bottomRight: isLast ? PaseoRadius.MD : 0
+    } : PaseoRadius.MD)
     .backgroundColor(ws.pendingPermissionCount > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
-    .border({
+    .stateStyles({
+      normal: {
+        .backgroundColor(ws.pendingPermissionCount > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+      },
+      pressed: {
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+      }
+    })
+    .border(isGrouped ? {
+      width: {
+        left: 1,
+        right: 1,
+        top: isFirst ? 1 : 0,
+        bottom: isLast ? 1 : 0
+      },
+      color: PaseoColors.BORDER_SUBTLE
+    } : {
       width: 1,
-      color: ws.pendingPermissionCount > 0
-        ? PaseoColors.WARNING_BORDER
-        : (ws.isPinned() ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE)
+      color: ws.pendingPermissionCount > 0 ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_SUBTLE
     })
     .onClick(() => {
       this.openWorkspacePrimary(ws);
+    })
+  }
+
+  @Builder
+  private pinnedAgentItem(item: AgentSummary, isFirst: boolean, isLast: boolean, isGrouped: boolean) {
+    Column({ space: 0 }) {
+      Row({ space: 10 }) {
+        SessionStatusIndicator({
+          bucket: item.deriveStateBucket(),
+          indicatorSize: 13
+        })
+
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Text(this.getAgentCardPrimaryTitle(item))
+              .fontSize(PaseoType.BODY_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .lineHeight(19)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            if (item.deriveStateBucket() === 'needs_input') {
+              Text(item.pendingPermissions.length > 0 ? `待审批 ${item.pendingPermissions.length}` : '待处理')
+                .fontSize(10)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(PaseoColors.WARNING_CHIP_TEXT)
+                .backgroundColor(PaseoColors.WARNING_CHIP_BG)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .flexShrink(0)
+            } else if (item.deriveStateBucket() === 'running') {
+              Text('运行中')
+                .fontSize(10)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+                .backgroundColor(PaseoColors.ACCENT_SOFT)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .flexShrink(0)
+            } else if (item.deriveStateBucket() === 'waiting') {
+              Text('等待中')
+                .fontSize(10)
+                .fontColor(PaseoColors.ACCENT_TEXT)
+                .backgroundColor(PaseoColors.ACCENT_SOFT)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .flexShrink(0)
+            } else if (item.deriveStateBucket() === 'failed') {
+              Text('出错')
+                .fontSize(10)
+                .fontColor(PaseoColors.DANGER_TEXT)
+                .backgroundColor(PaseoColors.DANGER_BG)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .flexShrink(0)
+            } else if (item.deriveStateBucket() === 'attention') {
+              Text('已完成')
+                .fontSize(10)
+                .fontColor(PaseoColors.SUCCESS_TEXT)
+                .backgroundColor(PaseoColors.SUCCESS_BG)
+                .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 0.5, bottom: 0.5 })
+                .flexShrink(0)
+            }
+          }
+          .width('100%')
+
+          if (this.getAgentCardTabSubtitle(item).length > 0) {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.rectangle_stack'))
+                .fontSize(10)
+                .fontColor([PaseoColors.TEXT_SUBTLE])
+              Text(this.getAgentCardTabSubtitle(item))
+                .fontSize(PaseoType.MICRO)
+                .fontColor(PaseoColors.TEXT_SECONDARY)
+                .lineHeight(15)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+            .width('100%')
+          }
+
+          Row({ space: 6 }) {
+            Text(this.getAgentProjectLabel(item))
+              .fontSize(PaseoType.MICRO)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: 108 })
+
+            if (this.getAgentBranchLabel(item).length > 0) {
+              Text(this.getAgentBranchLabel(item))
+                .fontSize(10)
+                .fontColor(PaseoColors.TEAL_TEXT)
+                .backgroundColor(PaseoColors.TEAL_BG)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 0.5, bottom: 0.5 })
+                .maxLines(1)
+                .constraintSize({ maxWidth: 78 })
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+
+            if (item.provider.length > 0) {
+              Text(item.provider)
+                .fontSize(10)
+                .fontColor(PaseoColors.TEXT_SECONDARY)
+                .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+                .borderRadius(4)
+                .padding({ left: 5, right: 5, top: 0.5, bottom: 0.5 })
+                .flexShrink(0)
+            }
+
+            Text(formatRelativeTime(item.updatedAt))
+              .fontSize(10)
+              .fontColor(PaseoColors.TEXT_SUBTLE)
+              .flexShrink(0)
+          }
+          .width('100%')
+
+          if (item.lastError.length > 0) {
+            Text(item.lastError)
+              .fontSize(10)
+              .fontColor(PaseoColors.DANGER_TEXT)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.more'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_MUTED])
+        }
+        .width(32)
+        .height(32)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.SM)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .accessibilityText('更多标签操作')
+        .responseRegion({ x: -4, y: -6, width: 40, height: 44 })
+        .flexShrink(0)
+        .onClick(() => {
+          this.openAgentActions(item);
+        })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 54 })
+      .padding({ left: 12, right: 8, top: 8, bottom: 8 })
+      .alignItems(VerticalAlign.Center)
+
+      if (isGrouped && !isLast) {
+        Divider()
+          .color(PaseoColors.BORDER_SUBTLE)
+          .strokeWidth(0.5)
+          .margin({ left: 35 })
+      }
+    }
+    .width('100%')
+    .borderRadius(isGrouped ? {
+      topLeft: isFirst ? PaseoRadius.MD : 0,
+      topRight: isFirst ? PaseoRadius.MD : 0,
+      bottomLeft: isLast ? PaseoRadius.MD : 0,
+      bottomRight: isLast ? PaseoRadius.MD : 0
+    } : PaseoRadius.MD)
+    .backgroundColor(item.pendingPermissions.length > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+    .stateStyles({
+      normal: {
+        .backgroundColor(item.pendingPermissions.length > 0 ? PaseoColors.WARNING_BG : PaseoColors.BG_CARD)
+      },
+      pressed: {
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+      }
+    })
+    .border(isGrouped ? {
+      width: {
+        left: 1,
+        right: 1,
+        top: isFirst ? 1 : 0,
+        bottom: isLast ? 1 : 0
+      },
+      color: PaseoColors.BORDER_SUBTLE
+    } : {
+      width: 1,
+      color: item.pendingPermissions.length > 0 ? PaseoColors.WARNING_BORDER : PaseoColors.BORDER_SUBTLE
+    })
+    .onClick(() => {
+      this.openChatById(item.id, this.getAgentCardPrimaryTitle(item));
     })
   }
 
@@ -6728,20 +6962,52 @@ struct Index {
               .height('100%')
               .justifyContent(FlexAlign.Center)
             } else {
-              List({ space: 10 }) {
-                ForEach(this.getPinnedWorkspaces(), (ws: WorkspaceSummary) => {
+              List({ space: this.getGridColumns() === 1 ? 0 : 8 }) {
+                if (this.getPinnedWorkspaces().length > 0 && this.getPinnedAgents().length > 0) {
                   ListItem() {
-                    this.workspaceCard(ws)
+                    Text(`置顶会话 (${this.getPinnedWorkspaces().length})`)
+                      .fontSize(PaseoType.MICRO)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(PaseoColors.TEXT_SUBTLE)
+                      .padding({ left: 4, top: 2, bottom: 6 })
+                      .width('100%')
                   }
-                }, (ws: WorkspaceSummary) => `pin_ws_${ws.id}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.status}_${ws.waitingOn}_${ws.activityAt}_${ws.agentCount}_${ws.primaryAgentId}`)
+                }
 
-                ForEach(this.getPinnedAgents(), (ag: AgentSummary) => {
+                ForEach(this.getPinnedWorkspaces(), (ws: WorkspaceSummary, index: number) => {
                   ListItem() {
-                    this.agentCard(ag)
+                    this.pinnedWorkspaceItem(
+                      ws,
+                      index === 0,
+                      index === this.getPinnedWorkspaces().length - 1,
+                      this.getGridColumns() === 1
+                    )
                   }
-                }, (ag: AgentSummary) => `pin_ag_${ag.id}_${this.getAgentWorkspaceName(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.updatedAt}`)
+                }, (ws: WorkspaceSummary, index: number) => `pin_ws_${ws.id}_${index === 0 ? 'f' : ''}_${index === this.getPinnedWorkspaces().length - 1 ? 'l' : ''}_${ws.title}_${ws.name}_${ws.branch}_${ws.pinnedAt}_${ws.runningCount}_${ws.pendingPermissionCount}_${ws.status}_${ws.waitingOn}_${ws.activityAt}_${ws.agentCount}_${ws.primaryAgentId}_${ws.primaryAgentTitle}`)
+
+                if (this.getPinnedWorkspaces().length > 0 && this.getPinnedAgents().length > 0) {
+                  ListItem() {
+                    Text(`置顶标签 (${this.getPinnedAgents().length})`)
+                      .fontSize(PaseoType.MICRO)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(PaseoColors.TEXT_SUBTLE)
+                      .padding({ left: 4, top: 12, bottom: 6 })
+                      .width('100%')
+                  }
+                }
+
+                ForEach(this.getPinnedAgents(), (ag: AgentSummary, index: number) => {
+                  ListItem() {
+                    this.pinnedAgentItem(
+                      ag,
+                      index === 0,
+                      index === this.getPinnedAgents().length - 1,
+                      this.getGridColumns() === 1
+                    )
+                  }
+                }, (ag: AgentSummary, index: number) => `pin_ag_${ag.id}_${index === 0 ? 'f' : ''}_${index === this.getPinnedAgents().length - 1 ? 'l' : ''}_${this.getAgentWorkspaceName(ag)}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.updatedAt}`)
               }
-              .lanes(this.getGridColumns(), 10)
+              .lanes(this.getGridColumns(), this.getGridColumns() === 1 ? 0 : 8)
               .width('100%')
               .height('100%')
               .padding({
