@@ -149,7 +149,9 @@ struct Index {
   @State archivingWorkspaceIds: Array<string> = [];
   @State removingProjectIds: Array<string> = [];
   @State archiveUndoWorkspaceId: string = '';
+  @State archiveUndoAgentId: string = '';
   @State archiveUndoTitle: string = '';
+  @State closingAgentIds: Array<string> = [];
   private isUndoingArchive: boolean = false;
   private archiveUndoTimer: number = -1;
 
@@ -558,16 +560,101 @@ struct Index {
   private dismissArchiveUndo(): void {
     this.clearArchiveUndoTimer();
     this.archiveUndoWorkspaceId = '';
+    this.archiveUndoAgentId = '';
     this.archiveUndoTitle = '';
   }
 
   private showArchiveUndoBar(ws: WorkspaceSummary): void {
     this.clearArchiveUndoTimer();
     this.archiveUndoWorkspaceId = ws.id;
+    this.archiveUndoAgentId = '';
     this.archiveUndoTitle = ws.getDisplayName();
     this.archiveUndoTimer = setTimeout(() => {
       this.dismissArchiveUndo();
     }, 7000);
+  }
+
+  private showCloseAgentUndoBar(ag: AgentSummary): void {
+    this.clearArchiveUndoTimer();
+    this.archiveUndoWorkspaceId = '';
+    this.archiveUndoAgentId = ag.id;
+    this.archiveUndoTitle = ag.getDisplayTitle();
+    this.archiveUndoTimer = setTimeout(() => {
+      this.dismissArchiveUndo();
+    }, 7000);
+  }
+
+  private isAgentClosing(agentId: string): boolean {
+    return this.closingAgentIds.indexOf(agentId) >= 0;
+  }
+
+  private markAgentClosing(agentId: string, closing: boolean): void {
+    const next: Array<string> = [];
+    for (let i = 0; i < this.closingAgentIds.length; i++) {
+      if (this.closingAgentIds[i] !== agentId) {
+        next.push(this.closingAgentIds[i]);
+      }
+    }
+    if (closing) {
+      next.push(agentId);
+    }
+    this.closingAgentIds = next;
+  }
+
+  private closeAgentFromList(ag: AgentSummary): void {
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    if (this.isAgentClosing(ag.id)) {
+      return;
+    }
+    const isRunning = ag.status === 'running' || ag.status === 'initializing';
+    if (isRunning) {
+      try {
+        this.getUIContext().showAlertDialog({
+          title: '关闭运行中的标签？',
+          message: `「${ag.getDisplayTitle()}」正在运行中，关闭将归档该标签并停止当前任务。`,
+          autoCancel: true,
+          primaryButton: {
+            value: '取消',
+            fontColor: PaseoColors.TEXT_SECONDARY,
+            action: () => {}
+          },
+          secondaryButton: {
+            value: '关闭标签',
+            fontColor: PaseoColors.DANGER,
+            action: () => {
+              this.performCloseAgentFromList(ag);
+            }
+          }
+        });
+      } catch (_e) {
+        this.performCloseAgentFromList(ag);
+      }
+      return;
+    }
+    this.performCloseAgentFromList(ag);
+  }
+
+  private performCloseAgentFromList(ag: AgentSummary): void {
+    if (this.isAgentClosing(ag.id)) {
+      return;
+    }
+    this.markAgentClosing(ag.id, true);
+    this.client.archiveAgent(ag.id)
+      .then(() => {
+        this.markAgentClosing(ag.id, false);
+        if (this.client.isUnarchiveAgentSupported()) {
+          this.showCloseAgentUndoBar(ag);
+        } else {
+          this.showToast(`已关闭标签「${ag.getDisplayTitle()}」`);
+        }
+      })
+      .catch((err: Error) => {
+        this.markAgentClosing(ag.id, false);
+        this.showToast(`关闭标签失败：${err.message}`);
+      });
   }
 
   private isWorkspaceArchiving(wsId: string): boolean {
@@ -882,20 +969,33 @@ struct Index {
 
   private undoLastArchive(): void {
     const wsId = this.archiveUndoWorkspaceId;
-    if (wsId.length === 0 || this.isUndoingArchive) {
+    const agId = this.archiveUndoAgentId;
+    if ((wsId.length === 0 && agId.length === 0) || this.isUndoingArchive) {
       return;
     }
     this.dismissArchiveUndo();
     this.isUndoingArchive = true;
-    this.client.undoArchiveWorkspace(wsId)
-      .then(() => {
-        this.isUndoingArchive = false;
-        this.showToast('已恢复归档的会话');
-      })
-      .catch((err: Error) => {
-        this.isUndoingArchive = false;
-        this.showToast(`撤销归档失败：${err.message}`);
-      });
+    if (wsId.length > 0) {
+      this.client.undoArchiveWorkspace(wsId)
+        .then(() => {
+          this.isUndoingArchive = false;
+          this.showToast('已恢复归档的会话');
+        })
+        .catch((err: Error) => {
+          this.isUndoingArchive = false;
+          this.showToast(`撤销归档失败：${err.message}`);
+        });
+    } else {
+      this.client.unarchiveAgent(agId)
+        .then(() => {
+          this.isUndoingArchive = false;
+          this.showToast('已恢复关闭的标签');
+        })
+        .catch((err: Error) => {
+          this.isUndoingArchive = false;
+          this.showToast(`恢复标签失败：${err.message}`);
+        });
+    }
   }
 
   private getActiveProfile(): NativeHostProfile | null {
@@ -1005,6 +1105,7 @@ struct Index {
     this.exitArchivedMultiSelect();
     this.dismissArchiveUndo();
     this.archivingWorkspaceIds = [];
+    this.closingAgentIds = [];
     this.removingProjectIds = [];
     this.isUndoingArchive = false;
     this.hasAutoExpandedFirst = false;
@@ -5584,6 +5685,33 @@ struct Index {
                 this.togglePinAgent(agId);
               }
             })
+
+            Row({ space: 10 }) {
+              SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                .fontSize(17)
+                .fontColor([PaseoColors.DANGER_TEXT])
+              Text('关闭标签')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.DANGER_TEXT)
+                .layoutWeight(1)
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(14)
+                .fontColor([PaseoColors.DANGER_TEXT])
+            }
+            .width('100%')
+            .height(46)
+            .padding({ left: 14, right: 14 })
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.DANGER_BG)
+            .border({ width: 1, color: PaseoColors.DANGER_BORDER })
+            .onClick(() => {
+              const ag = this.actionAgent;
+              this.closeHomeSheet();
+              if (ag) {
+                this.closeAgentFromList(ag);
+              }
+            })
           }
         }
         .width('100%')
@@ -7375,13 +7503,15 @@ struct Index {
         }
       })
 
-      if (this.archiveUndoWorkspaceId.length > 0) {
+      if (this.archiveUndoWorkspaceId.length > 0 || this.archiveUndoAgentId.length > 0) {
         Row({ space: 10 }) {
-          SymbolGlyph($r('sys.symbol.archivebox_fill'))
+          SymbolGlyph(this.archiveUndoWorkspaceId.length > 0 ? $r('sys.symbol.archivebox_fill') : $r('sys.symbol.xmark_circle_fill'))
             .fontSize(18)
             .fontColor([PaseoColors.ACCENT_TEXT])
 
-          Text(`已归档「${this.archiveUndoTitle}」`)
+          Text(this.archiveUndoWorkspaceId.length > 0
+            ? `已归档「${this.archiveUndoTitle}」`
+            : `已关闭标签「${this.archiveUndoTitle}」`)
             .fontSize(PaseoType.BODY_SM)
             .fontColor(PaseoColors.TEXT_PRIMARY)
             .layoutWeight(1)

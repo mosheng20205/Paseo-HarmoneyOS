@@ -500,6 +500,7 @@ export class PaseoNativeClient {
   private serverSupportsProviderOptionControls: boolean = false;
   private serverSupportsAgentConfigApply: boolean = false;
   private serverSupportsBackgroundWorkspaces: boolean = false;
+  private serverSupportsUnarchiveAgent: boolean = false;
   private botChangeSubId: string = '';
   private botRefreshTimer: number = -1;
   private agentTokenRates: Map<string, AgentTokenRateCache> = new Map<string, AgentTokenRateCache>();
@@ -1014,6 +1015,7 @@ export class PaseoNativeClient {
     this.serverSupportsProviderOptionControls = false;
     this.serverSupportsAgentConfigApply = false;
     this.serverSupportsBackgroundWorkspaces = false;
+    this.serverSupportsUnarchiveAgent = false;
     this.isProbingLatency = false;
     this.emitLatencyChanged();
     this.clearReconnectTimer();
@@ -1777,6 +1779,7 @@ export class PaseoNativeClient {
     this.serverSupportsProviderOptionControls = JsonHelper.bool(featuresRec, 'providerOptionControls', false);
     this.serverSupportsAgentConfigApply = JsonHelper.bool(featuresRec, 'agentConfigApply', false);
     this.serverSupportsBackgroundWorkspaces = JsonHelper.bool(featuresRec, 'backgroundWorkspaces', false);
+    this.serverSupportsUnarchiveAgent = JsonHelper.bool(featuresRec, 'unarchiveAgent', false);
     this.reconnectAttempt = 0;
     this.helloSentAt = 0;
     this.startHeartbeat();
@@ -2287,9 +2290,18 @@ export class PaseoNativeClient {
     }
     if (msgType === 'agent_deleted' && payload) {
       const agentId = JsonHelper.str(payload, 'agentId');
+      this.runningAgentIds.delete(agentId);
       if (agentId.length > 0 && this.agentsMap.has(agentId)) {
         this.agentsMap.delete(agentId);
         this.scheduleDirectoryChanged();
+      }
+      return;
+    }
+    if (msgType === 'agent_archived' && payload) {
+      const agentId = JsonHelper.str(payload, 'agentId');
+      const archivedAt = JsonHelper.str(payload, 'archivedAt');
+      if (agentId.length > 0) {
+        this.applyAgentArchivedLocally(agentId, archivedAt.length > 0 ? archivedAt : new Date().toISOString(), false);
       }
       return;
     }
@@ -3971,6 +3983,96 @@ export class PaseoNativeClient {
       this.emitAllDirectoryChanged();
     }
     return trimmed;
+  }
+
+  public isUnarchiveAgentSupported(): boolean {
+    return this.serverSupportsUnarchiveAgent;
+  }
+
+  private applyAgentArchivedLocally(agentId: string, archivedAt: string, immediateEmit: boolean): void {
+    this.runningAgentIds.delete(agentId);
+    if (this.activeSubscribedAgentId === agentId) {
+      this.activeSubscribedAgentId = '';
+    }
+    const existing = this.agentsMap.get(agentId);
+    if (existing) {
+      const nextAg = existing.clone();
+      nextAg.archivedAt = archivedAt;
+      nextAg.requiresAttention = false;
+      nextAg.attentionReason = '';
+      nextAg.pendingPermissions = [];
+      if (nextAg.status === 'running' || nextAg.status === 'initializing') {
+        nextAg.status = 'closed';
+      }
+      this.agentsMap.set(agentId, nextAg);
+      if (immediateEmit) {
+        this.emitAllDirectoryChanged();
+      } else {
+        this.scheduleDirectoryChanged();
+      }
+    }
+  }
+
+  /**
+   * 关闭/归档指定标签（Agent Tab）：走 Paseo 官方 archive_agent_request 协议。
+   */
+  public async archiveAgent(agentId: string): Promise<string> {
+    if (agentId.trim().length === 0) {
+      throw new Error('无效的标签 ID');
+    }
+    const reqId = this.nextRequestId('agarc');
+    const reqObj: Record<string, Object> = {
+      'type': 'archive_agent_request',
+      'agentId': agentId,
+      'requestId': reqId
+    };
+    const payload = await this.sendRpc(reqId, 'agent_archived', reqObj, 60000);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const archivedAt = JsonHelper.str(payload, 'archivedAt');
+    const resolvedArchivedAt = archivedAt.length > 0 ? archivedAt : new Date().toISOString();
+    this.applyAgentArchivedLocally(agentId, resolvedArchivedAt, true);
+    return resolvedArchivedAt;
+  }
+
+  /**
+   * 撤销关闭标签（恢复已归档的 Agent Tab）：走 Paseo 官方 agent.unarchive.request 协议（Daemon v0.23.0+）。
+   */
+  public async unarchiveAgent(agentId: string): Promise<void> {
+    if (agentId.trim().length === 0) {
+      throw new Error('无效的标签 ID');
+    }
+    if (!this.serverSupportsUnarchiveAgent) {
+      throw new Error('当前主机版本暂不支持撤销关闭标签');
+    }
+    const reqId = this.nextRequestId('agunarc');
+    const reqObj: Record<string, Object> = {
+      'type': 'agent.unarchive.request',
+      'agentId': agentId,
+      'requestId': reqId
+    };
+    const payload = await this.sendRpc(reqId, 'agent.unarchive.response', reqObj, 60000);
+    const errText = JsonHelper.str(payload, 'error');
+    if (errText.length > 0) {
+      throw new Error(errText);
+    }
+    const existing = this.agentsMap.get(agentId);
+    if (existing) {
+      const nextAg = existing.clone();
+      nextAg.archivedAt = '';
+      this.agentsMap.set(agentId, nextAg);
+      this.emitAllDirectoryChanged();
+    }
+    try {
+      await Promise.all([
+        this.fetchAgents(false, false),
+        this.fetchWorkspaces(false, false)
+      ]);
+      this.emitAllDirectoryChanged();
+    } catch (_syncErr) {
+    }
   }
 
   /**
@@ -5857,14 +5959,14 @@ export class PaseoNativeClient {
           }
           const wasRunning = (prev !== undefined && (prev.status === 'running' || prev.status === 'initializing')) ||
             this.runningAgentIds.has(agent.id);
-          if (!agent.background && (agent.status === 'running' || agent.status === 'initializing')) {
+          if (!agent.background && agent.archivedAt.length === 0 && (agent.status === 'running' || agent.status === 'initializing')) {
             this.runningAgentIds.add(agent.id);
           } else {
             this.runningAgentIds.delete(agent.id);
           }
           this.agentsMap.set(agent.id, agent);
           this.scheduleDirectoryChanged();
-          if (agent.background) {
+          if (agent.background || agent.archivedAt.length > 0) {
             return;
           }
           const inForeground = AppStorage.get<boolean>('paseo_in_foreground') ?? true;

@@ -198,10 +198,16 @@ export struct NativeChatPage {
   @State showAttachMenu: boolean = false;
   @State selectedProviderId: string = '';
 
-  // 会话/标签重命名状态
+  // 会话/标签重命名与关闭状态
   @State renameWorkspaceDraft: string = '';
   @State renameAgentDraft: string = '';
-  @State isRenamingItem: boolean = false;
+  @State isRenamingWorkspace: boolean = false;
+  @State isRenamingAgent: boolean = false;
+  @State closingAgentId: string = '';
+  @State closedTabUndoAgentId: string = '';
+  @State closedTabUndoTitle: string = '';
+  private isUndoingCloseTab: boolean = false;
+  private closedTabUndoTimer: number = -1;
 
   // 会话内新建标签 / 新建独立会话表单状态
   @State createProviderId: string = 'claude';
@@ -361,6 +367,7 @@ export struct NativeChatPage {
       clearTimeout(this.promptSuggestionCopyTimer);
       this.promptSuggestionCopyTimer = -1;
     }
+    this.clearClosedTabUndoTimer();
     this.clearRevealedTimestamp();
     this.stopSpeedRefreshLoop();
     if (AppStorage.get<string>(APP_STORAGE_CURRENT_VIEWING_AGENT_ID) === this.currentAgentId) {
@@ -2345,13 +2352,14 @@ export struct NativeChatPage {
     this.renameWorkspaceDraft = (this.currentWorkspace && (this.currentWorkspace.hasExplicitTitle() || this.currentWorkspace.getDisplayName() !== '新会话'))
       ? this.currentWorkspace.getDisplayName()
       : '';
-    this.renameAgentDraft = this.agent ? this.agent.getDisplayTitle() : '';
-    this.isRenamingItem = false;
+    this.renameAgentDraft = this.agent ? this.agent.title.trim() : '';
+    this.isRenamingWorkspace = false;
+    this.isRenamingAgent = false;
     this.openBottomSheet('chat_more');
   }
 
   private submitRenameCurrentWorkspace(clearTitle: boolean = false): void {
-    if (!this.currentWorkspace || this.isRenamingItem) {
+    if (!this.currentWorkspace || this.isRenamingWorkspace) {
       return;
     }
     const nextTitle = clearTitle ? '' : this.renameWorkspaceDraft.trim();
@@ -2359,22 +2367,24 @@ export struct NativeChatPage {
       this.showToast('请输入会话名称');
       return;
     }
-    this.isRenamingItem = true;
+    this.isRenamingWorkspace = true;
     this.client.renameWorkspace(this.currentWorkspace.id, nextTitle)
       .then(() => {
-        this.isRenamingItem = false;
+        this.isRenamingWorkspace = false;
         this.refreshWorkspaceAndSiblings();
-        this.renameWorkspaceDraft = this.getSessionDisplayName();
+        this.renameWorkspaceDraft = (this.currentWorkspace && (this.currentWorkspace.hasExplicitTitle() || this.currentWorkspace.getDisplayName() !== '新会话'))
+          ? this.currentWorkspace.getDisplayName()
+          : '';
         this.showToast(clearTitle ? '已恢复自动命名' : '会话已重命名');
       })
       .catch((err: Error) => {
-        this.isRenamingItem = false;
+        this.isRenamingWorkspace = false;
         this.showToast(`重命名会话失败：${err.message}`);
       });
   }
 
   private submitRenameCurrentAgent(): void {
-    if (!this.agent || this.isRenamingItem) {
+    if (!this.agent || this.isRenamingAgent) {
       return;
     }
     const nextName = this.renameAgentDraft.trim();
@@ -2382,10 +2392,10 @@ export struct NativeChatPage {
       this.showToast('请输入名称');
       return;
     }
-    this.isRenamingItem = true;
+    this.isRenamingAgent = true;
     this.client.renameAgent(this.agent.id, nextName)
       .then(() => {
-        this.isRenamingItem = false;
+        this.isRenamingAgent = false;
         const latestAgent = this.client.getCachedAgentById(this.currentAgentId);
         if (latestAgent) {
           this.agent = latestAgent;
@@ -2394,8 +2404,169 @@ export struct NativeChatPage {
         this.showToast(this.currentWorkspace ? '当前标签已重命名' : '会话已重命名');
       })
       .catch((err: Error) => {
-        this.isRenamingItem = false;
+        this.isRenamingAgent = false;
         this.showToast(`重命名失败：${err.message}`);
+      });
+  }
+
+  private clearClosedTabUndoTimer(): void {
+    if (this.closedTabUndoTimer !== -1) {
+      clearTimeout(this.closedTabUndoTimer);
+      this.closedTabUndoTimer = -1;
+    }
+  }
+
+  private dismissClosedTabUndo(): void {
+    this.clearClosedTabUndoTimer();
+    this.closedTabUndoAgentId = '';
+    this.closedTabUndoTitle = '';
+  }
+
+  private showClosedTabUndoBar(agentId: string, title: string): void {
+    this.clearClosedTabUndoTimer();
+    this.closedTabUndoAgentId = agentId;
+    this.closedTabUndoTitle = title;
+    this.closedTabUndoTimer = setTimeout(() => {
+      this.dismissClosedTabUndo();
+    }, 7000);
+  }
+
+  private getAgentCloseLabel(target: AgentSummary): string {
+    const t = target.title.trim();
+    if (t.length > 0) {
+      return t;
+    }
+    let idx = -1;
+    for (let i = 0; i < this.siblingAgents.length; i++) {
+      if (this.siblingAgents[i].id === target.id) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx >= 0) {
+      return this.getTabLabel(target, idx);
+    }
+    if (target.provider.length > 0) {
+      return target.provider;
+    }
+    return '未命名标签';
+  }
+
+  private requestCloseTab(target: AgentSummary | null): void {
+    if (!target || target.id.length === 0) {
+      return;
+    }
+    if (this.connStatus !== 'connected') {
+      this.showToast('请先连接到 Paseo 主机');
+      return;
+    }
+    if (this.closingAgentId.length > 0) {
+      return;
+    }
+    const isRunning = target.status === 'running' ||
+      target.status === 'initializing' ||
+      (target.id === this.currentAgentId && this.isAgentRunning());
+    if (isRunning) {
+      const label = this.getAgentCloseLabel(target);
+      try {
+        this.getUIContext().showAlertDialog({
+          title: '关闭运行中的标签？',
+          message: `「${label}」正在运行中，关闭将归档该标签并停止当前任务。`,
+          autoCancel: true,
+          primaryButton: {
+            value: '取消',
+            fontColor: PaseoColors.TEXT_SECONDARY,
+            action: () => {}
+          },
+          secondaryButton: {
+            value: '关闭标签',
+            fontColor: PaseoColors.DANGER,
+            action: () => {
+              this.performCloseTab(target);
+            }
+          }
+        });
+      } catch (_e) {
+        this.performCloseTab(target);
+      }
+      return;
+    }
+    this.performCloseTab(target);
+  }
+
+  private performCloseTab(target: AgentSummary): void {
+    const targetId = target.id;
+    if (targetId.length === 0 || this.closingAgentId.length > 0) {
+      return;
+    }
+    const targetLabel = this.getAgentCloseLabel(target);
+    const wasActive = targetId === this.currentAgentId;
+    let nextTabId = '';
+    if (wasActive) {
+      let currentIdx = -1;
+      const remaining: Array<AgentSummary> = [];
+      for (let i = 0; i < this.siblingAgents.length; i++) {
+        if (this.siblingAgents[i].id === targetId) {
+          currentIdx = i;
+        } else {
+          remaining.push(this.siblingAgents[i]);
+        }
+      }
+      if (remaining.length > 0) {
+        const pickIdx = currentIdx >= 0 ? Math.min(currentIdx, remaining.length - 1) : 0;
+        nextTabId = remaining[pickIdx].id;
+      }
+    }
+
+    this.closingAgentId = targetId;
+    this.client.archiveAgent(targetId)
+      .then(() => {
+        this.closingAgentId = '';
+        this.refreshWorkspaceAndSiblings();
+        if (wasActive) {
+          if (nextTabId.length > 0) {
+            this.switchToAgentId(nextTabId);
+            if (this.client.isUnarchiveAgentSupported()) {
+              this.showClosedTabUndoBar(targetId, targetLabel);
+            } else {
+              this.showToast(`已关闭标签「${targetLabel}」`);
+            }
+          } else {
+            this.closeBottomSheet();
+            this.showToast(`已关闭标签「${targetLabel}」`);
+            this.pathStack.pop();
+          }
+        } else {
+          if (this.client.isUnarchiveAgentSupported()) {
+            this.showClosedTabUndoBar(targetId, targetLabel);
+          } else {
+            this.showToast(`已关闭标签「${targetLabel}」`);
+          }
+        }
+      })
+      .catch((err: Error) => {
+        this.closingAgentId = '';
+        this.showToast(`关闭标签失败：${err.message}`);
+      });
+  }
+
+  private undoLastClosedTab(): void {
+    const agentId = this.closedTabUndoAgentId;
+    if (agentId.length === 0 || this.isUndoingCloseTab) {
+      return;
+    }
+    this.dismissClosedTabUndo();
+    this.isUndoingCloseTab = true;
+    this.client.unarchiveAgent(agentId)
+      .then(() => {
+        this.isUndoingCloseTab = false;
+        this.refreshWorkspaceAndSiblings();
+        this.switchToAgentId(agentId);
+        this.showToast('已恢复关闭的标签');
+      })
+      .catch((err: Error) => {
+        this.isUndoingCloseTab = false;
+        this.showToast(`恢复标签失败：${err.message}`);
       });
   }
 
@@ -4508,47 +4679,75 @@ export struct NativeChatPage {
         .width('100%')
 
         ForEach(this.siblingAgents, (ag: AgentSummary, idx: number) => {
-          Row({ space: 10 }) {
-            SessionStatusIndicator({
-              bucket: ag.deriveStateBucket(),
-              indicatorSize: 13
-            })
-            Column({ space: 3 }) {
-              Text(ag.title.trim().length > 0 ? ag.title.trim() : `标签 ${idx + 1}`)
-                .fontSize(PaseoType.BODY_SM)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(PaseoColors.TEXT_PRIMARY)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(`${ag.provider}${ag.model.length > 0 ? ' · ' + ag.model : ''} · ${formatRelativeTime(ag.updatedAt)}`)
-                .fontSize(11)
-                .fontColor(PaseoColors.TEXT_MUTED)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
+          Row({ space: 8 }) {
+            Row({ space: 10 }) {
+              SessionStatusIndicator({
+                bucket: ag.deriveStateBucket(),
+                indicatorSize: 13
+              })
+              Column({ space: 3 }) {
+                Text(ag.title.trim().length > 0 ? ag.title.trim() : `标签 ${idx + 1}`)
+                  .fontSize(PaseoType.BODY_SM)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(`${ag.provider}${ag.model.length > 0 ? ' · ' + ag.model : ''} · ${formatRelativeTime(ag.updatedAt)}`)
+                  .fontSize(11)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
 
-            if (ag.id === this.currentAgentId) {
-              Text('当前')
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(PaseoColors.SUCCESS_TEXT)
-                .backgroundColor(PaseoColors.SUCCESS_BG)
-                .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
-                .borderRadius(6)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              if (ag.id === this.currentAgentId) {
+                Text('当前')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.SUCCESS_TEXT)
+                  .backgroundColor(PaseoColors.SUCCESS_BG)
+                  .border({ width: 1, color: PaseoColors.SUCCESS_BORDER })
+                  .borderRadius(6)
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              }
             }
+            .layoutWeight(1)
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => {
+              this.switchToSiblingAgent(ag);
+            })
+
+            Row() {
+              if (this.closingAgentId === ag.id) {
+                LoadingProgress()
+                  .width(14)
+                  .height(14)
+                  .color(PaseoColors.DANGER_TEXT)
+              } else {
+                SymbolGlyph($r('sys.symbol.xmark'))
+                  .fontSize(13)
+                  .fontColor([PaseoColors.TEXT_MUTED])
+              }
+            }
+            .width(30)
+            .height(30)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(PaseoRadius.SM)
+            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+            .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
+            .enabled(this.closingAgentId.length === 0)
+            .accessibilityText('关闭标签')
+            .onClick(() => {
+              this.requestCloseTab(ag);
+            })
           }
           .width('100%')
-          .padding(13)
+          .padding({ left: 13, right: 10, top: 11, bottom: 11 })
           .borderRadius(PaseoRadius.MD)
           .backgroundColor(PaseoColors.BG_CARD)
           .border({ width: 1, color: ag.id === this.currentAgentId ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE })
-          .onClick(() => {
-            this.switchToSiblingAgent(ag);
-          })
-        }, (ag: AgentSummary) => `${ag.id}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.updatedAt}`)
+        }, (ag: AgentSummary) => `${ag.id}_${ag.title}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.updatedAt}_${this.closingAgentId === ag.id}`)
         }
         .width('100%')
         .padding({ left: 18, right: 18, top: 2, bottom: this.safeBottom + 24 })
@@ -5093,14 +5292,37 @@ export struct NativeChatPage {
       Scroll() {
         Column({ space: 14 }) {
 
-        // 1. 重命名当前会话（Workspace）
+        // 1. 重命名当前会话（Workspace 工作区名称）
         if (this.currentWorkspace) {
           Column({ space: 8 }) {
-            Text('重命名会话')
-              .fontSize(PaseoType.CAPTION)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.TEXT_MUTED)
-              .width('100%')
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text('重命名会话（工作区）')
+                  .fontSize(PaseoType.CAPTION)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                Text('显示在首页会话列表与顶部，不影响标签名')
+                  .fontSize(11)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              if (this.currentWorkspace.hasExplicitTitle()) {
+                Text('恢复自动')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.ACCENT_TEXT)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .borderRadius(PaseoRadius.SM)
+                  .backgroundColor(PaseoColors.ACCENT_SOFT)
+                  .onClick(() => {
+                    this.submitRenameCurrentWorkspace(true);
+                  })
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
 
             Row({ space: 8 }) {
               TextInput({ placeholder: '输入新会话名称...', text: this.renameWorkspaceDraft })
@@ -5116,14 +5338,14 @@ export struct NativeChatPage {
                   this.renameWorkspaceDraft = v;
                 })
 
-              Button(this.isRenamingItem ? '保存中' : '保存')
+              Button(this.isRenamingWorkspace ? '保存中' : '保存')
                 .height(42)
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#FFFFFF')
                 .backgroundColor(PaseoColors.ACCENT_BG)
                 .borderRadius(PaseoRadius.MD)
-                .enabled(!this.isRenamingItem)
+                .enabled(!this.isRenamingWorkspace)
                 .onClick(() => {
                   this.submitRenameCurrentWorkspace(false);
                 })
@@ -5137,14 +5359,22 @@ export struct NativeChatPage {
           .border({ width: 1, color: PaseoColors.BORDER_SUBTLE })
         }
 
-        // 2. 重命名当前标签（或独立会话）
+        // 2. 重命名当前标签（Agent Tab 名称，独立于工作区会话名）
         if (this.agent) {
           Column({ space: 8 }) {
-            Text(this.currentWorkspace ? '重命名当前标签' : '重命名会话')
-              .fontSize(PaseoType.CAPTION)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PaseoColors.TEXT_MUTED)
-              .width('100%')
+            Column({ space: 2 }) {
+              Text(this.currentWorkspace ? '重命名当前标签' : '重命名会话')
+                .fontSize(PaseoType.CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.TEXT_PRIMARY)
+              if (this.currentWorkspace) {
+                Text('仅修改当前标签页名称（顶部标签栏与标签列表）')
+                  .fontSize(11)
+                  .fontColor(PaseoColors.TEXT_MUTED)
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
 
             Row({ space: 8 }) {
               TextInput({ placeholder: '输入标签名称...', text: this.renameAgentDraft })
@@ -5160,14 +5390,14 @@ export struct NativeChatPage {
                   this.renameAgentDraft = v;
                 })
 
-              Button(this.isRenamingItem ? '保存中' : '保存')
+              Button(this.isRenamingAgent ? '保存中' : '保存')
                 .height(42)
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#FFFFFF')
                 .backgroundColor(PaseoColors.TEAL_BORDER)
                 .borderRadius(PaseoRadius.MD)
-                .enabled(!this.isRenamingItem)
+                .enabled(!this.isRenamingAgent)
                 .onClick(() => {
                   this.submitRenameCurrentAgent();
                 })
@@ -5466,6 +5696,34 @@ export struct NativeChatPage {
             this.closeBottomSheet();
             this.onOpenWebFallback(this.currentAgentId);
           })
+
+          if (this.agent && this.currentAgentId.length > 0) {
+            Row({ space: 10 }) {
+              SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                .fontSize(17)
+                .fontColor([PaseoColors.DANGER_TEXT])
+              Text('关闭当前标签')
+                .fontSize(PaseoType.BODY_SM)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PaseoColors.DANGER_TEXT)
+                .layoutWeight(1)
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(14)
+                .fontColor([PaseoColors.DANGER_TEXT])
+            }
+            .width('100%')
+            .height(44)
+            .padding({ left: 14, right: 14 })
+            .borderRadius(PaseoRadius.MD)
+            .backgroundColor(PaseoColors.DANGER_BG)
+            .border({ width: 1, color: PaseoColors.DANGER_BORDER })
+            .enabled(this.closingAgentId.length === 0)
+            .onClick(() => {
+              const target = this.agent;
+              this.closeBottomSheet();
+              this.requestCloseTab(target);
+            })
+          }
         }
         .width('100%')
         }
@@ -7289,7 +7547,7 @@ export struct NativeChatPage {
 
   build() {
     NavDestination() {
-      Stack() {
+      Stack({ alignContent: Alignment.Bottom }) {
         Column() {
           // 紧凑顶部导航区：默认单行主栏（最大化聊天阅读区），点击展开按钮按需显示标签栏与控制条
           Column({ space: 7 }) {
@@ -7390,31 +7648,59 @@ export struct NativeChatPage {
                 Scroll() {
                   Row({ space: 6 }) {
                     ForEach(this.siblingAgents, (ag: AgentSummary, idx: number) => {
-                      Row({ space: 6 }) {
-                        SessionStatusIndicator({
-                          bucket: ag.deriveStateBucket(),
-                          indicatorSize: 11
+                      Row({ space: 4 }) {
+                        Row({ space: 6 }) {
+                          SessionStatusIndicator({
+                            bucket: ag.deriveStateBucket(),
+                            indicatorSize: 11
+                          })
+                          Text(this.getTabLabel(ag, idx))
+                            .fontSize(12)
+                            .fontWeight(ag.id === this.currentAgentId ? FontWeight.Medium : FontWeight.Normal)
+                            .fontColor(ag.id === this.currentAgentId ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .constraintSize({ maxWidth: 110 })
+                        }
+                        .height('100%')
+                        .alignItems(VerticalAlign.Center)
+                        .padding({ left: 10, right: 2 })
+                        .onClick(() => {
+                          this.switchToAgentId(ag.id);
                         })
-                        Text(this.getTabLabel(ag, idx))
-                          .fontSize(12)
-                          .fontWeight(ag.id === this.currentAgentId ? FontWeight.Medium : FontWeight.Normal)
-                          .fontColor(ag.id === this.currentAgentId ? PaseoColors.TEXT_PRIMARY : PaseoColors.TEXT_MUTED)
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .constraintSize({ maxWidth: 118 })
+
+                        Row() {
+                          if (this.closingAgentId === ag.id) {
+                            LoadingProgress()
+                              .width(10)
+                              .height(10)
+                              .color(PaseoColors.DANGER_TEXT)
+                          } else {
+                            SymbolGlyph($r('sys.symbol.xmark'))
+                              .fontSize(10)
+                              .fontColor([ag.id === this.currentAgentId ? PaseoColors.TEXT_SECONDARY : PaseoColors.TEXT_SUBTLE])
+                          }
+                        }
+                        .width(22)
+                        .height(22)
+                        .margin({ right: 4 })
+                        .justifyContent(FlexAlign.Center)
+                        .borderRadius(PaseoRadius.PILL)
+                        .enabled(this.closingAgentId.length === 0)
+                        .accessibilityText('关闭标签')
+                        .onClick(() => {
+                          this.requestCloseTab(ag);
+                        })
                       }
                       .height(30)
-                      .padding({ left: 10, right: 10 })
+                      .alignItems(VerticalAlign.Center)
                       .borderRadius(PaseoRadius.SM)
                       .backgroundColor(ag.id === this.currentAgentId ? PaseoColors.BG_CARD_ELEVATED : PaseoColors.BG_CARD_SUBTLE)
                       .border({
                         width: 1,
                         color: ag.id === this.currentAgentId ? PaseoColors.ACCENT : PaseoColors.BORDER_SUBTLE
                       })
-                      .onClick(() => {
-                        this.switchToAgentId(ag.id);
-                      })
-                    }, (ag: AgentSummary, idx: number) => `${ag.id}_${idx}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.title}`)
+                    }, (ag: AgentSummary, idx: number) => `${ag.id}_${idx}_${ag.status}_${ag.pendingPermissions.length}_${ag.requiresAttention}_${ag.attentionReason}_${ag.waitingOn}_${ag.title}_${this.closingAgentId === ag.id}`)
                   }
                 }
                 .scrollable(ScrollDirection.Horizontal)
@@ -8438,6 +8724,38 @@ export struct NativeChatPage {
             this.showActiveSheet = false;
           }
         })
+
+        if (this.closedTabUndoAgentId.length > 0) {
+          Row({ space: 10 }) {
+            SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+              .fontSize(17)
+              .fontColor([PaseoColors.ACCENT_TEXT])
+
+            Text(`已关闭标签「${this.closedTabUndoTitle}」`)
+              .fontSize(PaseoType.BODY_SM)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+            Text('撤销')
+              .fontSize(PaseoType.BODY_SM)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PaseoColors.ACCENT_TEXT)
+              .padding({ left: 10, right: 4, top: 6, bottom: 6 })
+              .onClick(() => {
+                this.undoLastClosedTab();
+              })
+          }
+          .width('92%')
+          .constraintSize({ maxWidth: 480 })
+          .margin({ bottom: this.keyboardHeight > 0 ? 124 : (this.safeBottom + 148) })
+          .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+          .borderRadius(PaseoRadius.MD)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+          .shadow({ radius: 14, color: 'rgba(0,0,0,0.35)', offsetY: 4 })
+        }
 
         if (this.previewImageUri.length > 0 || this.previewImageSource.length > 0) {
           this.imageLightboxOverlay()
