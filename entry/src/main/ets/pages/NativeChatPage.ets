@@ -4273,130 +4273,145 @@ export struct NativeChatPage {
    */
   @Builder
   private newTabInSessionSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.plus_square_on_square'))
-              .fontSize(20)
-              .fontColor([PaseoColors.TEAL_TEXT])
-          }
-          .width(40)
-          .height(40)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.TEAL_BG)
-          .border({ width: 1, color: PaseoColors.TEAL_BORDER })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.plus_square_on_square'))
+            .fontSize(20)
+            .fontColor([PaseoColors.TEAL_TEXT])
+        }
+        .width(40)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.TEAL_BG)
+        .border({ width: 1, color: PaseoColors.TEAL_BORDER })
 
-          Column({ space: 2 }) {
-            Text('在当前会话中新建标签')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text(`所属会话：${this.getSessionDisplayName()}`)
+        Column({ space: 2 }) {
+          Text('在当前会话中新建标签')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(`所属会话：${this.getSessionDisplayName()}`)
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeBottomSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
+          Column({ space: 6 }) {
+            Text('标签名称（可选）')
               .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
               .fontColor(PaseoColors.TEXT_MUTED)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
+              .width('100%')
 
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
+            TextInput({ placeholder: '例如：接口排查 / 单元测试（留空自动命名）', text: this.createTitleText })
+              .height(42)
+              .fontSize(14)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(PaseoColors.BG_INPUT)
+              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+              .borderRadius(PaseoRadius.MD)
+              .onChange((v: string) => {
+                this.createTitleText = v;
+              })
           }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
+          .width('100%')
+
+          this.createProviderModePickerSection()
+
+          Column({ space: 6 }) {
+            Text('首条指令（可选）')
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .width('100%')
+
+            TextArea({ placeholder: '输入交给该标签的任务指令，留空将打开空白标签...', text: this.createPromptText })
+              .height(92)
+              .fontSize(14)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(PaseoColors.BG_INPUT)
+              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+              .borderRadius(PaseoRadius.MD)
+              .width('100%')
+              .onChange((v: string) => {
+                this.createPromptText = v;
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: 20 })
+      }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
+      .width('100%')
+
+      Divider()
+        .color(PaseoColors.BORDER_SUBTLE)
+
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(14)
+          .fontColor(PaseoColors.TEXT_SECONDARY)
           .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .borderRadius(PaseoRadius.MD)
           .onClick(() => {
             this.closeBottomSheet();
           })
-        }
-        .width('100%')
 
-        Column({ space: 6 }) {
-          Text('标签名称（可选）')
-            .fontSize(PaseoType.CAPTION)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PaseoColors.TEXT_MUTED)
-            .width('100%')
-
-          TextInput({ placeholder: '例如：接口排查 / 单元测试（留空自动命名）', text: this.createTitleText })
-            .height(42)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_PRIMARY)
-            .placeholderColor(PaseoColors.TEXT_SUBTLE)
-            .backgroundColor(PaseoColors.BG_INPUT)
-            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-            .borderRadius(PaseoRadius.MD)
-            .onChange((v: string) => {
-              this.createTitleText = v;
-            })
-        }
-        .width('100%')
-
-        this.createProviderModePickerSection()
-
-        Column({ space: 6 }) {
-          Text('首条指令（可选）')
-            .fontSize(PaseoType.CAPTION)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PaseoColors.TEXT_MUTED)
-            .width('100%')
-
-          TextArea({ placeholder: '输入交给该标签的任务指令，留空将打开空白标签...', text: this.createPromptText })
-            .height(92)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_PRIMARY)
-            .placeholderColor(PaseoColors.TEXT_SUBTLE)
-            .backgroundColor(PaseoColors.BG_INPUT)
-            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-            .borderRadius(PaseoRadius.MD)
-            .width('100%')
-            .onChange((v: string) => {
-              this.createPromptText = v;
-            })
-        }
-        .width('100%')
-
-        Row({ space: 10 }) {
-          Button('取消')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_SECONDARY)
-            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-            .borderRadius(PaseoRadius.MD)
-            .onClick(() => {
-              this.closeBottomSheet();
-            })
-
-          Button(
-            this.isCreatingItem
-              ? '创建标签中...'
-              : (this.createPromptText.trim().length > 0 ? '新建标签并发送' : '立即新建标签')
-          )
-            .layoutWeight(2)
-            .height(44)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-            .backgroundColor(PaseoColors.TEAL_BORDER)
-            .borderRadius(PaseoRadius.MD)
-            .enabled(!this.isCreatingItem)
-            .onClick(() => {
-              this.submitCreateTabInCurrentSession();
-            })
-        }
-        .width('100%')
+        Button(
+          this.isCreatingItem
+            ? '创建标签中...'
+            : (this.createPromptText.trim().length > 0 ? '新建标签并发送' : '立即新建标签')
+        )
+          .layoutWeight(2)
+          .height(44)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(PaseoColors.TEAL_BORDER)
+          .borderRadius(PaseoRadius.MD)
+          .enabled(!this.isCreatingItem)
+          .onClick(() => {
+            this.submitCreateTabInCurrentSession();
+          })
       }
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+      .padding({ left: 18, right: 18, top: 12, bottom: this.safeBottom + 16 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -4405,224 +4420,239 @@ export struct NativeChatPage {
    */
   @Builder
   private newSessionFromChatSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph(this.pendingForkWorkspaceAttachment !== null
-              ? $r('sys.symbol.arrow_triangle_divide')
-              : $r('sys.symbol.plus_square_fill'))
-              .fontSize(20)
-              .fontColor([this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_TEXT : PaseoColors.ACCENT_TEXT])
-          }
-          .width(40)
-          .height(40)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BG : PaseoColors.ACCENT_SOFT)
-          .border({
-            width: 1,
-            color: this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BORDER : PaseoColors.ACCENT_BORDER
-          })
-
-          Column({ space: 2 }) {
-            Text(this.pendingForkWorkspaceAttachment !== null ? '分叉到新工作区' : '新建独立会话')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text(
-              this.pendingForkWorkspaceAttachment !== null
-                ? '携带所选节点之前的对话上下文创建新工作区'
-                : (this.currentWorkspace && this.currentWorkspace.projectDisplayName.length > 0
-                  ? `在项目「${this.currentWorkspace.projectDisplayName}」创建全新会话工作区`
-                  : '创建全新独立会话工作区，不影响当前会话')
-            )
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.pendingForkWorkspaceAttachment = null;
-            this.closeBottomSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph(this.pendingForkWorkspaceAttachment !== null
+            ? $r('sys.symbol.arrow_triangle_divide')
+            : $r('sys.symbol.plus_square_fill'))
+            .fontSize(20)
+            .fontColor([this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_TEXT : PaseoColors.ACCENT_TEXT])
         }
-        .width('100%')
+        .width(40)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BG : PaseoColors.ACCENT_SOFT)
+        .border({
+          width: 1,
+          color: this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BORDER : PaseoColors.ACCENT_BORDER
+        })
 
-        if (this.pendingForkWorkspaceAttachment !== null) {
-          Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEAL_TEXT])
-            Column({ space: 1 }) {
-              Text(this.pendingForkWorkspaceAttachment.fileName)
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(PaseoColors.TEXT_PRIMARY)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(`已准备 ${this.pendingForkWorkspaceAttachment.getSizeLabel()} · 留空首条指令将在新工作区输入框预挂载`)
-                .fontSize(10)
-                .fontColor(PaseoColors.TEAL_TEXT)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-          }
-          .width('100%')
-          .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.TEAL_BG)
-          .border({ width: 1, color: PaseoColors.TEAL_BORDER })
+        Column({ space: 2 }) {
+          Text(this.pendingForkWorkspaceAttachment !== null ? '分叉到新工作区' : '新建独立会话')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text(
+            this.pendingForkWorkspaceAttachment !== null
+              ? '携带所选节点之前的对话上下文创建新工作区'
+              : (this.currentWorkspace && this.currentWorkspace.projectDisplayName.length > 0
+                ? `在项目「${this.currentWorkspace.projectDisplayName}」创建全新会话工作区`
+                : '创建全新独立会话工作区，不影响当前会话')
+          )
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
 
-        if (this.buildWorkspaceFallback().projectRootPath.length > 0) {
-          Row({ space: 8 }) {
-            Column({ space: 2 }) {
-              Text('本地目录')
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.createIsolation === 'directory' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
-              Text('在项目目录创建新会话')
-                .fontSize(10)
-                .fontColor(this.createIsolation === 'directory' ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SUBTLE)
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.pendingForkWorkspaceAttachment = null;
+          this.closeBottomSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
+          if (this.pendingForkWorkspaceAttachment !== null) {
+            Row({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
+                .fontSize(15)
+                .fontColor([PaseoColors.TEAL_TEXT])
+              Column({ space: 1 }) {
+                Text(this.pendingForkWorkspaceAttachment.fileName)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PaseoColors.TEXT_PRIMARY)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(`已准备 ${this.pendingForkWorkspaceAttachment.getSizeLabel()} · 留空首条指令将在新工作区输入框预挂载`)
+                  .fontSize(10)
+                  .fontColor(PaseoColors.TEAL_TEXT)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-            .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
             .borderRadius(PaseoRadius.MD)
-            .backgroundColor(this.createIsolation === 'directory' ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD)
-            .border({
-              width: 1,
-              color: this.createIsolation === 'directory' ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
-            })
-            .onClick(() => {
-              this.createIsolation = 'directory';
-            })
+            .backgroundColor(PaseoColors.TEAL_BG)
+            .border({ width: 1, color: PaseoColors.TEAL_BORDER })
+          }
 
-            if (this.currentWorkspace && this.currentWorkspace.isGitProject()) {
+          if (this.buildWorkspaceFallback().projectRootPath.length > 0) {
+            Row({ space: 8 }) {
               Column({ space: 2 }) {
-                Text('Git Worktree')
+                Text('本地目录')
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(this.createIsolation === 'worktree' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SECONDARY)
-                Text('独立分支隔离开发')
+                  .fontColor(this.createIsolation === 'directory' ? '#FFFFFF' : PaseoColors.TEXT_SECONDARY)
+                Text('在项目目录创建新会话')
                   .fontSize(10)
-                  .fontColor(this.createIsolation === 'worktree' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE)
+                  .fontColor(this.createIsolation === 'directory' ? PaseoColors.ACCENT_TEXT : PaseoColors.TEXT_SUBTLE)
               }
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
               .padding({ left: 12, right: 12, top: 9, bottom: 9 })
               .borderRadius(PaseoRadius.MD)
-              .backgroundColor(this.createIsolation === 'worktree' ? PaseoColors.TEAL_BG : PaseoColors.BG_CARD)
+              .backgroundColor(this.createIsolation === 'directory' ? PaseoColors.ACCENT_SOFT : PaseoColors.BG_CARD)
               .border({
                 width: 1,
-                color: this.createIsolation === 'worktree' ? PaseoColors.TEAL : PaseoColors.BORDER_DEFAULT
+                color: this.createIsolation === 'directory' ? PaseoColors.ACCENT : PaseoColors.BORDER_DEFAULT
               })
               .onClick(() => {
-                this.createIsolation = 'worktree';
+                this.createIsolation = 'directory';
               })
+
+              if (this.currentWorkspace && this.currentWorkspace.isGitProject()) {
+                Column({ space: 2 }) {
+                  Text('Git Worktree')
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.createIsolation === 'worktree' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SECONDARY)
+                  Text('独立分支隔离开发')
+                    .fontSize(10)
+                    .fontColor(this.createIsolation === 'worktree' ? PaseoColors.TEAL_TEXT : PaseoColors.TEXT_SUBTLE)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+                .borderRadius(PaseoRadius.MD)
+                .backgroundColor(this.createIsolation === 'worktree' ? PaseoColors.TEAL_BG : PaseoColors.BG_CARD)
+                .border({
+                  width: 1,
+                  color: this.createIsolation === 'worktree' ? PaseoColors.TEAL : PaseoColors.BORDER_DEFAULT
+                })
+                .onClick(() => {
+                  this.createIsolation = 'worktree';
+                })
+              }
             }
+            .width('100%')
+          }
+
+          Column({ space: 6 }) {
+            Text('会话名称（可选）')
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .width('100%')
+
+            TextInput({ placeholder: '留空将根据首条指令自动命名', text: this.createTitleText })
+              .height(42)
+              .fontSize(14)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(PaseoColors.BG_INPUT)
+              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+              .borderRadius(PaseoRadius.MD)
+              .onChange((v: string) => {
+                this.createTitleText = v;
+              })
+          }
+          .width('100%')
+
+          this.createProviderModePickerSection()
+
+          Column({ space: 6 }) {
+            Text('首条指令（可选）')
+              .fontSize(PaseoType.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PaseoColors.TEXT_MUTED)
+              .width('100%')
+
+            TextArea({ placeholder: '输入新会话的首条指令，留空可直接进入空白会话...', text: this.createPromptText })
+              .height(92)
+              .fontSize(14)
+              .fontColor(PaseoColors.TEXT_PRIMARY)
+              .placeholderColor(PaseoColors.TEXT_SUBTLE)
+              .backgroundColor(PaseoColors.BG_INPUT)
+              .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
+              .borderRadius(PaseoRadius.MD)
+              .width('100%')
+              .onChange((v: string) => {
+                this.createPromptText = v;
+              })
           }
           .width('100%')
         }
-
-        Column({ space: 6 }) {
-          Text('会话名称（可选）')
-            .fontSize(PaseoType.CAPTION)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PaseoColors.TEXT_MUTED)
-            .width('100%')
-
-          TextInput({ placeholder: '留空将根据首条指令自动命名', text: this.createTitleText })
-            .height(42)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_PRIMARY)
-            .placeholderColor(PaseoColors.TEXT_SUBTLE)
-            .backgroundColor(PaseoColors.BG_INPUT)
-            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-            .borderRadius(PaseoRadius.MD)
-            .onChange((v: string) => {
-              this.createTitleText = v;
-            })
-        }
         .width('100%')
+        .padding({ left: 18, right: 18, top: 2, bottom: 20 })
+      }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
+      .width('100%')
 
-        this.createProviderModePickerSection()
+      Divider()
+        .color(PaseoColors.BORDER_SUBTLE)
 
-        Column({ space: 6 }) {
-          Text('首条指令（可选）')
-            .fontSize(PaseoType.CAPTION)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PaseoColors.TEXT_MUTED)
-            .width('100%')
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(14)
+          .fontColor(PaseoColors.TEXT_SECONDARY)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .borderRadius(PaseoRadius.MD)
+          .onClick(() => {
+            this.pendingForkWorkspaceAttachment = null;
+            this.closeBottomSheet();
+          })
 
-          TextArea({ placeholder: '输入新会话的首条指令，留空可直接进入空白会话...', text: this.createPromptText })
-            .height(92)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_PRIMARY)
-            .placeholderColor(PaseoColors.TEXT_SUBTLE)
-            .backgroundColor(PaseoColors.BG_INPUT)
-            .border({ width: 1, color: PaseoColors.BORDER_DEFAULT })
-            .borderRadius(PaseoRadius.MD)
-            .width('100%')
-            .onChange((v: string) => {
-              this.createPromptText = v;
-            })
-        }
-        .width('100%')
-
-        Row({ space: 10 }) {
-          Button('取消')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_SECONDARY)
-            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-            .borderRadius(PaseoRadius.MD)
-            .onClick(() => {
-              this.pendingForkWorkspaceAttachment = null;
-              this.closeBottomSheet();
-            })
-
-          Button(
-            this.isCreatingItem
-              ? '创建会话中...'
-              : (this.pendingForkWorkspaceAttachment !== null
-                ? (this.createPromptText.trim().length > 0 ? '分叉并发送指令' : '分叉到新工作区')
-                : (this.createPromptText.trim().length > 0 ? '创建会话并发送' : '立即新建会话'))
-          )
-            .layoutWeight(2)
-            .height(44)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-            .backgroundColor(this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BORDER : PaseoColors.ACCENT_BG)
-            .borderRadius(PaseoRadius.MD)
-            .enabled(!this.isCreatingItem)
-            .onClick(() => {
-              this.submitCreateNewSessionFromChat();
-            })
-        }
-        .width('100%')
+        Button(
+          this.isCreatingItem
+            ? '创建会话中...'
+            : (this.pendingForkWorkspaceAttachment !== null
+              ? (this.createPromptText.trim().length > 0 ? '分叉并发送指令' : '分叉到新工作区')
+              : (this.createPromptText.trim().length > 0 ? '创建会话并发送' : '立即新建会话'))
+        )
+          .layoutWeight(2)
+          .height(44)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.pendingForkWorkspaceAttachment !== null ? PaseoColors.TEAL_BORDER : PaseoColors.ACCENT_BG)
+          .borderRadius(PaseoRadius.MD)
+          .enabled(!this.isCreatingItem)
+          .onClick(() => {
+            this.submitCreateNewSessionFromChat();
+          })
       }
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+      .padding({ left: 18, right: 18, top: 12, bottom: this.safeBottom + 16 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 

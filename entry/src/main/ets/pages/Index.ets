@@ -4536,50 +4536,52 @@ struct Index {
    */
   @Builder
   private newSessionSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.plus_square_fill'))
-              .fontSize(20)
-              .fontColor([PaseoColors.ACCENT_TEXT])
-          }
-          .width(40)
-          .height(40)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.ACCENT_SOFT)
-          .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
-
-          Column({ space: 2 }) {
-            Text('新建独立会话')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('创建全新会话工作区，与原有会话完全独立')
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeHomeSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.plus_square_fill'))
+            .fontSize(20)
+            .fontColor([PaseoColors.ACCENT_TEXT])
         }
-        .width('100%')
+        .width(40)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.ACCENT_SOFT)
+        .border({ width: 1, color: PaseoColors.ACCENT_BORDER })
 
-        // 1. 选择所属项目
+        Column({ space: 2 }) {
+          Text('新建独立会话')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text('创建全新会话工作区，与原有会话完全独立')
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeHomeSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
+          // 1. 选择所属项目
         Column({ space: 8 }) {
           Text('所属项目')
             .fontSize(PaseoType.CAPTION)
@@ -4757,42 +4759,54 @@ struct Index {
             })
         }
         .width('100%')
-
-        Row({ space: 10 }) {
-          Button('取消')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_SECONDARY)
-            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-            .borderRadius(PaseoRadius.MD)
-            .onClick(() => {
-              this.closeHomeSheet();
-            })
-
-          Button(
-            this.isSubmittingCreate
-              ? '创建会话中...'
-              : (this.initialPromptText.trim().length > 0 ? '创建会话并发送' : '立即新建会话')
-          )
-            .layoutWeight(2)
-            .height(44)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-            .backgroundColor(PaseoColors.ACCENT_BG)
-            .borderRadius(PaseoRadius.MD)
-            .enabled(!this.isSubmittingCreate)
-            .onClick(() => {
-              this.submitCreateSession();
-            })
         }
         .width('100%')
-        .padding({ top: 4 })
+        .padding({ left: 18, right: 18, top: 2, bottom: 20 })
+      }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
+      .width('100%')
+
+      Divider()
+        .color(PaseoColors.BORDER_SUBTLE)
+
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(14)
+          .fontColor(PaseoColors.TEXT_SECONDARY)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .borderRadius(PaseoRadius.MD)
+          .onClick(() => {
+            this.closeHomeSheet();
+          })
+
+        Button(
+          this.isSubmittingCreate
+            ? '创建会话中...'
+            : (this.initialPromptText.trim().length > 0 ? '创建会话并发送' : '立即新建会话')
+        )
+          .layoutWeight(2)
+          .height(44)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(PaseoColors.ACCENT_BG)
+          .borderRadius(PaseoRadius.MD)
+          .enabled(!this.isSubmittingCreate)
+          .onClick(() => {
+            this.submitCreateSession();
+          })
       }
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+      .padding({ left: 18, right: 18, top: 12, bottom: this.safeBottom + 16 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -4801,50 +4815,52 @@ struct Index {
    */
   @Builder
   private newTabSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.plus_square_on_square'))
-              .fontSize(20)
-              .fontColor([PaseoColors.TEAL_TEXT])
-          }
-          .width(40)
-          .height(40)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.MD)
-          .backgroundColor(PaseoColors.TEAL_BG)
-          .border({ width: 1, color: PaseoColors.TEAL_BORDER })
-
-          Column({ space: 2 }) {
-            Text('在原会话中新建标签')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('在当前会话内开启并行 Agent 标签页，共享同一工作目录')
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeHomeSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.plus_square_on_square'))
+            .fontSize(20)
+            .fontColor([PaseoColors.TEAL_TEXT])
         }
-        .width('100%')
+        .width(40)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.MD)
+        .backgroundColor(PaseoColors.TEAL_BG)
+        .border({ width: 1, color: PaseoColors.TEAL_BORDER })
 
-        // 所属会话上下文卡
+        Column({ space: 2 }) {
+          Text('在原会话中新建标签')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text('在当前会话内开启并行 Agent 标签页，共享同一工作目录')
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeHomeSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
+          // 所属会话上下文卡
         if (this.targetWorkspace) {
           Row({ space: 10 }) {
             SessionStatusIndicator({
@@ -4926,42 +4942,54 @@ struct Index {
             })
         }
         .width('100%')
-
-        Row({ space: 10 }) {
-          Button('取消')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_SECONDARY)
-            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-            .borderRadius(PaseoRadius.MD)
-            .onClick(() => {
-              this.closeHomeSheet();
-            })
-
-          Button(
-            this.isSubmittingCreate
-              ? '创建标签中...'
-              : (this.initialPromptText.trim().length > 0 ? '新建标签并发送' : '立即新建标签')
-          )
-            .layoutWeight(2)
-            .height(44)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-            .backgroundColor(PaseoColors.TEAL_BORDER)
-            .borderRadius(PaseoRadius.MD)
-            .enabled(!this.isSubmittingCreate)
-            .onClick(() => {
-              this.submitCreateTab();
-            })
         }
         .width('100%')
-        .padding({ top: 4 })
+        .padding({ left: 18, right: 18, top: 2, bottom: 20 })
+      }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
+      .width('100%')
+
+      Divider()
+        .color(PaseoColors.BORDER_SUBTLE)
+
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(14)
+          .fontColor(PaseoColors.TEXT_SECONDARY)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .borderRadius(PaseoRadius.MD)
+          .onClick(() => {
+            this.closeHomeSheet();
+          })
+
+        Button(
+          this.isSubmittingCreate
+            ? '创建标签中...'
+            : (this.initialPromptText.trim().length > 0 ? '新建标签并发送' : '立即新建标签')
+        )
+          .layoutWeight(2)
+          .height(44)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(PaseoColors.TEAL_BORDER)
+          .borderRadius(PaseoRadius.MD)
+          .enabled(!this.isSubmittingCreate)
+          .onClick(() => {
+            this.submitCreateTab();
+          })
       }
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+      .padding({ left: 18, right: 18, top: 12, bottom: this.safeBottom + 16 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
@@ -5588,52 +5616,54 @@ struct Index {
 
   @Builder
   private defaultAgentPrefsSheetBuilder() {
-    Scroll() {
-      Column({ space: 14 }) {
-        Row({ space: 10 }) {
-          Row() {
-            SymbolGlyph($r('sys.symbol.chevron_left'))
-              .fontSize(16)
-              .fontColor([PaseoColors.TEXT_PRIMARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.activeSheetType = 'host';
-          })
-
-          Column({ space: 2 }) {
-            Text('默认 Agent 配置')
-              .fontSize(PaseoType.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(PaseoColors.TEXT_PRIMARY)
-            Text('新建独立会话或新建标签时自动预选以下配置')
-              .fontSize(PaseoType.CAPTION)
-              .fontColor(PaseoColors.TEXT_MUTED)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row() {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(15)
-              .fontColor([PaseoColors.TEXT_SECONDARY])
-          }
-          .width(34)
-          .height(34)
-          .justifyContent(FlexAlign.Center)
-          .borderRadius(PaseoRadius.PILL)
-          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-          .onClick(() => {
-            this.closeHomeSheet();
-          })
+    Column() {
+      Row({ space: 10 }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.chevron_left'))
+            .fontSize(16)
+            .fontColor([PaseoColors.TEXT_PRIMARY])
         }
-        .width('100%')
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.activeSheetType = 'host';
+        })
 
-        if (this.providers.length === 0) {
+        Column({ space: 2 }) {
+          Text('默认 Agent 配置')
+            .fontSize(PaseoType.TITLE_MD)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PaseoColors.TEXT_PRIMARY)
+          Text('新建独立会话或新建标签时自动预选以下配置')
+            .fontSize(PaseoType.CAPTION)
+            .fontColor(PaseoColors.TEXT_MUTED)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(15)
+            .fontColor([PaseoColors.TEXT_SECONDARY])
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(PaseoRadius.PILL)
+        .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+        .onClick(() => {
+          this.closeHomeSheet();
+        })
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
+          if (this.providers.length === 0) {
           Row({ space: 10 }) {
             Column({ space: 3 }) {
               Text('供应商列表尚未加载')
@@ -5931,37 +5961,49 @@ struct Index {
           width: 1,
           color: this.defaultDraftAutoAccept ? PaseoColors.SUCCESS_BORDER : PaseoColors.BORDER_SUBTLE
         })
-
-        Row({ space: 10 }) {
-          Button('恢复自动')
-            .layoutWeight(1)
-            .height(44)
-            .fontSize(14)
-            .fontColor(PaseoColors.TEXT_SECONDARY)
-            .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
-            .borderRadius(PaseoRadius.MD)
-            .onClick(() => {
-              this.saveDefaultAgentPrefsSettings(true);
-            })
-
-          Button('保存默认配置')
-            .layoutWeight(2)
-            .height(44)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-            .backgroundColor(PaseoColors.ACCENT_BG)
-            .borderRadius(PaseoRadius.MD)
-            .onClick(() => {
-              this.saveDefaultAgentPrefsSettings(false);
-            })
         }
         .width('100%')
-        .padding({ top: 4 })
+        .padding({ left: 18, right: 18, top: 2, bottom: 20 })
+      }
+      .scrollable(ScrollDirection.Vertical)
+      .scrollBar(BarState.Auto)
+      .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
+      .width('100%')
+
+      Divider()
+        .color(PaseoColors.BORDER_SUBTLE)
+
+      Row({ space: 10 }) {
+        Button('恢复自动')
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(14)
+          .fontColor(PaseoColors.TEXT_SECONDARY)
+          .backgroundColor(PaseoColors.BG_CARD_ELEVATED)
+          .borderRadius(PaseoRadius.MD)
+          .onClick(() => {
+            this.saveDefaultAgentPrefsSettings(true);
+          })
+
+        Button('保存默认配置')
+          .layoutWeight(2)
+          .height(44)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(PaseoColors.ACCENT_BG)
+          .borderRadius(PaseoRadius.MD)
+          .onClick(() => {
+            this.saveDefaultAgentPrefsSettings(false);
+          })
       }
       .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.safeBottom + 24 })
+      .padding({ left: 18, right: 18, top: 12, bottom: this.safeBottom + 16 })
     }
+    .width('100%')
+    .height('100%')
     .backgroundColor(PaseoColors.BG_SURFACE)
   }
 
